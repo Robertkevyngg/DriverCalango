@@ -133,6 +133,9 @@ pub struct Capabilities {
     pub windows_update_managed: Option<bool>,
     /// Linux: daemon do fwupd acessível?
     pub fwupd_daemon: Option<bool>,
+    /// Linux: UEFI Secure Boot ativo (relevante para módulos DKMS/proprietários)?
+    #[serde(default)]
+    pub secure_boot: Option<bool>,
 }
 
 impl Capabilities {
@@ -353,7 +356,7 @@ impl Inventory {
 }
 
 /// Falha parcial do scan (ex.: "`lsusb` não instalado", "daemon do fwupd não responde").
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScanWarning {
     pub origin: String,
     pub message: String,
@@ -395,8 +398,12 @@ pub enum SourceKind {
     Snap,
     /// Flatpaks das instalações do sistema e do usuário.
     Flatpak,
-    /// Aplicativos instalados, via winget (repositório `winget` da Microsoft).
+    /// Aplicativos instalados, via winget (repositórios oficiais `winget` e `msstore`).
     Winget,
+    /// Aplicativos instalados via Chocolatey (Windows).
+    Chocolatey,
+    /// Aplicativos instalados via Homebrew (Linux, sem elevação).
+    Brew,
     /// Ferramenta oficial de drivers do fabricante da GPU (NVIDIA/Intel), instalada pelo winget.
     VendorTools,
 }
@@ -406,7 +413,13 @@ impl SourceKind {
     pub const fn is_app_source(self) -> bool {
         matches!(
             self,
-            Self::SystemPackages | Self::Snap | Self::Flatpak | Self::Winget | Self::VendorTools
+            Self::SystemPackages
+                | Self::Snap
+                | Self::Flatpak
+                | Self::Brew
+                | Self::Winget
+                | Self::Chocolatey
+                | Self::VendorTools
         )
     }
 }
@@ -525,6 +538,19 @@ pub enum SourceLocator {
     Winget {
         id: String,
         version: Option<String>,
+        #[serde(default)]
+        origin: WingetOrigin,
+        #[serde(default)]
+        unknown_current: bool,
+    },
+    Chocolatey {
+        name: String,
+        version: String,
+    },
+    Brew {
+        name: String,
+        kind: BrewKind,
+        version: String,
     },
     VendorTool {
         winget_id: String,
@@ -542,10 +568,38 @@ impl SourceLocator {
             Self::SystemPackages { .. } => SourceKind::SystemPackages,
             Self::Snap { .. } => SourceKind::Snap,
             Self::Flatpak { .. } => SourceKind::Flatpak,
+            Self::Brew { .. } => SourceKind::Brew,
             Self::Winget { .. } => SourceKind::Winget,
+            Self::Chocolatey { .. } => SourceKind::Chocolatey,
             Self::VendorTool { .. } => SourceKind::VendorTools,
         }
     }
+}
+
+/// Origem oficial do winget (lista fechada — nunca um repositório arbitrário).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum WingetOrigin {
+    #[default]
+    Winget,
+    MsStore,
+}
+
+impl WingetOrigin {
+    pub const fn source_arg(self) -> &'static str {
+        match self {
+            Self::Winget => "winget",
+            Self::MsStore => "msstore",
+        }
+    }
+}
+
+/// Tipo de pacote no Homebrew (fórmula CLI ou cask).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BrewKind {
+    Formula,
+    Cask,
 }
 
 /// Instalação do Flatpak: a do sistema exige root (vai para o worker); a do usuário, não.

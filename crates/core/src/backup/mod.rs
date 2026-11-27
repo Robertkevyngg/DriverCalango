@@ -130,6 +130,7 @@ impl BackupEntry {
                 format!("snap {snap} (revisão {revision})")
             }
             BackupContent::FlatpakCommit { flatpak_ref, .. } => format!("Flatpak {flatpak_ref}"),
+            BackupContent::ChocoPackage { name, version } => format!("choco {name} {version}"),
         }
     }
 }
@@ -170,6 +171,11 @@ pub enum BackupContent {
     FlatpakCommit {
         flatpak_ref: FlatpakRef,
         commit: FlatpakCommit,
+    },
+    /// Versão instalada de um pacote Chocolatey (Windows).
+    ChocoPackage {
+        name: crate::validate::PackageName,
+        version: crate::validate::PackageVersion,
     },
 }
 

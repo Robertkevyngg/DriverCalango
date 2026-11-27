@@ -100,10 +100,10 @@ validated_string!(
 );
 
 validated_string!(
-    /// Nome de pacote (interseção segura das regras de Debian, RPM e Arch).
+    /// Nome de pacote (interseção segura das regras de Debian/multiarch, RPM, Arch, Brew e Choco).
     PackageName,
     "nome de pacote",
-    |s| check_token(s, 128, package_name_char)
+    check_package_name
 );
 
 validated_string!(
@@ -343,6 +343,24 @@ fn package_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "+-._@".contains(c)
 }
 
+fn arch_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-'
+}
+
+/// Nome de pacote com sufixo opcional `:arch` (multi-arch do Debian, ex.: `libgl1:i386`).
+fn check_package_name(s: &str) -> Result<(), &'static str> {
+    if s.len() > 128 {
+        return Err("comprimento fora do limite");
+    }
+    match s.split_once(':') {
+        Some((name, arch)) => {
+            check_token(name, 112, package_name_char)?;
+            check_token(arch, 16, arch_char)
+        }
+        None => check_token(s, 128, package_name_char),
+    }
+}
+
 fn package_version_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "+-._:~^".contains(c)
 }
@@ -461,6 +479,9 @@ mod tests {
         assert!(PackageName::from_str("nvidia-driver-550").is_ok());
         assert!(PackageName::from_str("lib32-nvidia-utils").is_ok());
         assert!(PackageName::from_str("linux-firmware").is_ok());
+        assert!(PackageName::from_str("libgl1:i386").is_ok());
+        assert!(PackageName::from_str("libgl1:i386:extra").is_err());
+        assert!(PackageName::from_str("libgl1:-flag").is_err());
         assert!(PackageName::from_str("-oDPkg::Pre-Invoke::=id").is_err());
         assert!(PackageName::from_str("pkg;reboot").is_err());
         assert!(PackageName::from_str("").is_err());

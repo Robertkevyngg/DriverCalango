@@ -342,8 +342,32 @@ fn watch_cancel(input: &WorkerInput, token: &CancellationToken) {
     }
 }
 
+/// Recusa executar o worker se o próprio binário puder ser sobrescrito por qualquer usuário.
+#[cfg(unix)]
+fn check_executable_permissions() -> std::result::Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let exe = std::env::current_exe().map_err(|e| format!("executável inacessível: {e}"))?;
+    let meta = std::fs::metadata(&exe).map_err(|e| format!("executável inacessível: {e}"))?;
+    if meta.permissions().mode() & 0o002 != 0 {
+        return Err(format!(
+            "o executável {} tem permissão de escrita para outros usuários (recusado por segurança)",
+            exe.display()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn check_executable_permissions() -> std::result::Result<(), String> {
+    Ok(())
+}
+
 /// Ponto de entrada do processo worker. `args` = argumentos depois de `__worker`.
 pub fn main(args: &[OsString]) -> ExitCode {
+    if let Err(message) = check_executable_permissions() {
+        eprintln!("{message}");
+        return ExitCode::from(exit::SECURE_STORE);
+    }
     let input = match WorkerInput::parse(args) {
         Ok(input) => input,
         Err(message) => {

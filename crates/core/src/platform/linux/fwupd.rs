@@ -42,6 +42,7 @@ pub(super) fn devices_spec() -> CommandSpec {
     .args(["get-devices", "--json", "--no-unreported-check"])
     .c_locale()
     .exit_code(2, ExitMeaning::NothingToDo)
+    .exit_code(3, ExitMeaning::NothingToDo)
 }
 
 /// `--no-metadata-check` só aqui (consulta): sem ele o fwupd pergunta se quer baixar
@@ -60,6 +61,7 @@ pub(super) fn updates_spec() -> CommandSpec {
     ])
     .c_locale()
     .exit_code(2, ExitMeaning::NothingToDo)
+    .exit_code(3, ExitMeaning::NothingToDo)
     .timeout(Duration::from_secs(120))
 }
 
@@ -291,11 +293,25 @@ impl UpdateSource for FwupdSource {
     async fn find_updates(&self, _report: &ScanReport, ctx: &OpContext) -> Result<SourceOutcome> {
         let spec = updates_spec();
         let output = self.runner.run(&spec, ctx).await?;
+        let stderr_lower = output.stderr_text().to_ascii_lowercase();
+        let mut warnings = Vec::new();
+        if stderr_lower.contains("metadata")
+            || stderr_lower.contains("refresh")
+            || stderr_lower.contains("expired")
+        {
+            warnings.push(crate::platform::warning(
+                "fwupd",
+                "metadados do LVFS podem estar desatualizados; rode `fwupdmgr refresh` para conferir novas versões de firmware",
+            ));
+        }
         match output.meaning {
-            ExitMeaning::NothingToDo => Ok(SourceOutcome::default()),
+            ExitMeaning::NothingToDo => Ok(SourceOutcome {
+                candidates: Vec::new(),
+                warnings,
+            }),
             _ if output.succeeded() => Ok(SourceOutcome {
                 candidates: parse_updates(&output.stdout_text())?,
-                warnings: Vec::new(),
+                warnings,
             }),
             _ => Err(ExecError::failed(&spec, &output).into()),
         }

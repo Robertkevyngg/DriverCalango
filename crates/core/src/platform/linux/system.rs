@@ -157,6 +157,19 @@ pub(super) fn is_ubuntu_like(info: &SystemInfo) -> bool {
         .is_some_and(|d| d.id == "ubuntu" || d.id_like.iter().any(|like| like == "ubuntu"))
 }
 
+/// Variável UEFI `SecureBoot` em `/sys/firmware/efi/efivars` (legível sem root):
+/// 4 bytes de atributos + 1 byte de valor (`1` = ativo, `0` = desativado).
+pub(super) fn detect_secure_boot(fs: &dyn HostFs) -> Option<bool> {
+    const EFIVAR: &str =
+        "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+    let bytes = fs.read_bytes(Path::new(EFIVAR)).ok()?;
+    match bytes.get(4).copied() {
+        Some(1) => Some(true),
+        Some(0) => Some(false),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

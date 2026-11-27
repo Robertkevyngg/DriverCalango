@@ -57,6 +57,7 @@ pub struct App {
     report: Option<ScanReport>,
     search: Option<UpdateSearch>,
     selected: BTreeSet<String>,
+    updates_filter: String,
     planned: Option<Planned>,
     outcome: Option<UpdateOutcome>,
     backups: Vec<BackupSummary>,
@@ -75,7 +76,9 @@ fn source_name(kind: SourceKind) -> &'static str {
         SourceKind::SystemPackages => "pacotes do sistema",
         SourceKind::Snap => "Snap",
         SourceKind::Flatpak => "Flatpak",
+        SourceKind::Brew => "Homebrew",
         SourceKind::Winget => "winget",
+        SourceKind::Chocolatey => "Chocolatey",
         SourceKind::VendorTools => "fabricante",
         _ => "outra",
     }
@@ -193,6 +196,7 @@ impl App {
             report: None,
             search: None,
             selected: BTreeSet::new(),
+            updates_filter: String::new(),
             planned: None,
             outcome: None,
             backups: Vec::new(),
@@ -433,6 +437,22 @@ impl App {
                     ui.label(report.inventory.firmware.len().to_string());
                     ui.end_row();
                 }
+                if let Some(sb) = report.capabilities.secure_boot {
+                    ui.label("Secure Boot (UEFI)");
+                    ui.label(if sb { "ativo" } else { "desativado" });
+                    ui.end_row();
+                }
+                if !report.inventory.system_packages.is_empty()
+                    || !report.inventory.applications.is_empty()
+                {
+                    ui.label("Aplicativos inventariados");
+                    ui.label(format!(
+                        "{} pacote(s) · {} Snap/Flatpak",
+                        report.inventory.system_packages.len(),
+                        report.inventory.applications.len()
+                    ));
+                    ui.end_row();
+                }
                 if let Some(search) = &self.search {
                     let (apps, drivers): (Vec<&UpdateCandidate>, Vec<&UpdateCandidate>) = search
                         .candidates
@@ -655,17 +675,55 @@ impl App {
                         (None, Availability::Ready) => format!("{} encontrada(s)", source.found),
                     };
                     ui.label(format!("{}: {state}", source_name(source.kind)));
+                    for w in &source.warnings {
+                        ui.label(
+                            RichText::new(format!("   aviso: {}", w.message))
+                                .color(Color32::from_rgb(200, 130, 0)),
+                        );
+                    }
                 }
             },
         );
-        let (apps, drivers): (Vec<&UpdateCandidate>, Vec<&UpdateCandidate>) = search
-            .candidates
+        let source_warnings: Vec<String> = search
+            .sources
             .iter()
-            .partition(|c| c.locator.kind().is_app_source());
+            .flat_map(|s| {
+                s.warnings
+                    .iter()
+                    .map(move |w| format!("[{}] {}", source_name(s.kind), w.message))
+            })
+            .collect();
+        if !source_warnings.is_empty() {
+            for line in &source_warnings {
+                ui.colored_label(Color32::from_rgb(200, 130, 0), format!("⚠ {line}"));
+            }
+        }
         if search.candidates.is_empty() {
             ui.label("Tudo em dia: nenhuma atualização disponível.");
             return;
         }
+        let mut filter = std::mem::take(&mut self.updates_filter);
+        ui.horizontal(|ui| {
+            ui.label("Filtrar:");
+            ui.text_edit_singleline(&mut filter);
+            if !filter.is_empty() && ui.small_button("Limpar").clicked() {
+                filter.clear();
+            }
+        });
+        let needle = filter.trim().to_ascii_lowercase();
+        let matches_filter = |c: &&UpdateCandidate| {
+            needle.is_empty()
+                || c.title.to_ascii_lowercase().contains(&needle)
+                || c.id.to_ascii_lowercase().contains(&needle)
+                || source_name(c.locator.kind())
+                    .to_ascii_lowercase()
+                    .contains(&needle)
+        };
+        let (apps, drivers): (Vec<&UpdateCandidate>, Vec<&UpdateCandidate>) = search
+            .candidates
+            .iter()
+            .filter(matches_filter)
+            .partition(|c| c.locator.kind().is_app_source());
         let mut selected = std::mem::take(&mut self.selected);
         egui::ScrollArea::vertical().show(ui, |ui| {
             if !drivers.is_empty() {
@@ -680,11 +738,26 @@ impl App {
                 ui.label(RichText::new(format!("Aplicativos ({})", apps.len())).strong());
                 Self::candidates_table(ui, "apps", &apps, &mut selected);
             }
+            if drivers.is_empty() && apps.is_empty() {
+                ui.label("Nenhuma atualização corresponde ao filtro.");
+            }
         });
         let all_safe: Vec<String> = search
             .candidates
             .iter()
             .filter(|c| c.risk != RiskLevel::High)
+            .map(|c| c.id.clone())
+            .collect();
+        let drivers_safe: Vec<String> = search
+            .candidates
+            .iter()
+            .filter(|c| !c.locator.kind().is_app_source() && c.risk != RiskLevel::High)
+            .map(|c| c.id.clone())
+            .collect();
+        let apps_safe: Vec<String> = search
+            .candidates
+            .iter()
+            .filter(|c| c.locator.kind().is_app_source() && c.risk != RiskLevel::High)
             .map(|c| c.id.clone())
             .collect();
         let chosen: Vec<UpdateCandidate> = search
@@ -693,11 +766,18 @@ impl App {
             .filter(|c| selected.contains(&c.id))
             .cloned()
             .collect();
+        self.updates_filter = filter;
         self.selected = selected;
         ui.separator();
         ui.horizontal(|ui| {
             if ui.button("Marcar todos (seguros)").clicked() {
                 self.selected = all_safe.into_iter().collect();
+            }
+            if ui.button("Só drivers").clicked() {
+                self.selected = drivers_safe.into_iter().collect();
+            }
+            if ui.button("Só apps").clicked() {
+                self.selected = apps_safe.into_iter().collect();
             }
             if ui.button("Desmarcar todos").clicked() {
                 self.selected.clear();
@@ -843,6 +923,10 @@ impl App {
                 &mut self.settings.allow_without_restore_point,
                 "Seguir sem ponto de restauração novo (o Windows cria no máximo 1 a cada 24 h)",
             );
+            ui.checkbox(
+                &mut self.settings.winget_include_unknown,
+                "Incluir aplicativos cuja versão instalada o winget não identifica (--include-unknown)",
+            );
         }
         if self.settings != before {
             self.settings
@@ -886,6 +970,32 @@ impl App {
             egui::ScrollArea::vertical().max_height(ctx.content_rect().height() * 0.6).show(ui, |ui| {
                 if let Some(elevated) = &planned.preview.elevated {
                     plan_section(ui, elevated);
+                    if elevated.plan.actions.iter().any(|a| {
+                        matches!(
+                            a.action,
+                            calango_core::plan::PrivilegedAction::Linux(
+                                calango_core::plan::LinuxAction::FwupdUpdate { .. }
+                            )
+                        )
+                    }) {
+                        ui.colored_label(
+                            Color32::from_rgb(200, 130, 0),
+                            "Aviso (firmware): não há cópia do firmware; voltar à versão anterior depende de o LVFS ainda publicá-la e de o dispositivo aceitar downgrade.",
+                        );
+                    }
+                    if elevated.plan.actions.iter().any(|a| {
+                        matches!(
+                            a.action,
+                            calango_core::plan::PrivilegedAction::Windows(
+                                calango_core::plan::WindowsAction::RestoreDriver { .. }
+                            )
+                        )
+                    }) {
+                        ui.colored_label(
+                            Color32::from_rgb(200, 130, 0),
+                            "Aviso (rollback): após restaurar, o Windows Update pode voltar a oferecer o driver novo.",
+                        );
+                    }
                 }
                 if let Some(user) = &planned.preview.user {
                     ui.add_space(8.0);

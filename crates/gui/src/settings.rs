@@ -17,6 +17,8 @@ pub struct Settings {
     pub windows_update_direct: bool,
     /// Windows: seguir sem ponto de restauração novo (limite de 1 a cada 24 h).
     pub allow_without_restore_point: bool,
+    /// Windows: incluir aplicativos cuja versão instalada o winget não consegue identificar.
+    pub winget_include_unknown: bool,
     /// Procurar versão nova do DriverCalango ao abrir.
     pub check_self_update: bool,
 }
@@ -29,6 +31,7 @@ impl Default for Settings {
             vendor_tools: false,
             windows_update_direct: false,
             allow_without_restore_point: false,
+            winget_include_unknown: true,
             check_self_update: true,
         }
     }

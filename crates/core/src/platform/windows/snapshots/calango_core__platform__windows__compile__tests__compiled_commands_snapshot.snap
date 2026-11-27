@@ -123,6 +123,7 @@ expression: rendered
   },
   {
     "action": {
+      "direct": false,
       "op": "install-windows-update",
       "revision": 201,
       "update_id": "5f3cb6a2-8d4e-4f61-9c0b-2e7a1d93c4b8"

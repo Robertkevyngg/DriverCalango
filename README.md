@@ -2,8 +2,9 @@
 
 Detecção, backup e atualização de **drivers, firmware e aplicativos** para **Windows 10/11 e
 Linux**, em Rust. Open-source, sem bloatware, sem telemetria: só canais oficiais (Windows
-Update, LVFS/fwupd, repositórios da distro, Snap, Flatpak, winget), **backup obrigatório antes
-de qualquer mudança**, rollback e `--dry-run` que mostra exatamente os comandos que rodariam.
+Update, LVFS/fwupd, repositórios da distro, Snap, Flatpak, Homebrew, winget/Microsoft Store e
+Chocolatey), **backup obrigatório antes de qualquer mudança**, rollback e `--dry-run` que
+mostra exatamente os comandos que rodariam.
 
 Arquitetura em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · releases e assinatura em
 [docs/RELEASES.md](docs/RELEASES.md).
@@ -32,6 +33,7 @@ administrador — uma única vez. Em **Backups**, cada backup pode ser conferido
 ```bash
 calango scan                                 # dispositivos, drivers, firmware (sem privilégios)
 calango updates                              # drivers/firmware e aplicativos com atualização
+calango updates --apps-only                  # só aplicativos (distro, Snap, Flatpak, Brew, winget, Choco)
 calango update --all --dry-run               # o plano completo, comando a comando, sem alterar nada
 calango update --all                         # aplica: backup + atualização (pede a senha uma vez)
 calango update --candidate pkg:linux-firmware

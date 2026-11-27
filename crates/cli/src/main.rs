@@ -146,6 +146,7 @@ async fn run(cli: Cli) -> ExitCode {
 
     let session = Session {
         json: cli.json,
+        quiet: cli.quiet,
         ctx,
         user_paths,
     };
@@ -164,6 +165,7 @@ async fn run(cli: Cli) -> ExitCode {
     };
     match result {
         Ok(Outcome::Success) => ExitCode::SUCCESS,
+        Ok(Outcome::Failed) => ExitCode::FAILURE,
         Ok(Outcome::Partial) => ExitCode::from(3),
         Ok(Outcome::Cancelled) => ExitCode::from(4),
         Err(err) => {

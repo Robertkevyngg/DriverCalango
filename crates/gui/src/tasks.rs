@@ -162,6 +162,7 @@ impl Services {
                 local_inf_dir: (!settings.inf_dir.trim().is_empty())
                     .then(|| PathBuf::from(settings.inf_dir.trim())),
                 vendor_tools: settings.vendor_tools,
+                winget_include_unknown: settings.winget_include_unknown,
             },
         })?;
         let engine = Engine::new(

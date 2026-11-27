@@ -4,6 +4,7 @@
 //! que devolvem JSON. Compila em qualquer SO — os testes rodam no Linux com saídas
 //! capturadas (fixtures) do PowerShell.
 
+mod choco;
 mod compile;
 mod inventory;
 mod local_inf;
@@ -20,7 +21,9 @@ use std::time::Duration;
 use async_trait::async_trait;
 use serde::Deserialize;
 
-use crate::backup::{BackupContent, BackupDraft, BackupEntry, BackupManifest, RestorePointStatus};
+use crate::backup::{
+    BackupContent, BackupDraft, BackupEntry, BackupManifest, RestorePointStatus, is_safe_relative,
+};
 use crate::error::{CoreError, Result};
 use crate::exec::{CommandOutput, CommandRunner, CommandSpec, Effect, Tool, ToolLocator};
 use crate::fsutil;
@@ -29,21 +32,22 @@ use crate::integrity::{Evidence, IntegrityError, Verified};
 use crate::model::{Capabilities, DeviceId, Platform, ScanReport, UpdateTarget};
 use crate::paths::SystemPaths;
 use crate::plan::{
-    CommonAction, PrivilegedAction, SignaturePolicy, Step, UserAction, UserPlan, Verification,
-    WindowsAction,
+    CommonAction, PackageSpec, PrivilegedAction, SignaturePolicy, Step, UserAction, UserPlan,
+    Verification, WindowsAction,
 };
 use crate::platform::{
     ActionNote, BackendEnv, PlatformBackend, ProbeOutcome, ScanOptions, ScanOutcome, SourceOptions,
     StepOutput, UpdateSource, compile_common, tool_statuses, wrong_platform,
 };
 use crate::progress::{OpContext, ProgressEvent};
-use crate::validate::{BackupSlotName, DeviceInstanceId, OemInf, RestorePointLabel};
+use crate::validate::{BackupSlotName, DeviceInstanceId, OemInf, PackageName, RestorePointLabel};
 
-const TOOLS: [Tool; 4] = [
+const TOOLS: [Tool; 5] = [
     Tool::WindowsPowerShell,
     Tool::PnpUtil,
     Tool::Icacls,
     Tool::Winget,
+    Tool::Choco,
 ];
 
 /// Assinante dos catálogos WHQL e de atestação (a Microsoft assina os dois).
@@ -214,6 +218,10 @@ impl PlatformBackend for WindowsBackend {
             }),
             Arc::new(winget::WingetSource {
                 runner: Arc::clone(&self.runner),
+                include_unknown: self.sources.winget_include_unknown,
+            }),
+            Arc::new(choco::ChocoSource {
+                runner: Arc::clone(&self.runner),
             }),
         ];
         if let Some(folder) = &self.sources.local_inf_dir {
@@ -229,8 +237,9 @@ impl PlatformBackend for WindowsBackend {
         sources
     }
 
-    /// Ponto de restauração + export dos pacotes **de terceiros** dos dispositivos-alvo.
-    /// Drivers inbox não são exportados: o próprio Windows os restaura.
+    /// Ponto de restauração + export dos pacotes **de terceiros** dos dispositivos-alvo +
+    /// snapshot de pacotes Chocolatey. Drivers inbox não são exportados: o próprio Windows
+    /// os restaura.
     fn plan_backup(
         &self,
         report: &ScanReport,
@@ -245,29 +254,46 @@ impl PlatformBackend for WindowsBackend {
             WindowsAction::CreateRestorePoint { label },
         )];
         let mut exported: Vec<OemInf> = Vec::new();
+        let mut choco_packages: Vec<PackageName> = Vec::new();
         for target in targets {
-            let UpdateTarget::Device(id) = target else {
-                continue;
-            };
-            let Some(inf) = report
-                .inventory
-                .device(id)
-                .and_then(|d| d.driver.as_ref()?.inf_name.as_deref())
-                .and_then(|inf| OemInf::from_str(inf).ok())
-            else {
-                continue;
-            };
-            if exported
-                .iter()
-                .any(|e| e.as_str().eq_ignore_ascii_case(inf.as_str()))
-            {
-                continue;
+            match target {
+                UpdateTarget::Device(id) => {
+                    let Some(inf) = report
+                        .inventory
+                        .device(id)
+                        .and_then(|d| d.driver.as_ref()?.inf_name.as_deref())
+                        .and_then(|inf| OemInf::from_str(inf).ok())
+                    else {
+                        continue;
+                    };
+                    if exported
+                        .iter()
+                        .any(|e| e.as_str().eq_ignore_ascii_case(inf.as_str()))
+                    {
+                        continue;
+                    }
+                    exported.push(inf.clone());
+                    actions.push(PrivilegedAction::Windows(WindowsAction::ExportDriver {
+                        published_name: inf,
+                        slot: slot.clone(),
+                        device: DeviceInstanceId::from_str(&id.0)?,
+                    }));
+                }
+                UpdateTarget::App { id } => {
+                    if let Some(name) = id.strip_prefix("choco:") {
+                        let name = PackageName::from_str(name)?;
+                        if !choco_packages.contains(&name) {
+                            choco_packages.push(name);
+                        }
+                    }
+                }
+                UpdateTarget::Firmware { .. } | UpdateTarget::Package { .. } => {}
             }
-            exported.push(inf.clone());
-            actions.push(PrivilegedAction::Windows(WindowsAction::ExportDriver {
-                published_name: inf,
+        }
+        if !choco_packages.is_empty() {
+            actions.push(PrivilegedAction::Windows(WindowsAction::SnapshotChoco {
                 slot: slot.clone(),
-                device: DeviceInstanceId::from_str(&id.0)?,
+                packages: choco_packages,
             }));
         }
         actions.push(PrivilegedAction::Common(CommonAction::CommitBackup {
@@ -277,41 +303,54 @@ impl PlatformBackend for WindowsBackend {
     }
 
     /// Para cada driver exportado: devolve o pacote antigo e remove o que está instalado agora.
+    /// Para pacotes Chocolatey no backup: restaura as versões registradas.
     fn plan_rollback(
         &self,
         report: &ScanReport,
         manifest: &Verified<BackupManifest>,
     ) -> Result<Vec<PrivilegedAction>> {
         let manifest = manifest.get();
-        Ok(manifest
-            .entries
-            .iter()
-            .filter_map(|entry| {
-                let BackupContent::ExportedDriver { published_name, .. } = &entry.content else {
-                    return None;
-                };
-                let current = match &entry.target {
-                    UpdateTarget::Device(id) => report
-                        .inventory
-                        .device(id)
-                        .and_then(|d| d.driver.as_ref()?.inf_name.as_deref())
-                        .and_then(|inf| OemInf::from_str(inf).ok()),
-                    _ => None,
-                };
-                let remove =
-                    current.filter(|c| !c.as_str().eq_ignore_ascii_case(published_name.as_str()));
-                Some(PrivilegedAction::Windows(WindowsAction::RestoreDriver {
-                    backup: manifest.id.clone(),
-                    published_name: published_name.clone(),
-                    remove,
-                }))
-            })
-            .collect())
+        let mut actions = Vec::new();
+        let mut choco_restore = Vec::new();
+        for entry in &manifest.entries {
+            match &entry.content {
+                BackupContent::ExportedDriver { published_name, .. } => {
+                    let current = match &entry.target {
+                        UpdateTarget::Device(id) => report
+                            .inventory
+                            .device(id)
+                            .and_then(|d| d.driver.as_ref()?.inf_name.as_deref())
+                            .and_then(|inf| OemInf::from_str(inf).ok()),
+                        _ => None,
+                    };
+                    let remove = current
+                        .filter(|c| !c.as_str().eq_ignore_ascii_case(published_name.as_str()));
+                    actions.push(PrivilegedAction::Windows(WindowsAction::RestoreDriver {
+                        backup: manifest.id.clone(),
+                        published_name: published_name.clone(),
+                        remove,
+                    }));
+                }
+                BackupContent::ChocoPackage { name, version } => {
+                    choco_restore.push(PackageSpec {
+                        name: name.clone(),
+                        version: Some(version.clone()),
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !choco_restore.is_empty() {
+            actions.push(PrivilegedAction::Windows(WindowsAction::ChocoRestore {
+                packages: choco_restore,
+            }));
+        }
+        Ok(actions)
     }
 
     fn compile(&self, action: &PrivilegedAction) -> Result<Vec<Step>> {
         match action {
-            PrivilegedAction::Windows(windows) => compile::compile(windows, &self.paths, self.wu),
+            PrivilegedAction::Windows(windows) => compile::compile(windows, &self.paths),
             PrivilegedAction::Common(common) => Ok(compile_common(common)),
             PrivilegedAction::Linux(_) => Err(wrong_platform(Platform::Windows, action)),
         }
@@ -381,6 +420,22 @@ impl PlatformBackend for WindowsBackend {
                 Ok(ActionNote::default())
             }
             WindowsAction::InstallWindowsUpdate { .. } => windows_update_result(outputs),
+            WindowsAction::SnapshotChoco { packages, .. } => {
+                if let Some(output) = StepOutput::find(outputs, choco::LIST_KEY) {
+                    for (name, version) in choco::parse_list(&output.stdout_text()) {
+                        if packages.contains(&name) {
+                            draft.entries.push(BackupEntry {
+                                target: UpdateTarget::App {
+                                    id: format!("choco:{name}"),
+                                },
+                                content: BackupContent::ChocoPackage { name, version },
+                                files: Vec::new(),
+                            });
+                        }
+                    }
+                }
+                Ok(ActionNote::default())
+            }
             _ => Ok(ActionNote::default()),
         }
     }
@@ -391,7 +446,16 @@ impl PlatformBackend for WindowsBackend {
                 (serde_json::json!({ "path": path }), *policy, path)
             }
             Verification::DriverPackageSignature { inf, policy } => {
-                (serde_json::json!({ "inf": inf }), *policy, inf)
+                // Quando o `.inf` copiado existe no disco (worker real no Windows), resolve
+                // o `CatalogFile` pelo parser completo de INF do Rust (UTF-16/UTF-8, `[Strings]`,
+                // `; comentários`, decorações `NTamd64`), recusa links e passa o `.cat` exato.
+                let params = if inf.as_path().is_file() {
+                    let catalog = resolve_staged_catalog(inf.as_path())?;
+                    serde_json::json!({ "path": catalog.to_string_lossy() })
+                } else {
+                    serde_json::json!({ "inf": inf })
+                };
+                (params, *policy, inf)
             }
             other => {
                 return Err(CoreError::Unsupported(format!("verificação {other:?}")));
@@ -445,11 +509,21 @@ impl PlatformBackend for WindowsBackend {
 
     fn compile_user(&self, action: &UserAction) -> Result<Vec<Step>> {
         match action {
-            UserAction::WingetUpgrade { id, version } => {
-                Ok(vec![Step::run(winget::upgrade_spec(id, version.as_ref()))])
-            }
+            UserAction::WingetUpgrade {
+                id,
+                version,
+                origin,
+                include_unknown,
+            } => Ok(vec![Step::run(winget::upgrade_spec(
+                id,
+                version.as_ref(),
+                *origin,
+                *include_unknown,
+            ))]),
             UserAction::WingetInstall { id } => Ok(vec![Step::run(winget::install_spec(id))]),
-            UserAction::FlatpakUserUpdate { .. } => Err(CoreError::Unsupported(action.describe())),
+            UserAction::FlatpakUserUpdate { .. } | UserAction::BrewUpgrade { .. } => {
+                Err(CoreError::Unsupported(action.describe()))
+            }
         }
     }
 
@@ -466,16 +540,54 @@ impl PlatformBackend for WindowsBackend {
         if wanted.is_empty() {
             return Ok(serde_json::Value::Null);
         }
-        let rows: Vec<serde_json::Value> = winget::upgradable(&*self.runner, ctx)
-            .await?
-            .into_iter()
-            .filter(|row| wanted.contains(&row.id.as_str()))
-            .map(
-                |row| serde_json::json!({ "id": row.id, "name": row.name, "version": row.version }),
-            )
-            .collect();
+        let rows: Vec<serde_json::Value> =
+            winget::upgradable(&*self.runner, self.sources.winget_include_unknown, ctx)
+                .await?
+                .rows
+                .into_iter()
+                .filter(|row| wanted.contains(&row.id.as_str()))
+                .map(|row| {
+                    serde_json::json!({
+                        "id": row.id,
+                        "name": row.name,
+                        "version": row.version,
+                        "origin": row.origin,
+                    })
+                })
+                .collect();
         Ok(serde_json::json!({ "winget": rows }))
     }
+}
+
+/// Resolve o `CatalogFile` declarado em um `.inf` já copiado para a pasta protegida, usando o
+/// parser completo (`inf.rs`) e recusando caminhos relativos inseguros ou links simbólicos.
+fn resolve_staged_catalog(inf_path: &Path) -> Result<std::path::PathBuf> {
+    let bytes = fsutil::read_limited(inf_path, 8 * 1024 * 1024)?;
+    let parsed = inf::parse(&bytes);
+    let arch = inf::InfArch::from_arch(std::env::consts::ARCH);
+    let catalog = parsed.catalog_file(arch).ok_or_else(|| {
+        CoreError::Integrity(IntegrityError::BadSignature {
+            path: inf_path.to_path_buf(),
+            status: "o .inf não declara CatalogFile".into(),
+        })
+    })?;
+    let relative = Path::new(&catalog);
+    if !is_safe_relative(relative) {
+        return Err(CoreError::Integrity(IntegrityError::BadSignature {
+            path: inf_path.to_path_buf(),
+            status: "CatalogFile aponta para fora da pasta do pacote".into(),
+        }));
+    }
+    let folder = inf_path.parent().ok_or_else(|| {
+        CoreError::Policy(format!(
+            "{} não está dentro de uma pasta",
+            inf_path.display()
+        ))
+    })?;
+    let full = folder.join(relative);
+    // Confirma que existe e não é link simbólico/junção.
+    let _ = fsutil::open_nofollow(&full)?;
+    Ok(full)
 }
 
 #[derive(Debug, Default, Deserialize)]

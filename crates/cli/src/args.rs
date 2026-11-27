@@ -84,7 +84,11 @@ pub enum SourceArg {
     System,
     Snap,
     Flatpak,
+    /// Aplicativos instalados via Homebrew (Linux).
+    Brew,
     Winget,
+    /// Aplicativos instalados via Chocolatey (Windows).
+    Choco,
     /// Ferramenta oficial de drivers do fabricante da GPU (exige --vendor-tools).
     Vendor,
 }
@@ -100,7 +104,9 @@ impl From<SourceArg> for SourceKind {
             SourceArg::System => Self::SystemPackages,
             SourceArg::Snap => Self::Snap,
             SourceArg::Flatpak => Self::Flatpak,
+            SourceArg::Brew => Self::Brew,
             SourceArg::Winget => Self::Winget,
+            SourceArg::Choco => Self::Chocolatey,
             SourceArg::Vendor => Self::VendorTools,
         }
     }
@@ -113,12 +119,20 @@ pub struct SourceArgs {
     pub sources: Vec<SourceArg>,
 
     /// Só drivers e firmware (deixa os aplicativos de fora).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "apps_only")]
     pub drivers_only: bool,
+
+    /// Só aplicativos (deixa drivers e firmware de fora).
+    #[arg(long, conflicts_with = "drivers_only")]
+    pub apps_only: bool,
 
     /// Windows: consultar o Windows Update da Microsoft mesmo com WSUS/política corporativa.
     #[arg(long)]
     pub windows_update_direct: bool,
+
+    /// Windows: ocultar aplicativos cuja versão instalada o winget não consegue identificar.
+    #[arg(long)]
+    pub no_unknown_apps: bool,
 
     /// Windows: pasta com pacotes de driver (.inf) baixados do site do fabricante. Só pacotes
     /// com assinatura WHQL/atestação da Microsoft são instalados.
@@ -207,6 +221,11 @@ pub struct RollbackArgs {
 
     #[command(flatten)]
     pub apply: ApplyArgs,
+
+    /// Windows: seguir mesmo se o Windows não criar um ponto de restauração novo (útil ao
+    /// desfazer uma atualização nas últimas 24 h).
+    #[arg(long)]
+    pub allow_without_restore_point: bool,
 }
 
 #[derive(Debug, Args)]
@@ -246,14 +265,35 @@ mod tests {
         let cli =
             Cli::try_parse_from(["calango", "update", "--all", "--dry-run", "--json"]).unwrap();
         assert!(cli.json);
-        let cli = Cli::try_parse_from(["calango", "rollback", "20261127T120000Z-0193a3f2", "-y"])
-            .unwrap();
+        let cli = Cli::try_parse_from([
+            "calango",
+            "rollback",
+            "20261127T120000Z-0193a3f2",
+            "-y",
+            "--allow-without-restore-point",
+        ])
+        .unwrap();
         assert!(matches!(
             cli.command,
             Command::Rollback(RollbackArgs {
                 apply: ApplyArgs { yes: true, .. },
+                allow_without_restore_point: true,
                 ..
             })
         ));
+        let cli = Cli::try_parse_from(["calango", "updates", "--apps-only"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Updates(UpdatesArgs {
+                sources: SourceArgs {
+                    apps_only: true,
+                    drivers_only: false,
+                    ..
+                }
+            })
+        ));
+        assert!(
+            Cli::try_parse_from(["calango", "updates", "--apps-only", "--drivers-only"]).is_err()
+        );
     }
 }

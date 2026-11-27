@@ -127,6 +127,7 @@ impl UpdateSource for WindowsUpdateSource {
     }
 
     fn plan_install(&self, candidates: &[UpdateCandidate]) -> Result<Vec<PlannedInstall>> {
+        let direct = self.options.query_microsoft_directly;
         Ok(candidates
             .iter()
             .enumerate()
@@ -138,6 +139,7 @@ impl UpdateSource for WindowsUpdateSource {
                     PrivilegedAction::Windows(WindowsAction::InstallWindowsUpdate {
                         update_id: *update_id,
                         revision: *revision,
+                        direct,
                     }),
                     vec![i],
                 )),

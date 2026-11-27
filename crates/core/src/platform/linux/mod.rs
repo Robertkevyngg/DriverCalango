@@ -5,6 +5,7 @@
 //! comandos só enriquecem. Cada fonte que falha vira [`ScanWarning`], nunca erro fatal.
 //! Compila em qualquer SO: os testes usam `FakeFs` + `FakeRunner`.
 
+mod brew;
 mod compile;
 mod dkms;
 mod flatpak;
@@ -52,7 +53,7 @@ use crate::validate::{
     PackageName, PacmanCacheFile, SnapName, SnapRevision,
 };
 
-const TOOLS: [Tool; 16] = [
+const TOOLS: [Tool; 17] = [
     Tool::Lspci,
     Tool::Lsusb,
     Tool::Modinfo,
@@ -69,7 +70,34 @@ const TOOLS: [Tool; 16] = [
     Tool::Sudo,
     Tool::Snap,
     Tool::Flatpak,
+    Tool::Brew,
 ];
+
+pub(super) const LSUSB_KEY: &str = "linux.lsusb";
+
+fn lsusb_spec() -> CommandSpec {
+    CommandSpec::read_only(
+        LSUSB_KEY,
+        Tool::Lsusb,
+        "Ler nomes de dispositivos USB ausentes no sysfs (lsusb)",
+    )
+    .c_locale()
+}
+
+/// `Bus 001 Device 004: ID 8087:0026 Intel Corp. AX201 Bluetooth` → `(0x8087, 0x0026) => "Intel Corp. AX201 Bluetooth"`.
+fn parse_lsusb(text: &str) -> BTreeMap<(u16, u16), String> {
+    text.lines()
+        .filter_map(|line| {
+            let (_, after_id) = line.split_once(" ID ")?;
+            let (vid_pid, name) = after_id.split_once(' ')?;
+            let (vid, pid) = vid_pid.split_once(':')?;
+            let vid = u16::from_str_radix(vid, 16).ok()?;
+            let pid = u16::from_str_radix(pid, 16).ok()?;
+            let name = name.trim();
+            (!name.is_empty()).then(|| ((vid, pid), name.to_owned()))
+        })
+        .collect()
+}
 
 #[derive(Debug)]
 pub struct LinuxBackend {
@@ -142,18 +170,24 @@ impl LinuxBackend {
         }
     }
 
-    /// `modinfo` (em paralelo) só para os módulos que de fato servem a dispositivos.
+    /// `modinfo` (em paralelo) só para os módulos carregados que de fato servem a dispositivos
+    /// (drivers compilados built-in no kernel, como `pcieportdrv`, não estão em `/proc/modules`).
     async fn enrich_with_modinfo(
         &self,
         inventory: &mut Inventory,
         ctx: &OpContext,
         warnings: &mut Vec<ScanWarning>,
     ) {
+        let loaded_names: BTreeSet<&str> = inventory
+            .kernel_modules
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect();
         let wanted: BTreeSet<String> = inventory
             .devices
             .iter()
             .filter_map(|d| d.driver.as_ref()?.module.clone())
-            .filter(|m| modules::is_module_name(m))
+            .filter(|m| loaded_names.contains(m.as_str()) && modules::is_module_name(m))
             .collect();
         let mut tasks = JoinSet::new();
         for module in wanted {
@@ -359,7 +393,8 @@ impl PlatformBackend for LinuxBackend {
     }
 
     async fn probe(&self, _ctx: &OpContext) -> Result<ProbeOutcome> {
-        let capabilities = self.capabilities();
+        let mut capabilities = self.capabilities();
+        capabilities.secure_boot = system::detect_secure_boot(&*self.fs);
         let (system, warnings) = system::read_system(&*self.fs, &capabilities);
         Ok(ProbeOutcome {
             system,
@@ -370,6 +405,7 @@ impl PlatformBackend for LinuxBackend {
 
     async fn scan(&self, options: &ScanOptions, ctx: &OpContext) -> Result<ScanOutcome> {
         let mut capabilities = self.capabilities();
+        capabilities.secure_boot = system::detect_secure_boot(&*self.fs);
         let (system, mut warnings) = system::read_system(&*self.fs, &capabilities);
         let mut inventory = Inventory::default();
 
@@ -383,7 +419,29 @@ impl PlatformBackend for LinuxBackend {
         }
         if options.include_usb {
             ctx.emit(ProgressEvent::ScanPhase { name: "USB".into() });
-            inventory.devices.extend(sysfs::usb_devices(&*self.fs));
+            let mut usb = sysfs::usb_devices(&*self.fs);
+            let needs_names = usb
+                .iter()
+                .any(|d| d.product.as_ref().is_some_and(|p| p.name.is_none()));
+            if needs_names && options.resolve_names && capabilities.has(Tool::Lsusb) {
+                match self.run_text(&lsusb_spec(), ctx).await {
+                    Ok(text) => {
+                        let names = parse_lsusb(&text);
+                        for device in &mut usb {
+                            if let (Some(vendor), Some(product)) =
+                                (&device.vendor, device.product.as_mut())
+                                && product.name.is_none()
+                                && let Some(name) = names.get(&(vendor.id, product.id))
+                            {
+                                device.name.clone_from(name);
+                                product.name = Some(name.clone());
+                            }
+                        }
+                    }
+                    Err(err) => warnings.push(warning("lsusb", err.to_string())),
+                }
+            }
+            inventory.devices.extend(usb);
         }
 
         let mut dkms_modules = BTreeSet::new();
@@ -409,6 +467,27 @@ impl PlatformBackend for LinuxBackend {
             }
         }
         link_driver_info(&mut inventory, &dkms_modules);
+        if capabilities.secure_boot == Some(true) {
+            let unsigned: Vec<&str> = inventory
+                .devices
+                .iter()
+                .filter_map(|d| d.driver.as_ref())
+                .filter(|d| {
+                    matches!(d.origin, DriverOrigin::KernelOutOfTree { .. }) && d.signer.is_none()
+                })
+                .map(|d| d.name.as_str())
+                .collect();
+            if !unsigned.is_empty() {
+                warnings.push(warning(
+                    "Secure Boot",
+                    format!(
+                        "Secure Boot ativo com módulo(s) fora da árvore sem assinatura ({}); \
+                         atualizações de DKMS/drivers proprietários exigem chave MOK registrada",
+                        unsigned.join(", ")
+                    ),
+                ));
+            }
+        }
 
         if options.include_firmware && capabilities.has(Tool::Fwupdmgr) {
             ctx.emit(ProgressEvent::ScanPhase {
@@ -465,12 +544,14 @@ impl PlatformBackend for LinuxBackend {
             Arc::new(packages::SystemPackagesSource { runner: runner() }),
             Arc::new(snap::SnapSource { runner: runner() }),
             Arc::new(flatpak::FlatpakSource { runner: runner() }),
+            Arc::new(brew::BrewSource { runner: runner() }),
         ]
     }
 
     /// Snapshot das versões atuais de **todos** os pacotes de driver/firmware/kernel (não só
     /// dos alvos: dependências também mudam), dos pacotes, snaps e Flatpaks do sistema que
-    /// são alvo e, se houver firmware na lista, do fwupd.
+    /// são alvo e, se houver firmware na lista, do fwupd. No Arch (`pacman -Syu`), registra
+    /// todos os pacotes instalados porque a atualização é sempre do sistema inteiro.
     fn plan_backup(
         &self,
         report: &ScanReport,
@@ -488,10 +569,12 @@ impl PlatformBackend for LinuxBackend {
             .iter()
             .filter_map(|p| PackageName::from_str(&p.name).ok())
             .collect();
+        let mut has_package_target = false;
         let (mut snaps, mut flatpaks) = (Vec::new(), Vec::new());
         for target in targets {
             match target {
                 UpdateTarget::Package { name } => {
+                    has_package_target = true;
                     if let Ok(name) = PackageName::from_str(name)
                         && !packages.contains(&name)
                     {
@@ -506,6 +589,15 @@ impl PlatformBackend for LinuxBackend {
                     }
                 }
                 UpdateTarget::Device(_) | UpdateTarget::Firmware { .. } => {}
+            }
+        }
+        if manager == Some(PackageManagerKind::Pacman) && has_package_target {
+            for pkg in &report.inventory.system_packages {
+                if let Ok(name) = PackageName::from_str(&pkg.name)
+                    && !packages.contains(&name)
+                {
+                    packages.push(name);
+                }
             }
         }
         let firmware = targets
@@ -598,7 +690,9 @@ impl PlatformBackend for LinuxBackend {
                         }));
                     }
                 }
-                BackupContent::ExportedDriver { .. } | BackupContent::KernelModules { .. } => {}
+                BackupContent::ExportedDriver { .. }
+                | BackupContent::KernelModules { .. }
+                | BackupContent::ChocoPackage { .. } => {}
             }
         }
         let mut package_actions = Vec::new();
@@ -753,13 +847,17 @@ impl PlatformBackend for LinuxBackend {
                 commit.as_ref(),
                 format!("Atualizar o Flatpak do usuário {flatpak_ref}"),
             ))]),
+            UserAction::BrewUpgrade { name, kind } => {
+                Ok(vec![Step::run(brew::upgrade_spec(name, *kind))])
+            }
             other => Err(CoreError::Unsupported(other.describe())),
         }
     }
 
-    /// Commits atuais dos Flatpaks do usuário que o plano vai atualizar.
+    /// Commits/versões atuais dos aplicativos do usuário (Flatpak `--user`, Homebrew) antes de atualizar.
     async fn user_snapshot(&self, plan: &UserPlan, ctx: &OpContext) -> Result<serde_json::Value> {
-        let wanted: Vec<&str> = plan
+        let mut out = serde_json::Map::new();
+        let wanted_flatpaks: Vec<&str> = plan
             .actions
             .iter()
             .filter_map(|a| match &a.action {
@@ -767,18 +865,41 @@ impl PlatformBackend for LinuxBackend {
                 _ => None,
             })
             .collect();
-        if wanted.is_empty() {
-            return Ok(serde_json::Value::Null);
+        if !wanted_flatpaks.is_empty() {
+            let text = self
+                .run_text(&flatpak::list_spec(FlatpakInstallation::User), ctx)
+                .await?;
+            let rows: Vec<serde_json::Value> = flatpak::parse_rows(&text)
+                .into_iter()
+                .filter(|r| wanted_flatpaks.contains(&r.flatpak_ref.as_str()))
+                .map(|r| {
+                    serde_json::json!({ "ref": r.flatpak_ref, "version": r.version, "commit": r.commit })
+                })
+                .collect();
+            out.insert("flatpak_user".into(), serde_json::Value::Array(rows));
         }
-        let text = self
-            .run_text(&flatpak::list_spec(FlatpakInstallation::User), ctx)
-            .await?;
-        let rows: Vec<serde_json::Value> = flatpak::parse_rows(&text)
-            .into_iter()
-            .filter(|r| wanted.contains(&r.flatpak_ref.as_str()))
-            .map(|r| serde_json::json!({ "ref": r.flatpak_ref, "version": r.version, "commit": r.commit }))
+        let wanted_brew: Vec<&str> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match &a.action {
+                UserAction::BrewUpgrade { name, .. } => Some(name.as_str()),
+                _ => None,
+            })
             .collect();
-        Ok(serde_json::json!({ "flatpak_user": rows }))
+        if !wanted_brew.is_empty() {
+            let text = self.run_text(&brew::outdated_spec(), ctx).await?;
+            let rows: Vec<serde_json::Value> = brew::parse_outdated(&text)?
+                .into_iter()
+                .filter(|r| wanted_brew.contains(&r.name.as_str()))
+                .map(|r| serde_json::json!({ "name": r.name, "kind": r.kind, "version": r.installed }))
+                .collect();
+            out.insert("brew".into(), serde_json::Value::Array(rows));
+        }
+        Ok(if out.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Object(out)
+        })
     }
 
     async fn simulate(

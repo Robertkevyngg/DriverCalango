@@ -17,8 +17,12 @@ pub trait ToolLocator: Send + Sync + fmt::Debug {
 #[derive(Debug, Clone)]
 pub struct SystemToolLocator {
     windows_root: PathBuf,
+    /// `%ProgramData%`: para o `choco.exe` em `%ProgramData%\chocolatey\bin\choco.exe`.
+    program_data: PathBuf,
     /// `%LOCALAPPDATA%`: só para o alias do `winget.exe` (executado sem elevação).
     local_app_data: Option<PathBuf>,
+    /// `$HOME`: para Homebrew em `~/.linuxbrew/bin/brew` (executado sem elevação).
+    home_dir: Option<PathBuf>,
     unix_dirs: Vec<PathBuf>,
 }
 
@@ -29,9 +33,13 @@ impl SystemToolLocator {
         let windows_root = std::env::var_os("SystemRoot")
             .or_else(|| std::env::var_os("windir"))
             .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+        let program_data = std::env::var_os("ProgramData")
+            .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
         Self {
             windows_root,
+            program_data,
             local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            home_dir: std::env::var_os("HOME").map(PathBuf::from),
             unix_dirs: Self::UNIX_DIRS.iter().map(PathBuf::from).collect(),
         }
     }
@@ -44,6 +52,26 @@ impl SystemToolLocator {
                 }
                 _ => Vec::new(),
             };
+        }
+        if tool == Tool::Choco {
+            return if cfg!(windows) {
+                vec![self.program_data.join(r"chocolatey\bin\choco.exe")]
+            } else {
+                Vec::new()
+            };
+        }
+        if tool == Tool::Brew {
+            if !cfg!(unix) {
+                return Vec::new();
+            }
+            let mut dirs = vec![
+                PathBuf::from("/home/linuxbrew/.linuxbrew/bin/brew"),
+                PathBuf::from("/opt/homebrew/bin/brew"),
+            ];
+            if let Some(home) = &self.home_dir {
+                dirs.push(home.join(".linuxbrew/bin/brew"));
+            }
+            return dirs;
         }
         let windows_relative = match tool {
             Tool::WindowsPowerShell => Some(r"System32\WindowsPowerShell\v1.0\powershell.exe"),

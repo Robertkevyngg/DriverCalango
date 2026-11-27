@@ -217,9 +217,9 @@ pub(super) fn check_all_spec(manager: PackageManagerKind, has_checkupdates: bool
         PackageManagerKind::Apt => CommandSpec::read_only(
             CHECK_ALL_KEY,
             Tool::AptGet,
-            "Simular a atualização de todos os pacotes (apt-get -s upgrade, sem root)",
+            "Simular a atualização de todos os pacotes (apt-get -s --with-new-pkgs upgrade, sem root)",
         )
-        .args(["-s", "upgrade"])
+        .args(["-s", "--with-new-pkgs", "upgrade"])
         .timeout(Duration::from_secs(180)),
         PackageManagerKind::Dnf => CommandSpec::read_only(
             CHECK_ALL_KEY,
@@ -267,6 +267,32 @@ pub(super) struct Change {
 /// `Inst nome [atual] (nova Origem:24.04/noble-updates, Origem:24.04/noble-security [amd64]) []`
 pub(super) fn parse_apt_simulation(text: &str) -> Vec<Change> {
     text.lines().filter_map(parse_apt_line).collect()
+}
+
+/// Pacotes listados após `"The following packages have been kept back:"` (ex.: atualizações
+/// faseadas no Ubuntu ou atualizações que exigiriam remover outro pacote).
+pub(super) fn parse_apt_kept_back(text: &str) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut in_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("The following packages have been kept back:")
+            || trimmed.starts_with("The following upgrades have been deferred due to phasing:")
+        {
+            in_section = true;
+            continue;
+        }
+        if in_section {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                kept.extend(trimmed.split_whitespace().map(str::to_owned));
+            } else {
+                in_section = false;
+            }
+        }
+    }
+    kept.sort();
+    kept.dedup();
+    kept
 }
 
 fn parse_apt_line(line: &str) -> Option<Change> {
@@ -456,16 +482,14 @@ impl UpdateSource for DistroPackagesSource {
         let names: Vec<&str> = installed.keys().copied().collect();
         let spec = check_spec(manager, &names, report.capabilities.has(Tool::Checkupdates));
         let output = self.runner.run(&spec, ctx).await?;
+        let text = output.stdout_text();
         let changes = match output.meaning {
             ExitMeaning::NothingToDo => Vec::new(),
-            _ if output.succeeded() => {
-                let text = output.stdout_text();
-                match manager {
-                    PackageManagerKind::Apt => parse_apt_simulation(&text),
-                    PackageManagerKind::Dnf => parse_dnf_check_update(&text),
-                    PackageManagerKind::Pacman => parse_pacman_updates(&text),
-                }
-            }
+            _ if output.succeeded() => match manager {
+                PackageManagerKind::Apt => parse_apt_simulation(&text),
+                PackageManagerKind::Dnf => parse_dnf_check_update(&text),
+                PackageManagerKind::Pacman => parse_pacman_updates(&text),
+            },
             _ => return Err(ExecError::failed(&spec, &output).into()),
         };
 
@@ -558,16 +582,14 @@ impl UpdateSource for SystemPackagesSource {
         };
         let spec = check_all_spec(manager, report.capabilities.has(Tool::Checkupdates));
         let output = self.runner.run(&spec, ctx).await?;
+        let text = output.stdout_text();
         let changes = match output.meaning {
             ExitMeaning::NothingToDo => Vec::new(),
-            _ if output.succeeded() => {
-                let text = output.stdout_text();
-                match manager {
-                    PackageManagerKind::Apt => parse_apt_simulation(&text),
-                    PackageManagerKind::Dnf => parse_dnf_check_update(&text),
-                    PackageManagerKind::Pacman => parse_pacman_updates(&text),
-                }
-            }
+            _ if output.succeeded() => match manager {
+                PackageManagerKind::Apt => parse_apt_simulation(&text),
+                PackageManagerKind::Dnf => parse_dnf_check_update(&text),
+                PackageManagerKind::Pacman => parse_pacman_updates(&text),
+            },
             _ => return Err(ExecError::failed(&spec, &output).into()),
         };
         let drivers: std::collections::BTreeSet<&str> = report
@@ -620,6 +642,18 @@ impl UpdateSource for SystemPackagesSource {
             })
             .collect::<Vec<_>>();
         let mut warnings = Vec::new();
+        if manager == PackageManagerKind::Apt && output.succeeded() {
+            let kept = parse_apt_kept_back(&text);
+            if !kept.is_empty() {
+                warnings.push(warning(
+                    "apt",
+                    format!(
+                        "pacote(s) retido(s) pelo apt (atualização faseada ou requer remoção): {}",
+                        kept.join(", ")
+                    ),
+                ));
+            }
+        }
         if manager == PackageManagerKind::Pacman && !candidates.is_empty() {
             warnings.push(warning(
                 "pacman",
@@ -804,5 +838,27 @@ kernel.x86_64  6.11.6-300.fc41  updates\n";
         let changes = parse_pacman_updates(pacman);
         assert_eq!(changes.len(), 1);
         assert_eq!(changes[0].new.as_deref(), Some("6.11.6.arch1-1"));
+    }
+
+    #[test]
+    fn parses_apt_kept_back_and_phased_packages() {
+        let text = concat!(
+            "Reading package lists...\n",
+            "The following packages have been kept back:\n",
+            "  firefox libgl1:i386\n",
+            "  mesa-vulkan-drivers\n",
+            "The following upgrades have been deferred due to phasing:\n",
+            "  gnome-shell\n",
+            "0 upgraded, 0 newly installed, 0 to remove and 4 not upgraded.\n",
+        );
+        assert_eq!(
+            parse_apt_kept_back(text),
+            [
+                "firefox",
+                "gnome-shell",
+                "libgl1:i386",
+                "mesa-vulkan-drivers"
+            ]
+        );
     }
 }

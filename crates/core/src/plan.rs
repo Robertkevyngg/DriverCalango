@@ -25,7 +25,9 @@ use uuid::Uuid;
 use crate::backup::BackupId;
 use crate::error::CoreError;
 use crate::exec::CommandSpec;
-use crate::model::{HostFingerprint, PackageManagerKind, Platform, SCHEMA_VERSION};
+use crate::model::{
+    BrewKind, HostFingerprint, PackageManagerKind, Platform, SCHEMA_VERSION, WingetOrigin,
+};
 use crate::validate::{
     BackupSlotName, DeviceInstanceId, FirmwareVersion, FlatpakCommit, FlatpakRef, FwupdDeviceId,
     KernelRelease, OemInf, PackageName, PackageVersion, PacmanCacheFile, RestorePointLabel,
@@ -157,7 +159,13 @@ pub enum WindowsAction {
         inf_sha256: Sha256Digest,
     },
     /// Download + instalação pelo Windows Update Agent (que verifica a assinatura).
-    InstallWindowsUpdate { update_id: Uuid, revision: u32 },
+    InstallWindowsUpdate {
+        update_id: Uuid,
+        revision: u32,
+        /// Consultar o Windows Update da Microsoft mesmo com WSUS/política corporativa.
+        #[serde(default)]
+        direct: bool,
+    },
     /// Rollback: adiciona o pacote exportado e, se houver, remove o novo
     /// (`pnputil /delete-driver <novo> /uninstall`): o PnP volta para o antigo.
     RestoreDriver {
@@ -165,6 +173,15 @@ pub enum WindowsAction {
         published_name: OemInf,
         remove: Option<OemInf>,
     },
+    /// Snapshot das versões atuais de pacotes Chocolatey (para rollback).
+    SnapshotChoco {
+        slot: BackupSlotName,
+        packages: Vec<PackageName>,
+    },
+    /// `choco upgrade <pkg> --version <v> -y --no-progress` (checksums verificados pelo Chocolatey).
+    ChocoUpgrade { packages: Vec<PackageSpec> },
+    /// Rollback de pacotes Chocolatey (`choco upgrade <pkg> --version <v> --allow-downgrade -y`).
+    ChocoRestore { packages: Vec<PackageSpec> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -280,10 +297,14 @@ impl fmt::Display for SignaturePolicy {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum UserAction {
-    /// `winget upgrade --id <id> --exact [--version <v>] --source winget --silent …`.
+    /// `winget upgrade --id <id> --exact [--version <v>] --source <winget|msstore> --silent …`.
     WingetUpgrade {
         id: WingetId,
         version: Option<PackageVersion>,
+        #[serde(default)]
+        origin: WingetOrigin,
+        #[serde(default)]
+        include_unknown: bool,
     },
     /// `winget install --id <id> --exact --source winget --silent …` (ferramenta do fabricante).
     WingetInstall { id: WingetId },
@@ -292,30 +313,52 @@ pub enum UserAction {
         flatpak_ref: FlatpakRef,
         commit: Option<FlatpakCommit>,
     },
+    /// `brew upgrade [--cask] <nome>` (Homebrew no Linux, sempre sem root).
+    BrewUpgrade { name: PackageName, kind: BrewKind },
 }
 
 impl UserAction {
     pub fn describe(&self) -> String {
         match self {
-            Self::WingetUpgrade { id, version } => match version {
-                Some(version) => format!("Atualizar {id} para {version} (winget)"),
-                None => format!("Atualizar {id} (winget)"),
-            },
+            Self::WingetUpgrade {
+                id,
+                version,
+                origin,
+                ..
+            } => {
+                let source = match origin {
+                    WingetOrigin::Winget => "winget",
+                    WingetOrigin::MsStore => "Microsoft Store via winget",
+                };
+                match version {
+                    Some(version) => format!("Atualizar {id} para {version} ({source})"),
+                    None => format!("Atualizar {id} ({source})"),
+                }
+            }
             Self::WingetInstall { id } => format!("Instalar {id} (winget)"),
             Self::FlatpakUserUpdate { flatpak_ref, .. } => {
                 format!("Atualizar o Flatpak do usuário {flatpak_ref}")
             }
+            Self::BrewUpgrade { name, kind } => match kind {
+                BrewKind::Formula => format!("Atualizar a fórmula {name} (Homebrew)"),
+                BrewKind::Cask => format!("Atualizar o cask {name} (Homebrew)"),
+            },
         }
     }
 
     pub const fn trust_note(&self) -> &'static str {
         match self {
+            Self::WingetUpgrade {
+                origin: WingetOrigin::MsStore,
+                ..
+            } => "pacote assinado e verificado pela Microsoft Store (winget)",
             Self::WingetUpgrade { .. } | Self::WingetInstall { .. } => {
                 "hash do instalador conferido pelo winget contra o manifesto do repositório"
             }
             Self::FlatpakUserUpdate { .. } => {
                 "assinatura GPG do repositório verificada pelo Flatpak"
             }
+            Self::BrewUpgrade { .. } => "SHA-256 conferido pelo Homebrew contra a fórmula oficial",
         }
     }
 }
@@ -344,11 +387,15 @@ impl PrivilegedAction {
         match self {
             Self::Windows(action) => match action {
                 WindowsAction::CreateRestorePoint { .. } => Phase::Prepare,
-                WindowsAction::ExportDriver { .. } => Phase::Backup,
+                WindowsAction::ExportDriver { .. } | WindowsAction::SnapshotChoco { .. } => {
+                    Phase::Backup
+                }
                 WindowsAction::VerifyDriverPackage { .. } => Phase::Verify,
                 WindowsAction::InstallDriverPackage { .. }
                 | WindowsAction::InstallWindowsUpdate { .. }
-                | WindowsAction::RestoreDriver { .. } => Phase::Apply,
+                | WindowsAction::RestoreDriver { .. }
+                | WindowsAction::ChocoUpgrade { .. }
+                | WindowsAction::ChocoRestore { .. } => Phase::Apply,
             },
             Self::Linux(action) => match action {
                 LinuxAction::RefreshPackageIndex { .. } => Phase::Prepare,
@@ -373,7 +420,10 @@ impl PrivilegedAction {
     /// Backup ao qual a ação pertence (todas as ações da fase `Backup` têm um).
     pub const fn backup_slot(&self) -> Option<&BackupSlotName> {
         match self {
-            Self::Windows(WindowsAction::ExportDriver { slot, .. })
+            Self::Windows(
+                WindowsAction::ExportDriver { slot, .. }
+                | WindowsAction::SnapshotChoco { slot, .. },
+            )
             | Self::Linux(LinuxAction::SnapshotState { slot, .. })
             | Self::Common(CommonAction::CommitBackup { slot }) => Some(slot),
             _ => None,
@@ -408,6 +458,7 @@ impl PrivilegedAction {
                 WindowsAction::InstallWindowsUpdate {
                     update_id,
                     revision,
+                    ..
                 } => format!(
                     "Baixar e instalar pelo Windows Update a atualização {update_id} (revisão {revision})"
                 ),
@@ -421,6 +472,20 @@ impl PrivilegedAction {
                     ),
                     None => format!("Restaurar {published_name} do backup {backup}"),
                 },
+                WindowsAction::SnapshotChoco { packages, .. } => format!(
+                    "Registrar as versões atuais de {} pacote(s) Chocolatey",
+                    packages.len()
+                ),
+                WindowsAction::ChocoUpgrade { packages } => format!(
+                    "Atualizar {} aplicativo(s) com Chocolatey: {}",
+                    packages.len(),
+                    list_packages(packages)
+                ),
+                WindowsAction::ChocoRestore { packages } => format!(
+                    "Voltar {} aplicativo(s) Chocolatey às versões do backup: {}",
+                    packages.len(),
+                    list_packages(packages)
+                ),
             },
             Self::Linux(action) => match action {
                 LinuxAction::RefreshPackageIndex { manager } => {
@@ -533,6 +598,9 @@ impl PrivilegedAction {
             Self::Windows(WindowsAction::RestoreDriver { .. }) => {
                 Some("arquivos conferidos contra o SHA-256 do manifesto do backup")
             }
+            Self::Windows(
+                WindowsAction::ChocoUpgrade { .. } | WindowsAction::ChocoRestore { .. },
+            ) => Some("checksums conferidos pelo Chocolatey contra o pacote do repositório"),
             Self::Linux(
                 LinuxAction::UpgradePackages { manager, .. }
                 | LinuxAction::InstallPackages { manager, .. }
@@ -621,6 +689,7 @@ impl ExecutionPlan {
         let mut previous = Phase::Prepare;
         let mut commit_at = None;
         let mut slot: Option<&BackupSlotName> = None;
+        let mut verified_packages: Vec<(&SafePath, Sha256Digest)> = Vec::new();
         for (index, planned) in self.actions.iter().enumerate() {
             if let Some(action_slot) = planned.action.backup_slot() {
                 if slot.is_some_and(|s| s != action_slot) {
@@ -643,6 +712,27 @@ impl ExecutionPlan {
                 return reject("fases fora de ordem");
             }
             previous = phase;
+
+            // Política de erro (`on_failure`) também atravessa a fronteira não confiável:
+            // nunca aceitar `Continue` ou `SkipTarget` em backup/verificação (senão uma
+            // verificação ou backup falho seria ignorado antes da instalação).
+            let allow_continue = matches!(
+                planned.action,
+                PrivilegedAction::Windows(WindowsAction::CreateRestorePoint { .. })
+            );
+            match (phase, planned.on_failure) {
+                (_, OnFailure::Continue) if !allow_continue => {
+                    return reject("on_failure=continue só é permitido em CreateRestorePoint");
+                }
+                (Phase::Prepare, OnFailure::SkipTarget)
+                | (Phase::Backup | Phase::Verify, OnFailure::SkipTarget | OnFailure::Continue) => {
+                    return reject(
+                        "ações de preparação, backup e verificação devem abortar o plano em caso de falha",
+                    );
+                }
+                _ => {}
+            }
+
             match (&planned.action, commit_at) {
                 (PrivilegedAction::Common(CommonAction::CommitBackup { .. }), None) => {
                     commit_at = Some(index);
@@ -652,6 +742,31 @@ impl ExecutionPlan {
                 }
                 (_, Some(_)) if phase == Phase::Backup => {
                     return reject("ação de backup depois do CommitBackup");
+                }
+                _ => {}
+            }
+
+            match &planned.action {
+                PrivilegedAction::Windows(WindowsAction::VerifyDriverPackage {
+                    inf,
+                    inf_sha256,
+                    policy,
+                }) => {
+                    if *policy != SignaturePolicy::RequireWhql {
+                        return reject("pacotes locais .inf exigem assinatura WHQL");
+                    }
+                    verified_packages.push((inf, *inf_sha256));
+                }
+                PrivilegedAction::Windows(WindowsAction::InstallDriverPackage {
+                    inf,
+                    inf_sha256,
+                }) if !verified_packages
+                    .iter()
+                    .any(|(v_inf, v_sha)| *v_inf == inf && *v_sha == *inf_sha256) =>
+                {
+                    return reject(
+                        "instalação de pacote .inf sem VerifyDriverPackage WHQL correspondente no plano",
+                    );
                 }
                 _ => {}
             }
@@ -941,5 +1056,141 @@ mod tests {
         let json = serde_json::to_string(&p).unwrap();
         let back: ExecutionPlan = serde_json::from_str(&json).unwrap();
         assert_eq!(back.actions, p.actions);
+    }
+
+    #[test]
+    fn tampered_on_failure_and_unverified_local_inf_are_rejected() {
+        // Backup/CommitBackup com on_failure=continue deve ser recusado.
+        let mut p = plan(vec![snapshot(), commit(), upgrade()]);
+        p.actions[0].on_failure = OnFailure::Continue;
+        assert!(
+            p.validate(Platform::Linux, &host(), Timestamp::now())
+                .is_err()
+        );
+
+        let mut p = plan(vec![snapshot(), commit(), upgrade()]);
+        p.actions[1].on_failure = OnFailure::SkipTarget;
+        assert!(
+            p.validate(Platform::Linux, &host(), Timestamp::now())
+                .is_err()
+        );
+
+        // Windows: InstallDriverPackage sem VerifyDriverPackage correspondente deve ser recusado.
+        let inf = SafePath::from_str(r"C:\Drivers\net.inf").unwrap();
+        let sha = Sha256Digest::of(b"inf");
+        let make_win = |actions: Vec<(PrivilegedAction, OnFailure)>| {
+            let now = Timestamp::now();
+            ExecutionPlan {
+                schema_version: SCHEMA_VERSION,
+                id: PlanId(Uuid::nil()),
+                created_at: now,
+                expires_at: now.checked_add(ExecutionPlan::DEFAULT_TTL).unwrap(),
+                platform: Platform::Windows,
+                host: host(),
+                actions: actions
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (action, on_failure))| PlannedAction {
+                        id: u32::try_from(i).unwrap(),
+                        target: None,
+                        action,
+                        on_failure,
+                    })
+                    .collect(),
+            }
+        };
+        let missing_verify = make_win(vec![
+            (commit(), OnFailure::AbortPlan),
+            (
+                PrivilegedAction::Windows(WindowsAction::InstallDriverPackage {
+                    inf: inf.clone(),
+                    inf_sha256: sha,
+                }),
+                OnFailure::SkipTarget,
+            ),
+        ]);
+        assert!(
+            missing_verify
+                .validate(Platform::Windows, &host(), Timestamp::now())
+                .is_err()
+        );
+
+        // VerifyDriverPackage com on_failure=continue ou política abaixo de WHQL: recusado.
+        let continue_verify = make_win(vec![
+            (commit(), OnFailure::AbortPlan),
+            (
+                PrivilegedAction::Windows(WindowsAction::VerifyDriverPackage {
+                    inf: inf.clone(),
+                    inf_sha256: sha,
+                    policy: SignaturePolicy::RequireWhql,
+                }),
+                OnFailure::Continue,
+            ),
+            (
+                PrivilegedAction::Windows(WindowsAction::InstallDriverPackage {
+                    inf: inf.clone(),
+                    inf_sha256: sha,
+                }),
+                OnFailure::SkipTarget,
+            ),
+        ]);
+        assert!(
+            continue_verify
+                .validate(Platform::Windows, &host(), Timestamp::now())
+                .is_err()
+        );
+
+        let weak_policy = make_win(vec![
+            (commit(), OnFailure::AbortPlan),
+            (
+                PrivilegedAction::Windows(WindowsAction::VerifyDriverPackage {
+                    inf: inf.clone(),
+                    inf_sha256: sha,
+                    policy: SignaturePolicy::ValidAuthenticode,
+                }),
+                OnFailure::AbortPlan,
+            ),
+            (
+                PrivilegedAction::Windows(WindowsAction::InstallDriverPackage {
+                    inf: inf.clone(),
+                    inf_sha256: sha,
+                }),
+                OnFailure::SkipTarget,
+            ),
+        ]);
+        assert!(
+            weak_policy
+                .validate(Platform::Windows, &host(), Timestamp::now())
+                .is_err()
+        );
+
+        // CreateRestorePoint com on_failure=continue é permitido (opt-in explícito).
+        let valid_win = make_win(vec![
+            (
+                PrivilegedAction::Windows(WindowsAction::CreateRestorePoint {
+                    label: RestorePointLabel::from_str("DriverCalango").unwrap(),
+                }),
+                OnFailure::Continue,
+            ),
+            (commit(), OnFailure::AbortPlan),
+            (
+                PrivilegedAction::Windows(WindowsAction::VerifyDriverPackage {
+                    inf: inf.clone(),
+                    inf_sha256: sha,
+                    policy: SignaturePolicy::RequireWhql,
+                }),
+                OnFailure::AbortPlan,
+            ),
+            (
+                PrivilegedAction::Windows(WindowsAction::InstallDriverPackage {
+                    inf,
+                    inf_sha256: sha,
+                }),
+                OnFailure::SkipTarget,
+            ),
+        ]);
+        valid_win
+            .validate(Platform::Windows, &host(), Timestamp::now())
+            .unwrap();
     }
 }

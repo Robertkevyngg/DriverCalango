@@ -10,6 +10,10 @@ use std::path::{Path, PathBuf};
 
 pub trait HostFs: Send + Sync + fmt::Debug {
     fn read_to_string(&self, path: &Path) -> io::Result<String>;
+    /// Leitura bruta (ex.: variáveis UEFI em `/sys/firmware/efi/efivars`).
+    fn read_bytes(&self, path: &Path) -> io::Result<Vec<u8>> {
+        self.read_to_string(path).map(String::into_bytes)
+    }
     /// Nomes das entradas de um diretório, em ordem.
     fn list_dir(&self, path: &Path) -> io::Result<Vec<String>>;
     /// Destino de um link simbólico.
@@ -23,6 +27,10 @@ pub struct RealFs;
 impl HostFs for RealFs {
     fn read_to_string(&self, path: &Path) -> io::Result<String> {
         std::fs::read_to_string(path)
+    }
+
+    fn read_bytes(&self, path: &Path) -> io::Result<Vec<u8>> {
+        std::fs::read(path)
     }
 
     fn list_dir(&self, path: &Path) -> io::Result<Vec<String>> {

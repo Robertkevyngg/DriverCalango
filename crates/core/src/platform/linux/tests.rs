@@ -42,6 +42,13 @@ pub(crate) fn laptop_runner() -> FakeRunner {
             FakeResponse::ok(LSPCI)
                 .with_stderr("lspci: Unable to load libkmod resources: error -2"),
         )
+        .on(
+            super::LSUSB_KEY,
+            FakeResponse::ok(
+                "Bus 001 Device 004: ID 8087:0026 Intel Corp. AX201 Bluetooth\n\
+                 Bus 001 Device 003: ID 06cb:00f9 Synaptics, Inc. Fingerprint Reader\n",
+            ),
+        )
         .on(modules::MODINFO_KEY, FakeResponse::ok(MODINFO_INTREE))
         .on_args(
             modules::MODINFO_KEY,
@@ -75,6 +82,10 @@ pub(crate) fn laptop_runner() -> FakeRunner {
             FakeResponse::ok(FLATPAK_UPDATES),
         )
         .on(flatpak::UPDATES_KEY, FakeResponse::ok(""))
+        .on(
+            brew::OUTDATED_KEY,
+            FakeResponse::ok(r#"{"formulae":[],"casks":[]}"#),
+        )
 }
 
 pub(crate) fn laptop_backend(

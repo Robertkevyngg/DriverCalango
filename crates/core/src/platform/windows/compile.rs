@@ -3,12 +3,12 @@
 
 use std::time::Duration;
 
-use super::WindowsUpdateOptions;
+use super::choco;
 use super::powershell::{self, PsScript};
 use crate::error::Result;
 use crate::exec::{CommandSpec, ExitMeaning, Tool};
 use crate::paths::SystemPaths;
-use crate::plan::{RecordOp, Step, Verification, WindowsAction};
+use crate::plan::{PackageSpec, RecordOp, Step, Verification, WindowsAction};
 use crate::platform::{create_dir_step, safe_path};
 use crate::validate::{SafePath, Sha256Digest};
 
@@ -89,11 +89,7 @@ fn staged(
     Ok((safe_path(dir)?, safe_path(staged_inf)?))
 }
 
-pub(super) fn compile(
-    action: &WindowsAction,
-    paths: &SystemPaths,
-    wu: WindowsUpdateOptions,
-) -> Result<Vec<Step>> {
+pub(super) fn compile(action: &WindowsAction, paths: &SystemPaths) -> Result<Vec<Step>> {
     Ok(match action {
         WindowsAction::CreateRestorePoint { label } => vec![Step::run(
             privileged_script(
@@ -191,6 +187,7 @@ pub(super) fn compile(
         WindowsAction::InstallWindowsUpdate {
             update_id,
             revision,
+            direct,
         } => vec![Step::run(privileged_script(
             "win.wu-install",
             &powershell::WU_INSTALL,
@@ -198,7 +195,7 @@ pub(super) fn compile(
             &serde_json::json!({
                 "updateId": update_id,
                 "revision": revision,
-                "direct": wu.query_microsoft_directly,
+                "direct": direct,
             }),
         ))],
         WindowsAction::RestoreDriver {
@@ -239,7 +236,50 @@ pub(super) fn compile(
             }
             steps
         }
+        WindowsAction::SnapshotChoco { slot, packages } => {
+            let mut steps = Vec::new();
+            if !packages.is_empty() {
+                steps.push(Step::run(choco::list_spec()));
+            }
+            steps.push(Step::record(
+                format!("Registrar as versões Chocolatey no manifesto do backup {slot}"),
+                RecordOp::StateSnapshot { slot: slot.clone() },
+            ));
+            steps
+        }
+        WindowsAction::ChocoUpgrade { packages } => packages
+            .iter()
+            .map(|pkg| Step::run(choco_upgrade(pkg, false)))
+            .collect(),
+        WindowsAction::ChocoRestore { packages } => packages
+            .iter()
+            .map(|pkg| Step::run(choco_upgrade(pkg, true)))
+            .collect(),
     })
+}
+
+fn choco_upgrade(pkg: &PackageSpec, downgrade: bool) -> CommandSpec {
+    let purpose = if downgrade {
+        format!("Voltar {} para a versão do backup (Chocolatey)", pkg.name)
+    } else {
+        format!("Atualizar {} (Chocolatey)", pkg.name)
+    };
+    let mut spec = CommandSpec::privileged("choco.upgrade", Tool::Choco, purpose)
+        .args([
+            "upgrade",
+            pkg.name.as_str(),
+            "-y",
+            "--no-progress",
+            "--no-color",
+        ])
+        .exit_code(3010, ExitMeaning::SuccessRebootRequired);
+    if let Some(version) = &pkg.version {
+        spec = spec.args(["--version", version.as_str()]);
+    }
+    if downgrade {
+        spec = spec.arg("--allow-downgrade");
+    }
+    spec
 }
 
 fn pnputil(purpose: String) -> CommandSpec {
@@ -306,6 +346,7 @@ mod tests {
             WindowsAction::InstallWindowsUpdate {
                 update_id: uuid::Uuid::from_str("5f3cb6a2-8d4e-4f61-9c0b-2e7a1d93c4b8").unwrap(),
                 revision: 201,
+                direct: false,
             },
             WindowsAction::RestoreDriver {
                 backup: BackupId(slot),
@@ -318,7 +359,7 @@ mod tests {
     #[test]
     fn every_mutating_command_is_privileged() {
         for action in sample_actions() {
-            for step in compile(&action, &paths(), WindowsUpdateOptions::default()).unwrap() {
+            for step in compile(&action, &paths()).unwrap() {
                 if let StepKind::Run(spec) = step.kind {
                     assert_eq!(spec.privilege, Privilege::Elevated, "{action:?}");
                     assert!(!spec.cancellable);
@@ -329,12 +370,7 @@ mod tests {
 
     #[test]
     fn install_rechecks_the_hash_right_before_pnputil() {
-        let steps = compile(
-            &sample_actions()[3],
-            &paths(),
-            WindowsUpdateOptions::default(),
-        )
-        .unwrap();
+        let steps = compile(&sample_actions()[3], &paths()).unwrap();
         assert!(matches!(
             steps[0].kind,
             StepKind::Verify(Verification::Sha256 { .. })
@@ -345,8 +381,8 @@ mod tests {
     #[test]
     fn local_packages_are_verified_and_installed_from_the_protected_copy() {
         let actions = sample_actions();
-        let verify = compile(&actions[2], &paths(), WindowsUpdateOptions::default()).unwrap();
-        let install = compile(&actions[3], &paths(), WindowsUpdateOptions::default()).unwrap();
+        let verify = compile(&actions[2], &paths()).unwrap();
+        let install = compile(&actions[3], &paths()).unwrap();
         let StepKind::Record(RecordOp::StagePackage { dest, .. }) = &verify[0].kind else {
             panic!("primeiro passo deve copiar o pacote");
         };
@@ -362,6 +398,20 @@ mod tests {
             "{:?}",
             pnputil.args
         );
+    }
+
+    #[test]
+    fn direct_windows_update_flag_is_preserved_in_the_action_itself() {
+        let action = WindowsAction::InstallWindowsUpdate {
+            update_id: uuid::Uuid::from_str("5f3cb6a2-8d4e-4f61-9c0b-2e7a1d93c4b8").unwrap(),
+            revision: 1,
+            direct: true,
+        };
+        let steps = compile(&action, &paths()).unwrap();
+        let StepKind::Run(spec) = &steps[0].kind else {
+            panic!("esperado powershell");
+        };
+        assert!(spec.env["DRIVERCALANGO_PARAMS"].contains("\"direct\":true"));
     }
 
     #[test]
@@ -383,7 +433,7 @@ mod tests {
         let rendered: Vec<serde_json::Value> = sample_actions()
             .iter()
             .map(|action| {
-                let steps = compile(action, &paths(), WindowsUpdateOptions::default()).unwrap();
+                let steps = compile(action, &paths()).unwrap();
                 serde_json::json!({
                     "action": action,
                     "steps": steps.iter().map(|s| match &s.kind {

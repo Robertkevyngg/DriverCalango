@@ -248,14 +248,26 @@ impl Executor<'_> {
         let mut outputs = Vec::new();
         let mut note = ActionNote::default();
         let mut committed = None;
+        let mut staged_dirs = Vec::new();
         for step in &steps {
+            if let StepKind::Record(RecordOp::StagePackage { dest, .. }) = &step.kind {
+                staged_dirs.push(dest.clone());
+            }
             match self
                 .step(step, Some(planned.id), &mut outputs, state, ctx)
-                .await?
+                .await
             {
-                StepEffect::Reboot => note.reboot_required = true,
-                StepEffect::Committed(id) => committed = Some(id),
-                StepEffect::None => {}
+                Ok(StepEffect::Reboot) => note.reboot_required = true,
+                Ok(StepEffect::Committed(id)) => committed = Some(id),
+                Ok(StepEffect::None) => {}
+                Err(err) => {
+                    // Se uma verificação falhar após copiar o pacote para `runs/packages/`,
+                    // remove a cópia imediatamente para não deixar arquivos não verificados lá.
+                    for dir in &staged_dirs {
+                        let _ = fsutil::remove_tree(dir.as_path());
+                    }
+                    return Err(err);
+                }
             }
         }
         let after = self
@@ -684,5 +696,122 @@ mod tests {
             private: true,
         };
         assert!(executor.record(&log_sibling, &mut state, None).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_verify_removes_staged_package_dir_and_blocks_install() {
+        use crate::plan::{SignaturePolicy, WindowsAction};
+        use crate::platform::BackendEnv;
+        use crate::platform::windows::WindowsBackend;
+        use crate::validate::Sha256Digest;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_dir = tmp.path().join("pkg-src");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        let inf_file = src_dir.join("driver.inf");
+        std::fs::write(&inf_file, "[Version]\nSignature=\"$Windows NT$\"\n").unwrap();
+
+        let state_root = tmp.path().join("state");
+        let paths = SystemPaths {
+            platform: Platform::current().unwrap_or(Platform::Linux),
+            root: state_root.to_string_lossy().into_owned(),
+            backups: state_root.join("backups").to_string_lossy().into_owned(),
+            audit: state_root.join("audit").to_string_lossy().into_owned(),
+            runs: state_root.join("runs").to_string_lossy().into_owned(),
+        };
+        let runner = Arc::new(
+            FakeRunner::new()
+                .on("win.icacls", FakeResponse::ok(""))
+                .on("choco.list", FakeResponse::ok("git|2.45.0\n"))
+                .on("win.pnputil", FakeResponse::ok("")),
+        );
+        let backend = WindowsBackend::new(BackendEnv {
+            runner: runner.clone(),
+            locator: Arc::new(FixedToolLocator::all()),
+            system_paths: paths.clone(),
+            windows_update: Default::default(),
+            sources: Default::default(),
+        });
+        let store = FsBackupStore::new(state_root.join("backups"));
+        let mut system = crate::platform::linux::tests::laptop_report(&laptop_backend(
+            Arc::new(laptop_runner()),
+            FixedToolLocator::all(),
+        ))
+        .await
+        .system;
+        system.platform = Platform::Windows;
+        let executor = Executor {
+            backend: &backend,
+            runner: &*runner,
+            store: &store,
+            paths: &paths,
+            system: &system,
+            audit: None,
+        };
+
+        let slot = BackupSlotName::from_str("20261127T120000Z-0193a3f2").unwrap();
+        let inf_path = SafePath::from_str(&inf_file.to_string_lossy()).unwrap();
+        let wrong_digest = Sha256Digest::from_str(&"ab".repeat(32)).unwrap();
+        let hex = wrong_digest.to_string();
+        let expected_staged_dir = state_root.join("runs").join("packages").join(&hex[..16]);
+
+        let now = Timestamp::now();
+        let plan = ExecutionPlan {
+            schema_version: SCHEMA_VERSION,
+            id: PlanId(uuid::Uuid::now_v7()),
+            created_at: now,
+            expires_at: now.checked_add(ExecutionPlan::DEFAULT_TTL).unwrap(),
+            platform: Platform::Windows,
+            host: system.host.clone(),
+            actions: vec![
+                PlannedAction {
+                    id: 0,
+                    target: None,
+                    action: PrivilegedAction::Windows(WindowsAction::SnapshotChoco {
+                        slot: slot.clone(),
+                        packages: vec![PackageName::from_str("git").unwrap()],
+                    }),
+                    on_failure: OnFailure::AbortPlan,
+                },
+                PlannedAction {
+                    id: 1,
+                    target: None,
+                    action: PrivilegedAction::Common(CommonAction::CommitBackup { slot }),
+                    on_failure: OnFailure::AbortPlan,
+                },
+                PlannedAction {
+                    id: 2,
+                    target: Some(0),
+                    action: PrivilegedAction::Windows(WindowsAction::VerifyDriverPackage {
+                        inf: inf_path.clone(),
+                        inf_sha256: wrong_digest,
+                        policy: SignaturePolicy::RequireWhql,
+                    }),
+                    on_failure: OnFailure::AbortPlan,
+                },
+                PlannedAction {
+                    id: 3,
+                    target: Some(0),
+                    action: PrivilegedAction::Windows(WindowsAction::InstallDriverPackage {
+                        inf: inf_path,
+                        inf_sha256: wrong_digest,
+                    }),
+                    on_failure: OnFailure::SkipTarget,
+                },
+            ],
+        };
+
+        let report = executor.run(&plan, &OpContext::detached()).await;
+        assert!(matches!(report.outcome, PlanOutcome::Aborted { .. }));
+        assert_eq!(report.actions[2].status, ActionStatus::Failed);
+        assert_eq!(report.actions[3].status, ActionStatus::NotRun);
+        assert!(
+            !expected_staged_dir.exists(),
+            "pasta staged não verificada deveria ter sido removida"
+        );
+        assert!(
+            !runner.calls().iter().any(|c| c.key.0 == "win.pnputil"),
+            "pnputil nunca deve rodar se a verificação falhou"
+        );
     }
 }

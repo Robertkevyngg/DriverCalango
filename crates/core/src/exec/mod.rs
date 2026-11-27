@@ -72,10 +72,15 @@ pub enum Tool {
     /// `winget.exe` do App Installer. Fica na pasta do usuário (alias de execução do MSIX),
     /// por isso **só roda sem elevação**: o `ProcessRunner` do worker elevado recusa.
     Winget,
+    /// `choco.exe` em `%ProgramData%\chocolatey\bin` (pasta controlada por administradores).
+    Choco,
+    /// `brew` (Homebrew no Linux, em `/home/linuxbrew` ou `~/.linuxbrew`): **só roda sem
+    /// elevação** (o próprio Homebrew recusa rodar como root).
+    Brew,
 }
 
 impl Tool {
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::WindowsPowerShell,
         Self::PnpUtil,
         Self::Icacls,
@@ -95,7 +100,9 @@ impl Tool {
         Self::Sudo,
         Self::Snap,
         Self::Flatpak,
+        Self::Brew,
         Self::Winget,
+        Self::Choco,
     ];
 
     /// Nome do executável. A resolução para caminho absoluto é do [`ToolLocator`].
@@ -120,13 +127,15 @@ impl Tool {
             Self::Sudo => "sudo",
             Self::Snap => "snap",
             Self::Flatpak => "flatpak",
+            Self::Brew => "brew",
             Self::Winget => "winget.exe",
+            Self::Choco => "choco.exe",
         }
     }
 
     pub const fn platform(self) -> Platform {
         match self {
-            Self::WindowsPowerShell | Self::PnpUtil | Self::Icacls | Self::Winget => {
+            Self::WindowsPowerShell | Self::PnpUtil | Self::Icacls | Self::Winget | Self::Choco => {
                 Platform::Windows
             }
             _ => Platform::Linux,
@@ -135,7 +144,7 @@ impl Tool {
 
     /// Ferramentas que nunca rodam no worker elevado (caminho gravável pelo usuário).
     pub const fn user_only(self) -> bool {
-        matches!(self, Self::Winget)
+        matches!(self, Self::Winget | Self::Brew)
     }
 }
 

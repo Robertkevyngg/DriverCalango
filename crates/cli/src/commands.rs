@@ -48,7 +48,9 @@ impl std::error::Error for UsageError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
     Success,
-    /// Algumas ações falharam (exit code 3).
+    /// Plano recusado ou interrompido antes de concluir (exit code 1).
+    Failed,
+    /// Algumas ações falharam, outras concluíram (exit code 3).
     Partial,
     /// Cancelado (exit code 4).
     Cancelled,
@@ -58,6 +60,13 @@ impl Outcome {
     fn of(reports: &[&ExecutionReport]) -> Self {
         if reports.iter().any(|r| r.outcome == PlanOutcome::Cancelled) {
             Self::Cancelled
+        } else if reports.iter().any(|r| {
+            matches!(
+                r.outcome,
+                PlanOutcome::Aborted { .. } | PlanOutcome::Rejected { .. }
+            )
+        }) {
+            Self::Failed
         } else if reports.iter().all(|r| r.outcome == PlanOutcome::Completed) {
             Self::Success
         } else {
@@ -68,6 +77,7 @@ impl Outcome {
 
 pub struct Session {
     pub json: bool,
+    pub quiet: bool,
     pub ctx: OpContext,
     pub user_paths: Option<UserPaths>,
 }
@@ -122,6 +132,7 @@ impl Session {
             sources: SourceOptions {
                 local_inf_dir: sources.and_then(|s| s.inf_dir.clone()),
                 vendor_tools: sources.is_some_and(|s| s.vendor_tools),
+                winget_include_unknown: !sources.is_some_and(|s| s.no_unknown_apps),
             },
         })?;
         let engine = Engine::new(
@@ -247,6 +258,20 @@ impl Session {
                 .into();
             }
             only.retain(|k| !k.is_app_source());
+        } else if args.apps_only {
+            if only.is_empty() {
+                only = [
+                    SourceKind::SystemPackages,
+                    SourceKind::Snap,
+                    SourceKind::Flatpak,
+                    SourceKind::Brew,
+                    SourceKind::Winget,
+                    SourceKind::Chocolatey,
+                    SourceKind::VendorTools,
+                ]
+                .into();
+            }
+            only.retain(|k| k.is_app_source());
         }
         only
     }
@@ -279,30 +304,27 @@ impl Session {
             );
         }
 
-        let selection = if args.all {
-            Selection::AllSafe
-        } else if !args.candidate.is_empty() {
-            Selection::Candidates(args.candidate.clone())
+        let mut outcome = if args.all {
+            Engine::select(&search.candidates, &Selection::AllSafe)
         } else {
-            Selection::Targets(args.target.clone())
+            SelectionOutcome::default()
         };
-        let mut outcome = Engine::select(&search.candidates, &selection);
-        if args.all {
-            // `--all` também aceita `--candidate`/`--target` para somar itens de risco alto.
-            for extra in [
-                Selection::Candidates(args.candidate.clone()),
-                Selection::Targets(args.target.clone()),
-            ] {
-                let extra = Engine::select(&search.candidates, &extra);
-                outcome.selected.extend(extra.selected);
-                outcome.unknown.extend(extra.unknown);
-            }
-            let mut seen = std::collections::BTreeSet::new();
-            outcome.selected.retain(|c| seen.insert(c.id.clone()));
-            outcome
-                .excluded_high_risk
-                .retain(|c| !outcome.selected.iter().any(|s| s.id == c.id));
+        for extra in [
+            (!args.candidate.is_empty()).then(|| Selection::Candidates(args.candidate.clone())),
+            (!args.target.is_empty()).then(|| Selection::Targets(args.target.clone())),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let extra = Engine::select(&search.candidates, &extra);
+            outcome.selected.extend(extra.selected);
+            outcome.unknown.extend(extra.unknown);
         }
+        let mut seen = std::collections::BTreeSet::new();
+        outcome.selected.retain(|c| seen.insert(c.id.clone()));
+        outcome
+            .excluded_high_risk
+            .retain(|c| !outcome.selected.iter().any(|s| s.id == c.id));
         if !outcome.unknown.is_empty() {
             return Err(UsageError(format!(
                 "não encontrado entre as atualizações disponíveis: {} (veja `calango updates`)",
@@ -451,9 +473,13 @@ impl Session {
             resolve_targets(&report, &args.target)?
         };
         if targets.is_empty() {
-            println!(
-                "Nada para fazer backup (nenhum driver de terceiro ou pacote de driver encontrado)."
-            );
+            if self.json {
+                Self::print_json(&json!({ "preview": null, "targets": 0 }))?;
+            } else {
+                println!(
+                    "Nada para fazer backup (nenhum driver de terceiro ou pacote de driver encontrado)."
+                );
+            }
             return Ok(Outcome::Success);
         }
         let plan = engine.plan_backup(&report, &targets)?;
@@ -515,7 +541,7 @@ impl Session {
         let verified = store
             .verify(&id)
             .with_context(|| format!("o backup {id} não passou na conferência de SHA-256"))?;
-        let engine = self.engine(None, false)?;
+        let engine = self.engine(None, args.allow_without_restore_point)?;
         let report = self.scan_for_plan(&engine).await?;
         let plan = engine
             .plan_rollback(&report, &verified)
@@ -625,7 +651,8 @@ impl Session {
                 "current": current,
                 "latest": release.version.to_string(),
                 "page": release.page,
-                "can_install": installable.as_ref().err().map(ToString::to_string),
+                "can_install": installable.is_ok(),
+                "cannot_install_reason": installable.as_ref().err().map(ToString::to_string),
             }))?;
             return Ok(Outcome::Success);
         }
@@ -648,15 +675,18 @@ impl Session {
             println!("Nada foi alterado.");
             return Ok(Outcome::Success);
         }
+        let show_progress = !self.json && !self.quiet;
         let installed = tokio::task::spawn_blocking(move || {
             updater.install(&release, &|done, total| {
-                if let Some(percent) = (done * 100).checked_div(total) {
+                if show_progress && let Some(percent) = (done * 100).checked_div(total) {
                     eprint!("\rbaixando… {percent}%");
                 }
             })
         })
         .await?;
-        eprintln!();
+        if show_progress {
+            eprintln!();
+        }
         let installed = installed.context("a atualização não foi instalada")?;
         if self.json {
             Self::print_json(&json!({ "installed": installed.message() }))?;
@@ -751,5 +781,53 @@ fn resolve_targets(report: &ScanReport, wanted: &[String]) -> Result<Vec<UpdateT
             unknown.join(", ")
         ))
         .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use calango_core::model::SCHEMA_VERSION;
+    use calango_core::plan::PlanId;
+
+    fn report(outcome: PlanOutcome) -> ExecutionReport {
+        ExecutionReport {
+            schema_version: SCHEMA_VERSION,
+            plan_id: PlanId(Default::default()),
+            started_at: Default::default(),
+            finished_at: Default::default(),
+            outcome,
+            actions: Vec::new(),
+            backup: None,
+            reboot_required: false,
+        }
+    }
+
+    #[test]
+    fn aborted_and_rejected_plans_exit_as_failed_not_partial() {
+        assert_eq!(
+            Outcome::of(&[&report(PlanOutcome::Completed)]),
+            Outcome::Success
+        );
+        assert_eq!(
+            Outcome::of(&[&report(PlanOutcome::PartiallyCompleted)]),
+            Outcome::Partial
+        );
+        assert_eq!(
+            Outcome::of(&[&report(PlanOutcome::Aborted {
+                reason: "backup falhou".into(),
+            })]),
+            Outcome::Failed
+        );
+        assert_eq!(
+            Outcome::of(&[&report(PlanOutcome::Rejected {
+                reason: "expirado".into(),
+            })]),
+            Outcome::Failed
+        );
+        assert_eq!(
+            Outcome::of(&[&report(PlanOutcome::Cancelled)]),
+            Outcome::Cancelled
+        );
     }
 }

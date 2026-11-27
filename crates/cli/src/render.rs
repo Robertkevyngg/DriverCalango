@@ -126,6 +126,13 @@ pub fn scan(report: &ScanReport) {
         "{} dispositivo(s), {problems} com problema.",
         report.inventory.devices.len()
     );
+    if !report.inventory.system_packages.is_empty() || !report.inventory.applications.is_empty() {
+        println!(
+            "Aplicativos inventariados: {} pacote(s) do sistema, {} Snap/Flatpak.",
+            report.inventory.system_packages.len(),
+            report.inventory.applications.len()
+        );
+    }
 
     if !report.inventory.firmware.is_empty() {
         println!();
@@ -178,7 +185,9 @@ pub fn source_name(kind: SourceKind) -> &'static str {
         SourceKind::SystemPackages => "pacotes do sistema",
         SourceKind::Snap => "Snap",
         SourceKind::Flatpak => "Flatpak",
+        SourceKind::Brew => "Homebrew",
         SourceKind::Winget => "winget",
+        SourceKind::Chocolatey => "Chocolatey",
         SourceKind::VendorTools => "fabricante",
         _ => "outra",
     }
@@ -335,6 +344,32 @@ pub fn plan_preview(preview: &PlanPreview, dry_run: bool, already_elevated: bool
         "Válido até {} para esta máquina e este boot.",
         preview.plan.expires_at.strftime("%Y-%m-%d %H:%M:%S UTC")
     );
+    let has_fwupd = preview.plan.actions.iter().any(|a| {
+        matches!(
+            a.action,
+            calango_core::plan::PrivilegedAction::Linux(
+                calango_core::plan::LinuxAction::FwupdUpdate { .. }
+            )
+        )
+    });
+    if has_fwupd {
+        println!(
+            "Aviso (firmware): não existe cópia do firmware; voltar à versão anterior depende de o LVFS ainda publicá-la e de o dispositivo aceitar downgrade."
+        );
+    }
+    let has_win_restore = preview.plan.actions.iter().any(|a| {
+        matches!(
+            a.action,
+            calango_core::plan::PrivilegedAction::Windows(
+                calango_core::plan::WindowsAction::RestoreDriver { .. }
+            )
+        )
+    });
+    if has_win_restore {
+        println!(
+            "Aviso (rollback): após restaurar, o Windows Update pode voltar a oferecer o driver novo."
+        );
+    }
 }
 
 pub fn preview(
@@ -531,6 +566,16 @@ pub fn doctor(system: &SystemInfo, capabilities: &Capabilities, warnings_list: &
     if capabilities.windows_update_managed == Some(true) {
         println!(
             "Windows Update gerenciado por WSUS/política (use --windows-update-direct para ignorar)"
+        );
+    }
+    if let Some(sb) = capabilities.secure_boot {
+        println!(
+            "Secure Boot (UEFI): {}",
+            if sb {
+                "ativo (módulos DKMS/proprietários precisam de assinatura MOK)"
+            } else {
+                "desativado"
+            }
         );
     }
     println!();

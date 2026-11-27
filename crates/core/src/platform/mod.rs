@@ -40,13 +40,26 @@ pub struct BackendEnv {
     pub sources: SourceOptions,
 }
 
-/// Fontes opcionais (desligadas por padrão).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Fontes opcionais e ajustes de descoberta de aplicativos.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceOptions {
     /// Windows: pasta com pacotes `.inf` baixados do site do fabricante.
     pub local_inf_dir: Option<std::path::PathBuf>,
     /// Windows: oferecer a ferramenta oficial de drivers do fabricante da GPU (via winget).
     pub vendor_tools: bool,
+    /// Windows: incluir aplicativos cuja versão instalada o winget não identifica
+    /// (`winget upgrade --include-unknown`), para não ocultar atualizações pendentes.
+    pub winget_include_unknown: bool,
+}
+
+impl Default for SourceOptions {
+    fn default() -> Self {
+        Self {
+            local_inf_dir: None,
+            vendor_tools: false,
+            winget_include_unknown: true,
+        }
+    }
 }
 
 /// Backend da plataforma deste binário.

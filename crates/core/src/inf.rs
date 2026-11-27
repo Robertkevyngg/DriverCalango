@@ -299,10 +299,25 @@ impl InfFile {
         Some(DriverVer { date, version })
     }
 
-    /// `CatalogFile.NTamd64` tem prioridade sobre `CatalogFile`.
+    /// `CatalogFile.NTamd64` (e variações com versão de SO como `CatalogFile.NTamd64.10.0`)
+    /// têm prioridade sobre `CatalogFile.NT` e `CatalogFile`.
     pub fn catalog_file(&self, arch: InfArch) -> Option<String> {
-        let decorated = format!("CatalogFile.{}", arch.decoration());
+        let decorated = format!("catalogfile.{}", arch.decoration());
+        let decorated_prefix = format!("{decorated}.");
         self.version_value(&decorated)
+            .or_else(|| {
+                self.section("Version")?
+                    .lines
+                    .iter()
+                    .find(|l| {
+                        l.key
+                            .as_deref()
+                            .is_some_and(|k| k.to_ascii_lowercase().starts_with(&decorated_prefix))
+                    })
+                    .and_then(|l| l.values.first())
+                    .map(|v| self.resolve(v))
+                    .filter(|v| !v.is_empty())
+            })
             .or_else(|| self.version_value("CatalogFile.NT"))
             .or_else(|| self.version_value("CatalogFile"))
     }
