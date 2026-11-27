@@ -56,9 +56,11 @@ jobs:
         shell: bash
         run: |
           cargo build -q -p calango-cli
-          ./target/debug/calango backup --all --yes
+          # `bash` sempre existe: garante um backup real (snapshot das versões) pelo worker.
+          ./target/debug/calango backup --target bash --yes
           ./target/debug/calango backups
-          id=$(./target/debug/calango -q --json backups | jq -r '.[0].id')
+          id=$(./target/debug/calango -q --json backups | jq -r '.[0].id // empty')
+          test -n "$id"
           ./target/debug/calango backups --verify "$id"
       - name: worker elevado — backup real (Windows)
         if: runner.os == 'Windows'
