@@ -586,12 +586,21 @@ thread da UI (egui)                         runtime tokio (2 threads, criado no 
 | Atualizador | Sem downgrade, links sem https ignorados, assinatura minisign (vetor oficial), SHA-256 da lista | qualquer SO |
 | Integração real | `doctor`, `scan`, `updates`; worker real com `sudo` (backup + verificação) | CI: `ubuntu-latest` e `windows-latest` |
 
-**Testado de verdade** (Ubuntu 24.04, como root): backup real; atualização real de um pacote
-(`amd64-microcode`) pelo worker; rollback real para a versão anterior; listagem de 46
-aplicativos com atualização; GUI no Xvfb (llvmpipe) buscando, revisando e aplicando.
-**Não testado de verdade ainda:** o caminho com `sudo`/`pkexec` fora do CI; UAC num Windows
-com tela; Snap e Flatpak reais (só fixtures); winget real (o runner do CI pode não ter); a
-pasta local de `.inf` num Windows real.
+**Testado de verdade:**
+- Ubuntu 24.04 (como root): backup real; atualização real de um pacote (`amd64-microcode`)
+  pelo worker; rollback real para a versão anterior; listagem de 46 aplicativos com
+  atualização; GUI no Xvfb (llvmpipe) buscando, revisando e aplicando; `.deb` instalado.
+- CI `ubuntu-latest`: worker real pedido pelo **`sudo`** (usuário comum → root), backup e
+  `backups --verify`.
+- CI `windows-latest` (Windows Server 2025, já administrador): worker real via
+  `Start-Process`; pasta protegida com `icacls` por SID; ponto de restauração recusado pelo
+  Windows Server (registrado no manifesto, seguiu por `--allow-without-restore-point`);
+  **exportação real de dois drivers de terceiros** com `pnputil` (fornecedor e versão lidos
+  do `.inf` exportado); backup de 4,4 MiB publicado e listado sem privilégio.
+
+**Não testado de verdade ainda:** o prompt do UAC num Windows com tela; `pkexec` com agente
+gráfico; instalação real de driver/Windows Update num Windows; Snap e Flatpak reais (só
+fixtures); winget real; a pasta local de `.inf` num Windows real.
 
 ## 14. Roadmap e decisões
 
