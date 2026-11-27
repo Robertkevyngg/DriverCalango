@@ -1,12 +1,86 @@
-//! `calango-gui` — interface gráfica do DriverCalango (egui/eframe).
+//! `calango-gui` — interface gráfica do DriverCalango.
 //!
-//! Etapa 1: só o esqueleto do workspace. A GUI (Etapa 4) roda sempre sem privilégios,
-//! com o `core` num runtime tokio em background e comunicação por canais — a UI nunca
-//! espera por varreduras ou downloads. Veja `docs/ARCHITECTURE.md`.
+//! Roda sempre **sem privilégios**. Scan, buscas e planos rodam em background (a janela nunca
+//! congela); para aplicar, o próprio executável é reiniciado como worker elevado
+//! (`calango-gui __worker …`), com um único pedido de elevação (UAC ou polkit).
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod app;
+mod settings;
+mod tasks;
+
+use std::ffi::OsString;
 use std::process::ExitCode;
+use std::sync::Arc;
+
+use eframe::egui_wgpu::{self, wgpu};
+
+use calango_core::logging::{self, LoggingConfig};
+use calango_core::paths::UserPaths;
+use calango_core::worker;
+
+/// Placa de vídeo de verdade primeiro; sem nenhuma (VM, servidor, driver de vídeo quebrado —
+/// justamente quem mais precisa do DriverCalango), o rasterizador por software do sistema:
+/// WARP no Windows, llvmpipe/lavapipe no Linux.
+fn select_adapter(
+    adapters: &[wgpu::Adapter],
+    surface: Option<&wgpu::Surface<'_>>,
+) -> Result<wgpu::Adapter, String> {
+    let rank = |adapter: &wgpu::Adapter| match adapter.get_info().device_type {
+        wgpu::DeviceType::DiscreteGpu => 0,
+        wgpu::DeviceType::IntegratedGpu => 1,
+        wgpu::DeviceType::VirtualGpu => 2,
+        wgpu::DeviceType::Other => 3,
+        wgpu::DeviceType::Cpu => 4,
+    };
+    adapters
+        .iter()
+        .filter(|adapter| surface.is_none_or(|s| adapter.is_surface_supported(s)))
+        .min_by_key(|adapter| rank(adapter))
+        .cloned()
+        .ok_or_else(|| {
+            "nenhum adaptador gráfico disponível (nem por software); use a CLI `calango`".into()
+        })
+}
 
 fn main() -> ExitCode {
-    eprintln!("calango-gui: GUI ainda não implementada (Etapa 4) — veja docs/ARCHITECTURE.md");
-    ExitCode::FAILURE
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == worker::WORKER_ARG) {
+        return worker::main(&args[2..]);
+    }
+    let user_paths = UserPaths::discover();
+    let _logging = logging::init(&LoggingConfig {
+        stderr_filter: "warn".into(),
+        log_dir: user_paths.as_ref().map(|p| p.logs.clone()),
+    });
+
+    let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+    setup.native_adapter_selector = Some(Arc::new(select_adapter));
+    let mut options = eframe::NativeOptions {
+        viewport: eframe::egui::ViewportBuilder::default()
+            .with_title("DriverCalango")
+            .with_app_id("drivercalango")
+            .with_inner_size([1120.0, 720.0])
+            .with_min_inner_size([760.0, 480.0]),
+        ..Default::default()
+    };
+    options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup);
+
+    let result = eframe::run_native(
+        "DriverCalango",
+        options,
+        Box::new(|cc| {
+            app::App::new(cc)
+                .map(|app| Box::new(app) as Box<dyn eframe::App>)
+                .map_err(Into::into)
+        }),
+    );
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("DriverCalango: não foi possível abrir a janela: {err}");
+            tracing::error!(error = %err, "falha ao abrir a janela");
+            ExitCode::FAILURE
+        }
+    }
 }

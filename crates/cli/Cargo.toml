@@ -1,6 +1,6 @@
 [package]
 name = "calango-cli"
-description = "Interface de linha de comando do DriverCalango (scan, dry-run, backup, atualização, rollback)."
+description = "DriverCalango: detecção, backup e atualização de drivers, firmware e aplicativos (linha de comando e interface gráfica)."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 calango-core.workspace = true
+calango-updater.workspace = true
 clap.workspace = true
 comfy-table.workspace = true
 anyhow.workspace = true
@@ -24,3 +25,42 @@ tracing.workspace = true
 
 [lints]
 workspace = true
+
+# Pacotes Linux (cargo-deb / cargo-generate-rpm), com a CLI e a GUI.
+[package.metadata.deb]
+name = "drivercalango"
+maintainer = "DriverCalango <https://github.com/robertkevyngg/DriverCalango>"
+copyright = "Colaboradores do DriverCalango"
+license-file = ["../../LICENSE-MIT", "0"]
+extended-description = """\
+Detecção, backup e atualização de drivers, firmware e aplicativos por canais \
+oficiais (fwupd/LVFS, repositórios da distro, Snap, Flatpak). Backup obrigatório \
+antes de qualquer mudança, rollback e --dry-run com os comandos exatos."""
+section = "admin"
+priority = "optional"
+depends = "$auto, libxkbcommon-x11-0"
+recommends = "fwupd, pkexec | policykit-1"
+suggests = "ubuntu-drivers-common, flatpak, snapd"
+assets = [
+    ["target/release/calango", "usr/bin/", "755"],
+    ["target/release/calango-gui", "usr/bin/", "755"],
+    ["../../packaging/linux/drivercalango.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/drivercalango.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../README.md", "usr/share/doc/drivercalango/README.md", "644"],
+]
+
+[package.metadata.generate-rpm]
+name = "drivercalango"
+summary = "Detecção, backup e atualização de drivers, firmware e aplicativos"
+assets = [
+    { source = "target/release/calango", dest = "/usr/bin/calango", mode = "755" },
+    { source = "target/release/calango-gui", dest = "/usr/bin/calango-gui", mode = "755" },
+    { source = "../../packaging/linux/drivercalango.desktop", dest = "/usr/share/applications/drivercalango.desktop", mode = "644" },
+    { source = "../../packaging/linux/drivercalango.svg", dest = "/usr/share/icons/hicolor/scalable/apps/drivercalango.svg", mode = "644" },
+    { source = "../../README.md", dest = "/usr/share/doc/drivercalango/README.md", mode = "644", doc = true },
+    { source = "../../LICENSE-MIT", dest = "/usr/share/licenses/drivercalango/LICENSE-MIT", mode = "644", doc = true },
+    { source = "../../LICENSE-APACHE", dest = "/usr/share/licenses/drivercalango/LICENSE-APACHE", mode = "644", doc = true },
+]
+
+[package.metadata.generate-rpm.requires]
+libxkbcommon-x11 = "*"

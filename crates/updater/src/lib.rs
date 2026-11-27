@@ -1,0 +1,639 @@
+//! Autoatualização do DriverCalango. É o **único** crate do projeto que acessa a rede.
+//!
+//! Fluxo:
+//! 1. consulta a última release do GitHub (`api.github.com/repos/<repo>/releases/latest`);
+//! 2. só aceita versão **maior** que a atual (semver; nunca faz downgrade nem reinstala);
+//! 3. baixa `SHA256SUMS` e `SHA256SUMS.minisig` e verifica a assinatura minisign com a chave
+//!    pública **embutida no build** (`CALANGO_UPDATE_PUBKEY`). Sem chave embutida, só avisa
+//!    que há versão nova — nunca instala nada sem assinatura;
+//! 4. baixa o pacote certo para esta instalação e confere o SHA-256 contra a lista assinada;
+//! 5. instala: binário solto → troca no lugar (`self-replace`); Windows instalado pelo
+//!    `.msi` → abre o `.msi` novo no `msiexec` (que pede o UAC); Linux instalado por `.deb`/
+//!    `.rpm` → recusa: quem atualiza é o gerenciador de pacotes.
+
+use std::fmt;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+/// Repositório oficial.
+pub const REPOSITORY: &str = "robertkevyngg/DriverCalango";
+const LATEST_URL: &str = "https://api.github.com/repos/robertkevyngg/DriverCalango/releases/latest";
+/// Chave pública minisign (base64, a segunda linha do `.pub`), embutida no build.
+const PUBLIC_KEY: Option<&str> = option_env!("CALANGO_UPDATE_PUBKEY");
+const SUMS: &str = "SHA256SUMS";
+const SUMS_SIGNATURE: &str = "SHA256SUMS.minisig";
+const MAX_SMALL: u64 = 1024 * 1024;
+const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
+
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum UpdateError {
+    #[error("falha de rede: {0}")]
+    Network(String),
+    #[error("resposta inesperada do GitHub: {0}")]
+    Parse(String),
+    #[error(
+        "este build não tem chave de assinatura embutida: a atualização automática fica desligada; baixe a versão nova em {0}"
+    )]
+    NoSigningKey(String),
+    #[error("assinatura da lista de SHA-256 inválida: {0}")]
+    Signature(String),
+    #[error("SHA-256 de {0} não confere com a lista assinada")]
+    Digest(String),
+    #[error("a release não tem o pacote {0}")]
+    MissingAsset(String),
+    #[error("{0}")]
+    ManagedInstall(String),
+    #[error("E/S: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+type Result<T, E = UpdateError> = std::result::Result<T, E>;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub version: semver::Version,
+    pub tag: String,
+    /// Página da release (para baixar manualmente).
+    pub page: String,
+    pub assets: Vec<Asset>,
+}
+
+/// Como este binário foi instalado (decide como atualizar).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Installation {
+    /// `.zip`/`.tar.gz`: o binário é trocado no lugar.
+    Portable { exe: PathBuf },
+    /// Windows, instalado pelo `.msi` (em Program Files).
+    Msi { exe: PathBuf },
+    /// Linux, instalado por `.deb`/`.rpm` (em `/usr`): atualização pelo gerenciador.
+    Package { exe: PathBuf },
+}
+
+impl Installation {
+    pub fn detect() -> Result<Self> {
+        let exe = std::env::current_exe()?;
+        Ok(Self::classify(
+            exe,
+            std::env::var_os("ProgramFiles").map(PathBuf::from),
+        ))
+    }
+
+    fn classify(exe: PathBuf, program_files: Option<PathBuf>) -> Self {
+        if cfg!(windows) {
+            let under_program_files = program_files.is_some_and(|pf| {
+                exe.to_string_lossy()
+                    .to_ascii_lowercase()
+                    .starts_with(&pf.to_string_lossy().to_ascii_lowercase())
+            });
+            if under_program_files {
+                return Self::Msi { exe };
+            }
+        } else if exe.starts_with("/usr") && !exe.starts_with("/usr/local") {
+            return Self::Package { exe };
+        }
+        Self::Portable { exe }
+    }
+}
+
+/// Resultado de [`Updater::install`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Installed {
+    /// Binários trocados; vale a partir da próxima execução.
+    Replaced { version: semver::Version },
+    /// O instalador `.msi` foi aberto (ele pede o UAC e termina a instalação).
+    InstallerStarted { version: semver::Version },
+}
+
+impl Installed {
+    pub fn message(&self) -> String {
+        match self {
+            Self::Replaced { version } => {
+                format!("DriverCalango {version} instalado; abra o programa de novo para usar.")
+            }
+            Self::InstallerStarted { version } => {
+                format!("Instalador do DriverCalango {version} aberto; siga as instruções dele.")
+            }
+        }
+    }
+}
+
+/// Sufixo dos pacotes desta plataforma (`x86_64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`).
+fn target_triple() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
+        ("windows", "x86_64") => Some("x86_64-pc-windows-msvc"),
+        ("windows", "aarch64") => Some("aarch64-pc-windows-msvc"),
+        _ => None,
+    }
+}
+
+/// Nome do pacote que serve a esta instalação.
+pub fn asset_name(version: &semver::Version, installation: &Installation) -> Option<String> {
+    let triple = target_triple()?;
+    let extension = match installation {
+        Installation::Msi { .. } => "msi",
+        Installation::Portable { .. } if cfg!(windows) => "zip",
+        Installation::Portable { .. } => "tar.gz",
+        Installation::Package { .. } => return None,
+    };
+    Some(format!("drivercalango-{version}-{triple}.{extension}"))
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubRelease {
+    tag_name: String,
+    html_url: String,
+    #[serde(default)]
+    draft: bool,
+    #[serde(default)]
+    prerelease: bool,
+    #[serde(default)]
+    assets: Vec<GithubAsset>,
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
+}
+
+/// Interpreta a resposta do GitHub; `None` = nada mais novo que `current`.
+fn parse_release(json: &str, current: &semver::Version) -> Result<Option<Release>> {
+    let release: GithubRelease =
+        serde_json::from_str(json).map_err(|e| UpdateError::Parse(e.to_string()))?;
+    if release.draft || release.prerelease {
+        return Ok(None);
+    }
+    let version = semver::Version::parse(release.tag_name.trim_start_matches('v'))
+        .map_err(|e| UpdateError::Parse(format!("tag {}: {e}", release.tag_name)))?;
+    if &version <= current {
+        return Ok(None);
+    }
+    Ok(Some(Release {
+        version,
+        tag: release.tag_name,
+        page: release.html_url,
+        assets: release
+            .assets
+            .into_iter()
+            .filter(|a| a.browser_download_url.starts_with("https://"))
+            .map(|a| Asset {
+                name: a.name,
+                url: a.browser_download_url,
+                size: a.size,
+            })
+            .collect(),
+    }))
+}
+
+/// Linha `<sha256>  <arquivo>` da lista assinada.
+fn expected_digest(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (digest, file) = line.split_once(char::is_whitespace)?;
+        let file = file.trim_start().trim_start_matches('*');
+        (file == name && digest.len() == 64).then(|| digest.to_ascii_lowercase())
+    })
+}
+
+/// Verifica a assinatura minisign da lista de SHA-256.
+fn verify_sums(public_key: &str, sums: &[u8], signature: &str) -> Result<()> {
+    let key = minisign_verify::PublicKey::from_base64(public_key.trim())
+        .map_err(|e| UpdateError::Signature(format!("chave pública: {e}")))?;
+    let signature = minisign_verify::Signature::decode(signature)
+        .map_err(|e| UpdateError::Signature(e.to_string()))?;
+    key.verify(sums, &signature, false)
+        .map_err(|e| UpdateError::Signature(e.to_string()))
+}
+
+/// Loja de certificados do sistema (proxy corporativo incluído). Windows: SChannel.
+fn tls_config() -> ureq::tls::TlsConfig {
+    let builder =
+        ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier);
+    #[cfg(windows)]
+    let builder = builder.provider(ureq::tls::TlsProvider::NativeTls);
+    builder.build()
+}
+
+pub struct Updater {
+    current: semver::Version,
+    agent: ureq::Agent,
+    installation: Installation,
+}
+
+impl fmt::Debug for Updater {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Updater")
+            .field("current", &self.current)
+            .field("installation", &self.installation)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Updater {
+    /// `current` = `env!("CARGO_PKG_VERSION")` do binário que chama.
+    pub fn new(current: &str) -> Result<Self> {
+        let current =
+            semver::Version::parse(current).map_err(|e| UpdateError::Parse(e.to_string()))?;
+        // Verificador da plataforma: usa a loja de certificados do sistema (proxy corporativo
+        // incluído). Proxy pelas variáveis HTTPS_PROXY/NO_PROXY.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .tls_config(tls_config())
+            .user_agent(format!("drivercalango-updater/{current}"))
+            .timeout_global(Some(Duration::from_secs(600)))
+            .http_status_as_error(false)
+            .build()
+            .into();
+        Ok(Self {
+            current,
+            agent,
+            installation: Installation::detect()?,
+        })
+    }
+
+    pub fn installation(&self) -> &Installation {
+        &self.installation
+    }
+
+    /// Ainda pode instalar sozinho? (`Err` explica por que não.)
+    pub fn can_install(&self, release: &Release) -> Result<()> {
+        if PUBLIC_KEY.is_none() {
+            return Err(UpdateError::NoSigningKey(release.page.clone()));
+        }
+        if let Installation::Package { exe } = &self.installation {
+            return Err(UpdateError::ManagedInstall(format!(
+                "{} foi instalado por pacote (.deb/.rpm): atualize pelo gerenciador de pacotes ou baixe o pacote novo em {}",
+                exe.display(),
+                release.page
+            )));
+        }
+        Ok(())
+    }
+
+    fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
+        let mut response = self
+            .agent
+            .get(url)
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| UpdateError::Network(e.to_string()))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(UpdateError::Network(format!(
+                "{url}: HTTP {}",
+                status.as_u16()
+            )));
+        }
+        response
+            .body_mut()
+            .with_config()
+            .limit(limit)
+            .read_to_vec()
+            .map_err(|e| UpdateError::Network(e.to_string()))
+    }
+
+    /// Release mais nova que a atual, se houver.
+    pub fn check(&self) -> Result<Option<Release>> {
+        let mut response = self
+            .agent
+            .get(LATEST_URL)
+            .header("Accept", "application/vnd.github+json")
+            .call()
+            .map_err(|e| UpdateError::Network(e.to_string()))?;
+        match response.status().as_u16() {
+            404 => return Ok(None), // nenhuma release publicada ainda
+            200 => {}
+            code => {
+                return Err(UpdateError::Network(format!(
+                    "GitHub respondeu HTTP {code}"
+                )));
+            }
+        }
+        let json = response
+            .body_mut()
+            .with_config()
+            .limit(MAX_SMALL * 4)
+            .read_to_string()
+            .map_err(|e| UpdateError::Network(e.to_string()))?;
+        parse_release(&json, &self.current)
+    }
+
+    fn asset<'a>(release: &'a Release, name: &str) -> Result<&'a Asset> {
+        release
+            .assets
+            .iter()
+            .find(|a| a.name == name)
+            .ok_or_else(|| UpdateError::MissingAsset(name.to_owned()))
+    }
+
+    /// Baixa, verifica (minisign + SHA-256) e instala. `progress(baixado, total)`.
+    pub fn install(&self, release: &Release, progress: &dyn Fn(u64, u64)) -> Result<Installed> {
+        self.can_install(release)?;
+        let public_key =
+            PUBLIC_KEY.ok_or_else(|| UpdateError::NoSigningKey(release.page.clone()))?;
+        let name = asset_name(&release.version, &self.installation)
+            .ok_or_else(|| UpdateError::MissingAsset("pacote para esta plataforma".into()))?;
+
+        let sums = self.get(&Self::asset(release, SUMS)?.url, MAX_SMALL)?;
+        let signature = self.get(&Self::asset(release, SUMS_SIGNATURE)?.url, MAX_SMALL)?;
+        verify_sums(
+            public_key,
+            &sums,
+            std::str::from_utf8(&signature).map_err(|e| UpdateError::Signature(e.to_string()))?,
+        )?;
+        let sums = String::from_utf8_lossy(&sums);
+        let expected =
+            expected_digest(&sums, &name).ok_or_else(|| UpdateError::Digest(name.clone()))?;
+
+        let asset = Self::asset(release, &name)?;
+        let dir = tempfile_dir()?;
+        let path = dir.join(&name);
+        self.download(asset, &path, &expected, progress)?;
+
+        match &self.installation {
+            Installation::Msi { .. } => {
+                std::process::Command::new(system_tool("msiexec.exe"))
+                    .args(["/i"])
+                    .arg(&path)
+                    .args(["/passive", "/norestart"])
+                    .spawn()?;
+                Ok(Installed::InstallerStarted {
+                    version: release.version.clone(),
+                })
+            }
+            Installation::Portable { exe } => {
+                let extracted = dir.join("extracted");
+                std::fs::create_dir_all(&extracted)?;
+                extract(&path, &extracted)?;
+                replace_binaries(exe, &extracted)?;
+                Ok(Installed::Replaced {
+                    version: release.version.clone(),
+                })
+            }
+            Installation::Package { .. } => {
+                Err(UpdateError::ManagedInstall("instalado por pacote".into()))
+            }
+        }
+    }
+
+    fn download(
+        &self,
+        asset: &Asset,
+        path: &Path,
+        expected: &str,
+        progress: &dyn Fn(u64, u64),
+    ) -> Result<()> {
+        let response = self
+            .agent
+            .get(&asset.url)
+            .call()
+            .map_err(|e| UpdateError::Network(e.to_string()))?;
+        if !response.status().is_success() {
+            return Err(UpdateError::Network(format!(
+                "{}: HTTP {}",
+                asset.name,
+                response.status().as_u16()
+            )));
+        }
+        let mut reader = response
+            .into_body()
+            .into_with_config()
+            .limit(MAX_PACKAGE)
+            .reader();
+        let mut file = std::fs::File::create(path)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0_u8; 128 * 1024];
+        let mut done = 0_u64;
+        loop {
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+            std::io::Write::write_all(&mut file, &buffer[..read])?;
+            done += read as u64;
+            progress(done, asset.size);
+        }
+        file.sync_all()?;
+        if hex::encode(hasher.finalize()) != expected {
+            let _ = std::fs::remove_file(path);
+            return Err(UpdateError::Digest(asset.name.clone()));
+        }
+        Ok(())
+    }
+}
+
+/// Pasta temporária nova (removida pelo sistema; o pacote já foi verificado antes do uso).
+fn tempfile_dir() -> Result<PathBuf> {
+    let dir = std::env::temp_dir().join(format!(
+        "drivercalango-update-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// Programa do sistema por caminho absoluto (nunca pelo PATH).
+fn system_tool(name: &str) -> PathBuf {
+    let root =
+        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    root.join("System32").join(name)
+}
+
+/// Binários do DriverCalango dentro do pacote.
+const BINARIES: [&str; 2] = if cfg!(windows) {
+    ["calango.exe", "calango-gui.exe"]
+} else {
+    ["calango", "calango-gui"]
+};
+
+#[cfg(unix)]
+fn extract(archive: &Path, dest: &Path) -> Result<()> {
+    let file = std::fs::File::open(archive)?;
+    let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    for entry in tar.entries()? {
+        let mut entry = entry?;
+        let path = entry.path()?.into_owned();
+        // Só os binários conhecidos, achatados (nada de caminhos do pacote no disco).
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if BINARIES.contains(&name) && entry.header().entry_type().is_file() {
+            entry.unpack(dest.join(name))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn extract(archive: &Path, dest: &Path) -> Result<()> {
+    let file = std::fs::File::open(archive)?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|e| UpdateError::Parse(e.to_string()))?;
+    for index in 0..zip.len() {
+        let mut entry = zip
+            .by_index(index)
+            .map_err(|e| UpdateError::Parse(e.to_string()))?;
+        let Some(name) = entry
+            .enclosed_name()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        else {
+            continue;
+        };
+        if entry.is_file() && BINARIES.contains(&name.as_str()) {
+            let mut out = std::fs::File::create(dest.join(&name))?;
+            std::io::copy(&mut entry, &mut out)?;
+        }
+    }
+    Ok(())
+}
+
+/// Troca o binário em execução (`self-replace`) e o vizinho (CLI ↔ GUI), se existir.
+fn replace_binaries(exe: &Path, extracted: &Path) -> Result<()> {
+    let own = exe
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| UpdateError::Parse("nome do executável".into()))?;
+    let new_own = extracted.join(own);
+    if !new_own.is_file() {
+        return Err(UpdateError::MissingAsset(own.to_owned()));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for name in BINARIES {
+            let path = extracted.join(name);
+            if path.is_file() {
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
+            }
+        }
+    }
+    self_replace::self_replace(&new_own)?;
+    if let Some(dir) = exe.parent() {
+        for name in BINARIES.iter().filter(|n| **n != own) {
+            let (new, old) = (extracted.join(name), dir.join(name));
+            if new.is_file() && old.is_file() {
+                // O vizinho pode estar aberto (ex.: GUI aberta enquanto a CLI atualiza).
+                let staged = dir.join(format!(".{name}.new"));
+                if std::fs::copy(&new, &staged).is_ok() && std::fs::rename(&staged, &old).is_err() {
+                    let _ = std::fs::remove_file(&staged);
+                    tracing::warn!("{} em uso; será atualizado na próxima vez", old.display());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn release_json(tag: &str) -> String {
+        format!(
+            r#"{{"tag_name":"{tag}","html_url":"https://github.com/{REPOSITORY}/releases/tag/{tag}","draft":false,"prerelease":false,
+"assets":[{{"name":"SHA256SUMS","browser_download_url":"https://github.com/x/SHA256SUMS","size":10}},
+{{"name":"evil","browser_download_url":"http://insecure/evil","size":1}}]}}"#
+        )
+    }
+
+    #[test]
+    fn never_downgrades_or_reinstalls() {
+        let current = semver::Version::parse("0.2.0").unwrap();
+        assert!(
+            parse_release(&release_json("v0.1.9"), &current)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            parse_release(&release_json("v0.2.0"), &current)
+                .unwrap()
+                .is_none()
+        );
+        let newer = parse_release(&release_json("v0.10.0"), &current)
+            .unwrap()
+            .unwrap();
+        assert_eq!(newer.version, semver::Version::parse("0.10.0").unwrap());
+        assert_eq!(newer.assets.len(), 1, "links sem https são ignorados");
+        let pre = release_json("v9.0.0").replace(r#""prerelease":false"#, r#""prerelease":true"#);
+        assert!(parse_release(&pre, &current).unwrap().is_none());
+    }
+
+    #[test]
+    fn finds_the_digest_of_each_package() {
+        let sums = "aaaa  outro\n\
+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  drivercalango-0.2.0-x86_64-unknown-linux-gnu.tar.gz\n";
+        assert_eq!(
+            expected_digest(sums, "drivercalango-0.2.0-x86_64-unknown-linux-gnu.tar.gz").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert!(
+            expected_digest(sums, "outro").is_none(),
+            "hash curto demais"
+        );
+    }
+
+    /// Vetor de teste do próprio `minisign-verify` (assinatura moderna, "prehashed").
+    #[test]
+    fn minisign_signature_is_enforced() {
+        let public = "RWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3";
+        let signature = "untrusted comment: signature from minisign secret key\n\
+RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
+trusted comment: timestamp:1633700835\tfile:test\tprehashed\n\
+wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==\n";
+        assert!(verify_sums(public, b"test", signature).is_ok());
+        assert!(verify_sums(public, b"adulterado", signature).is_err());
+        // Outra chave: recusada.
+        assert!(
+            verify_sums(
+                "RWTAPRW2qy9FjsBiMVkYtpTMjWQ9KEbHPD2BKhNMjsBlkg8BBf4tnXEN",
+                b"test",
+                signature
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn package_installs_are_never_self_replaced() {
+        if cfg!(unix) {
+            assert!(matches!(
+                Installation::classify("/usr/bin/calango".into(), None),
+                Installation::Package { .. }
+            ));
+            assert!(matches!(
+                Installation::classify("/usr/local/bin/calango".into(), None),
+                Installation::Portable { .. }
+            ));
+            let version = semver::Version::parse("1.2.3").unwrap();
+            let name = asset_name(
+                &version,
+                &Installation::Portable {
+                    exe: "/opt/calango".into(),
+                },
+            );
+            if cfg!(target_arch = "x86_64") {
+                assert_eq!(
+                    name.as_deref(),
+                    Some("drivercalango-1.2.3-x86_64-unknown-linux-gnu.tar.gz")
+                );
+            }
+        }
+    }
+}

@@ -1,6 +1,5 @@
 //! [`Elevator`]s: iniciam o worker elevado (`<exe> __worker …`) e repassam os eventos dele.
 
-use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -52,9 +51,9 @@ pub fn native_elevator(
             } else {
                 let pkexec = locator.locate(Tool::Pkexec);
                 let sudo = locator.locate(Tool::Sudo);
-                let terminal = std::io::stdin().is_terminal();
-                let graphical_first = options.prefer_graphical || !terminal;
-                match (graphical_first, pkexec, sudo) {
+                // GUI: diálogo do polkit. Terminal e scripts: sudo (pede a senha no terminal;
+                // em automação, funciona com regra NOPASSWD).
+                match (options.prefer_graphical, pkexec, sudo) {
                     (true, Some(p), _) | (false, Some(p), None) => {
                         (ElevationMethod::Pkexec, Some(p))
                     }

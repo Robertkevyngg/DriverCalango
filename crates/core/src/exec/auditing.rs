@@ -88,6 +88,41 @@ pub fn display_args(spec: &CommandSpec) -> Vec<String> {
     args
 }
 
+/// Aspas só para exibição (a execução real nunca passa por shell).
+fn quote(platform: crate::model::Platform, arg: &str) -> String {
+    use crate::model::Platform;
+    match platform {
+        Platform::Linux => {
+            let plain = !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
+            if plain {
+                arg.to_owned()
+            } else {
+                format!("'{}'", arg.replace('\'', r"'\''"))
+            }
+        }
+        Platform::Windows => {
+            if arg.is_empty() || arg.contains([' ', '\t', '"']) {
+                format!("\"{}\"", arg.replace('"', "\\\""))
+            } else {
+                arg.to_owned()
+            }
+        }
+    }
+}
+
+/// Linha de comando legível (dry-run, GUI, relatórios), com o script PowerShell pelo nome.
+pub fn command_line(platform: crate::model::Platform, spec: &CommandSpec) -> String {
+    let mut line = spec.tool.executable().to_owned();
+    for arg in display_args(spec) {
+        line.push(' ');
+        line.push_str(&quote(platform, &arg));
+    }
+    line
+}
+
 fn excerpt(bytes: &[u8]) -> String {
     String::from_utf8_lossy(&bytes[..bytes.len().min(EXCERPT_BYTES)]).into_owned()
 }
@@ -97,6 +132,25 @@ mod tests {
     use super::*;
     use crate::exec::Tool;
     use crate::testing::{FakeResponse, FakeRunner, MemoryAuditSink};
+
+    #[test]
+    fn display_quoting_is_shell_safe_on_both_systems() {
+        use crate::model::Platform;
+        assert_eq!(
+            quote(Platform::Linux, "linux-firmware=1.0"),
+            "linux-firmware=1.0"
+        );
+        assert_eq!(
+            quote(Platform::Linux, r"-f=${Package}\t"),
+            r"'-f=${Package}\t'"
+        );
+        assert_eq!(quote(Platform::Linux, "it's"), r"'it'\''s'");
+        assert_eq!(
+            quote(Platform::Windows, r"C:\Program Files\x"),
+            r#""C:\Program Files\x""#
+        );
+        assert_eq!(quote(Platform::Windows, "oem42.inf"), "oem42.inf");
+    }
 
     #[tokio::test]
     async fn records_start_and_finish_with_hash() {

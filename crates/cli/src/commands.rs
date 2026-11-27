@@ -430,7 +430,7 @@ impl Session {
     }
 
     pub async fn backup(&self, args: &BackupArgs) -> Result<Outcome> {
-        let engine = self.engine(None, false)?;
+        let engine = self.engine(None, args.allow_without_restore_point)?;
         let report = self.scan_for_plan(&engine).await?;
         let targets = if args.all {
             all_backup_targets(&report)
@@ -545,8 +545,70 @@ impl Session {
 }
 
 impl Session {
-    pub async fn self_update(&self, _args: &crate::args::SelfUpdateArgs) -> Result<Outcome> {
-        Err(UsageError("autoatualização ainda não disponível neste build".into()).into())
+    /// Procura versão nova no GitHub; instala só com assinatura minisign válida.
+    pub async fn self_update(&self, args: &crate::args::SelfUpdateArgs) -> Result<Outcome> {
+        use calango_updater::Updater;
+        let current = env!("CARGO_PKG_VERSION");
+        let (updater, release) = tokio::task::spawn_blocking(move || {
+            let updater = Updater::new(current)?;
+            let release = updater.check()?;
+            Ok::<_, calango_updater::UpdateError>((updater, release))
+        })
+        .await?
+        .context("não foi possível verificar se há versão nova")?;
+        let Some(release) = release else {
+            if self.json {
+                Self::print_json(&json!({ "current": current, "latest": null }))?;
+            } else {
+                println!("Você já tem a versão mais nova ({current}).");
+            }
+            return Ok(Outcome::Success);
+        };
+        let installable = updater.can_install(&release);
+        if self.json && (args.check || installable.is_err()) {
+            Self::print_json(&json!({
+                "current": current,
+                "latest": release.version.to_string(),
+                "page": release.page,
+                "can_install": installable.as_ref().err().map(ToString::to_string),
+            }))?;
+            return Ok(Outcome::Success);
+        }
+        if !self.json {
+            println!(
+                "DriverCalango {} disponível (você tem {current}).",
+                release.version
+            );
+            println!("Notas e downloads: {}", release.page);
+        }
+        if args.check {
+            return Ok(Outcome::Success);
+        }
+        installable.map_err(|e| anyhow::anyhow!("{e}"))?;
+        let apply = ApplyArgs {
+            dry_run: false,
+            yes: args.yes,
+        };
+        if !self.confirm(&apply)? {
+            println!("Nada foi alterado.");
+            return Ok(Outcome::Success);
+        }
+        let installed = tokio::task::spawn_blocking(move || {
+            updater.install(&release, &|done, total| {
+                if let Some(percent) = (done * 100).checked_div(total) {
+                    eprint!("\rbaixando… {percent}%");
+                }
+            })
+        })
+        .await?;
+        eprintln!();
+        let installed = installed.context("a atualização não foi instalada")?;
+        if self.json {
+            Self::print_json(&json!({ "installed": installed.message() }))?;
+        } else {
+            println!("{}", installed.message());
+        }
+        Ok(Outcome::Success)
     }
 }
 

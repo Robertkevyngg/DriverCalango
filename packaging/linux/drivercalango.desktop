@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=DriverCalango
+GenericName=Atualizador de drivers
+Comment=Detecta, faz backup e atualiza drivers, firmware e aplicativos por canais oficiais
+Exec=calango-gui
+Icon=drivercalango
+Terminal=false
+Categories=System;Settings;HardwareSettings;
+Keywords=driver;firmware;fwupd;update;atualização;
+StartupWMClass=drivercalango

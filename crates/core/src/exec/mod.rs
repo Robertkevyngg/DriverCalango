@@ -17,7 +17,7 @@ mod locate;
 mod process;
 
 pub use auditing::AuditingRunner;
-pub use auditing::display_args;
+pub use auditing::{command_line, display_args};
 pub use dry_run::DryRunRunner;
 pub use elevate::{ElevatorOptions, UnixElevator, WindowsElevator, native_elevator};
 pub use locate::{SystemToolLocator, ToolLocator};

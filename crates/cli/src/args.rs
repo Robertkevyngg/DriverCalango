@@ -187,6 +187,10 @@ pub struct BackupArgs {
 
     #[command(flatten)]
     pub apply: ApplyArgs,
+
+    /// Windows: seguir mesmo se o Windows não criar um ponto de restauração novo.
+    #[arg(long)]
+    pub allow_without_restore_point: bool,
 }
 
 #[derive(Debug, Args)]

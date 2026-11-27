@@ -9,7 +9,7 @@ use calango_core::backup::{BackupSummary, RestorePointStatus};
 use calango_core::engine::{
     ActionPreview, PlanPreview, SelectionOutcome, UpdatePreview, UpdateSearch,
 };
-use calango_core::exec::{CommandSpec, display_args};
+use calango_core::exec::command_line;
 use calango_core::model::{
     Capabilities, DeviceClass, DeviceStatus, DriverOrigin, Platform, RebootRequirement, RiskLevel,
     ScanReport, ScanWarning, SourceKind, SystemInfo, ToolStatus, UpdateCandidate,
@@ -260,39 +260,6 @@ fn candidate_row(c: &UpdateCandidate) -> Vec<String> {
         risk(c.risk).to_owned(),
         reboot(c.reboot).to_owned(),
     ]
-}
-
-/// Aspas só para exibição (a execução real não passa por shell).
-fn quote(platform: Platform, arg: &str) -> String {
-    match platform {
-        Platform::Linux => {
-            let plain = !arg.is_empty()
-                && arg
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c));
-            if plain {
-                arg.to_owned()
-            } else {
-                format!("'{}'", arg.replace('\'', r"'\''"))
-            }
-        }
-        Platform::Windows => {
-            if arg.is_empty() || arg.contains([' ', '\t', '"']) {
-                format!("\"{}\"", arg.replace('"', "\\\""))
-            } else {
-                arg.to_owned()
-            }
-        }
-    }
-}
-
-pub fn command_line(platform: Platform, spec: &CommandSpec) -> String {
-    let mut line = spec.tool.executable().to_owned();
-    for arg in display_args(spec) {
-        line.push(' ');
-        line.push_str(&quote(platform, &arg));
-    }
-    line
 }
 
 fn step_lines(platform: Platform, steps: &[Step], indent: usize) {
@@ -570,31 +537,4 @@ pub fn doctor(system: &SystemInfo, capabilities: &Capabilities, warnings_list: &
     }
     println!("{tools}");
     warnings(warnings_list);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn posix_quoting_is_shell_safe() {
-        assert_eq!(
-            quote(Platform::Linux, "linux-firmware=1.0"),
-            "linux-firmware=1.0"
-        );
-        assert_eq!(
-            quote(Platform::Linux, r"-f=${Package}\t"),
-            r"'-f=${Package}\t'"
-        );
-        assert_eq!(quote(Platform::Linux, "it's"), r"'it'\''s'");
-    }
-
-    #[test]
-    fn windows_quoting_wraps_spaces() {
-        assert_eq!(
-            quote(Platform::Windows, r"C:\Program Files\x"),
-            r#""C:\Program Files\x""#
-        );
-        assert_eq!(quote(Platform::Windows, "oem42.inf"), "oem42.inf");
-    }
 }

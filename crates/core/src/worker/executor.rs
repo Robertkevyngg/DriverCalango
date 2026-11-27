@@ -69,9 +69,10 @@ fn emit_output(ctx: &OpContext, action_id: Option<u32>, output: &CommandOutput) 
         (Stream::Stdout, output.stdout_text()),
         (Stream::Stderr, output.stderr_text()),
     ] {
+        // Barras de progresso reescrevem a linha com `\r`: só o último estado interessa.
         let lines: Vec<&str> = text
             .lines()
-            .map(str::trim_end)
+            .map(|l| l.rsplit('\r').next().unwrap_or(l).trim_end())
             .filter(|l| !l.trim().is_empty())
             .collect();
         for line in &lines[lines.len().saturating_sub(8)..] {

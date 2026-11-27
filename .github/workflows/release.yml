@@ -1,0 +1,159 @@
+name: Release
+
+# Tag `vX.Y.Z` → compila Windows e Linux, empacota, gera SHA256SUMS, assina com minisign (se a
+# chave estiver configurada) e publica a release. Em pushes de branch que mexem no
+# empacotamento, roda tudo menos a publicação (para validar os pacotes antes de uma tag).
+#
+# Configuração (uma vez; veja docs/RELEASES.md):
+# - segredo  MINISIGN_SECRET_KEY: conteúdo do arquivo .key gerado com `minisign -G -W`;
+# - variável MINISIGN_PUBLIC_KEY: a linha base64 do .pub (embutida nos binários: é a chave
+#   que a autoatualização usa para conferir as releases).
+on:
+  push:
+    branches: ['**']
+    tags: ['v*']
+    paths:
+      - 'packaging/**'
+      - '.github/workflows/release.yml'
+      - 'crates/updater/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CALANGO_UPDATE_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+
+jobs:
+  linux:
+    # 22.04: glibc mais antiga = binários que rodam em mais distros.
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: versão
+        id: version
+        run: echo "version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="calango-cli") | .version')" >> "$GITHUB_OUTPUT"
+      - name: compilar
+        run: cargo build --release -p calango-cli -p calango-gui
+      - name: ferramentas de empacotamento
+        run: cargo install cargo-deb cargo-generate-rpm --locked
+      - name: empacotar
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          triple=x86_64-unknown-linux-gnu
+          mkdir -p dist "stage/drivercalango-$VERSION"
+          cp target/release/calango target/release/calango-gui README.md LICENSE-MIT LICENSE-APACHE \
+             packaging/linux/drivercalango.desktop packaging/linux/drivercalango.svg "stage/drivercalango-$VERSION/"
+          tar -C stage -czf "dist/drivercalango-$VERSION-$triple.tar.gz" "drivercalango-$VERSION"
+          cargo deb -p calango-cli --no-build --output "dist/drivercalango_${VERSION}_amd64.deb"
+          cargo generate-rpm -p crates/cli --output "dist/drivercalango-$VERSION-1.x86_64.rpm"
+          ls -la dist
+          dpkg-deb --info dist/*.deb
+      - name: conferir o pacote .deb
+        run: |
+          sudo apt-get install -y ./dist/*.deb
+          calango --version
+          calango doctor
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux
+          path: dist/*
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: toolchain
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release
+      - name: versão
+        id: version
+        shell: bash
+        run: echo "version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="calango-cli") | .version')" >> "$GITHUB_OUTPUT"
+      - name: compilar
+        run: cargo build --release -p calango-cli -p calango-gui
+      - name: WiX Toolset 5
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: empacotar
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $triple = 'x86_64-pc-windows-msvc'
+          New-Item -ItemType Directory -Force dist, "stage\drivercalango-$env:VERSION" | Out-Null
+          Copy-Item target\release\calango.exe, target\release\calango-gui.exe, README.md, LICENSE-MIT, LICENSE-APACHE "stage\drivercalango-$env:VERSION\"
+          Compress-Archive -Path "stage\drivercalango-$env:VERSION\*" -DestinationPath "dist\drivercalango-$env:VERSION-$triple.zip"
+          wix build packaging\windows\drivercalango.wxs -arch x64 `
+            -d "Version=$env:VERSION" -d "BinDir=$PWD\target\release" -d "DocDir=$PWD" `
+            -o "dist\drivercalango-$env:VERSION-$triple.msi"
+          Get-ChildItem dist
+      - name: conferir o .msi (instalar e desinstalar)
+        shell: pwsh
+        run: |
+          $msi = (Get-ChildItem dist\*.msi).FullName
+          $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /l*v install.log" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 50; exit $p.ExitCode }
+          & "$env:ProgramFiles\DriverCalango\calango.exe" --version
+          $p = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn" -Wait -PassThru
+          exit $p.ExitCode
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: assinar (minisign)
+        working-directory: dist
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PUBLIC_KEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
+        run: |
+          if [ -z "$MINISIGN_SECRET_KEY" ]; then
+            echo "::warning::MINISIGN_SECRET_KEY não configurado: release sem assinatura (a autoatualização só avisará, sem instalar)."
+            exit 0
+          fi
+          sudo apt-get install -y minisign
+          umask 077
+          printf '%s\n' "$MINISIGN_SECRET_KEY" > "$RUNNER_TEMP/release.key"
+          minisign -S -s "$RUNNER_TEMP/release.key" -m SHA256SUMS -x SHA256SUMS.minisig -t "DriverCalango ${GITHUB_REF_NAME}"
+          rm -f "$RUNNER_TEMP/release.key"
+          if [ -n "$MINISIGN_PUBLIC_KEY" ]; then
+            minisign -V -P "$MINISIGN_PUBLIC_KEY" -m SHA256SUMS -x SHA256SUMS.minisig
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: dist/*
+      - name: publicar a release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

@@ -1,8 +1,9 @@
 # DriverCalango — Arquitetura
 
-> **Status:** Etapa 2 concluída — `core` + CLI com detecção real (Windows e Linux), busca nas
-> fontes oficiais e `--dry-run` completo. Nada altera o sistema ainda: a aplicação real (worker
-> elevado, backup, verificação) é a Etapa 3. Decisões da Etapa 1 registradas em §14.
+> **Status:** Etapas 1–5 implementadas — detecção, busca (drivers, firmware **e aplicativos**),
+> backup obrigatório, aplicação pelo worker elevado, rollback, GUI, pacotes de instalação e
+> autoatualização assinada. O que foi testado de verdade e o que ainda não foi está em §13 e
+> §14. Publicação de releases e chave de assinatura: [RELEASES.md](RELEASES.md).
 
 Atualizador de drivers e firmware para **Windows 10/11 e Linux**, em Rust, open-source e sem
 bloatware. O fluxo lembra o Driver Booster / Snappy Driver Installer; a filosofia, não.
@@ -263,8 +264,11 @@ A junção `PNPDeviceID ↔ DeviceID` é feita **no Rust** (testável), não no 
 | Fonte | Busca (sem admin) | Instalação (worker) | Confiança |
 |---|---|---|---|
 | **Windows Update** | `Microsoft.Update.Session` → `Search("IsInstalled=0 and Type='Driver' and IsHidden=0")`; casa `DriverHardwareID` com os HardwareIDs; `InstallationBehavior.RebootBehavior` → `RebootRequirement` | o script busca por `UpdateID`, baixa (`CreateUpdateDownloader`) e instala (`CreateUpdateInstaller`) | delegada ao WUA |
-| **Pasta local de `.inf`** | parser de INF (texto, com suporte a UTF-16): `[Version]` (`DriverVer`, `CatalogFile`) e seções de modelos × HardwareIDs | `pnputil /add-driver <inf> /install` | Authenticode do `.cat` + SHA-256, no worker |
+| **Pasta local de `.inf`** (`--inf-dir`) | parser de INF (UTF-16/UTF-8/ANSI, `[Strings]`, decorações `NTamd64`): `DriverVer`, `CatalogFile` e HardwareIDs; só INFs com catálogo; oferece o pacote mais novo que o driver instalado | o worker **copia a pasta do pacote** para `runs\packages\<sha>` (só administradores acessam), confere o SHA-256 do `.inf` e a assinatura do `.cat` **na cópia** e então `pnputil /add-driver <cópia> /install` | Authenticode do catálogo emitido pela Microsoft (WHQL/atestação) + SHA-256, no worker |
+| **Aplicativos (winget)** | `winget upgrade --source winget` (tabela lida pelas posições das colunas: o cabeçalho é traduzido) | **sem elevação**: `winget upgrade --id <id> --exact --version <v> --silent` no processo do usuário (o instalador pede o UAC se precisar) | delegada ao winget (SHA-256 do instalador contra o manifesto) |
+| **Ferramenta do fabricante da GPU** (`--vendor-tools`, desligada por padrão) | GPU NVIDIA/Intel no inventário + pacote conferido agora com `winget show --id … --exact` (precisa citar o fabricante) e ausente em `winget list` | `winget install --id …` sem elevação | delegada ao winget e à ferramenta do fabricante |
 | Catálogo remoto | — não haverá raspagem do site do Microsoft Update Catalog (sem API oficial, frágil); o WUA cobre o mesmo conteúdo oficialmente | | |
+| APIs de download dos fabricantes | — não usadas: não são documentadas e mudam sem aviso; o caminho oficial é o WUA, a pasta local de `.inf` ou a ferramenta do próprio fabricante | | |
 
 Em máquinas corporativas, a busca padrão respeita o WSUS configurado (que pode não ter
 drivers): a fonte reporta `Availability::Degraded`. Consultar o Windows Update diretamente
@@ -272,32 +276,39 @@ será opção explícita.
 
 ### 6.4 Backup e rollback
 
-Antes de instalar, sempre, dentro do worker:
+Antes de qualquer plano, o worker executa passos **fixos** (mostrados no dry-run como item 0):
+cria `%ProgramData%\DriverCalango\{backups,audit,runs}`, **recusa** se houver link/junção na
+árvore (pasta criada antes por outro usuário para desviar o `icacls /T`) e aplica dono e ACL
+**por SID** (`*S-1-5-32-544` Administradores e `*S-1-5-18` SYSTEM com controle total,
+`*S-1-5-32-545` Usuários só leitura; `runs\packages` sem acesso para Usuários). Depois, no plano:
 
-1. `icacls` cria `%ProgramData%\DriverCalango\` com ACL **por SID** (`*S-1-5-32-544`
-   Administradores e `*S-1-5-18` SYSTEM com controle total, `*S-1-5-32-545` Usuários só
-   leitura) — nomes como "Administradores" são localizados.
+1. (feito pelos passos fixos acima)
 2. **Ponto de Restauração:** `Checkpoint-Computer -RestorePointType DEVICE_DRIVER_INSTALL`.
    O Windows cria no máximo um a cada 24 h e, nesse caso, só emite um aviso: comparamos o
    número de sequência antes/depois e gravamos o resultado real no manifesto
    (`Created`/`SkippedFrequencyLimit`/`Disabled`/`Failed`). Por padrão, sem ponto novo o plano
    para e pede consentimento explícito.
 3. **Export:** `pnputil /export-driver oemNN.inf <backup>\drivers\oemNN.inf\` + SHA-256 de cada
-   arquivo. Drivers inbox não são exportados (o próprio Windows os restaura).
+   arquivo; fornecedor, versão e data vêm do `.inf` exportado e o InstanceId do dispositivo vai
+   para o manifesto. Drivers inbox não são exportados (o próprio Windows os restaura).
 
-Rollback: verifica o backup (`Verified<BackupManifest>`), `pnputil /delete-driver <novo> /uninstall`
-e `pnputil /add-driver <exportado> /install`. O ponto de restauração é a rede de segurança se o
-sistema não iniciar. Aviso ao usuário: o Windows Update pode voltar a oferecer o driver novo.
+Rollback (`calango rollback <id>`): verifica o backup (`Verified<BackupManifest>`), faz **um
+backup do estado atual** (o rollback também pode ser desfeito), `pnputil /add-driver
+<exportado> /subdirs /install` e `pnputil /delete-driver <novo> /uninstall`. O ponto de
+restauração é a rede de segurança se o sistema não iniciar. Aviso ao usuário: o Windows Update
+pode voltar a oferecer o driver novo.
 
 ### 6.5 Elevação sem `unsafe`
 
-O worker é o próprio binário, relançado por PowerShell:
-`Start-Process -FilePath <exe> -ArgumentList <args> -Verb RunAs -WindowStyle Hidden -Wait -PassThru`.
-Os argumentos já vêm escapados pelo Rust (regras do `CommandLineToArgvW`); UAC recusado
-gera o erro Win32 1223 → `CoreError::ElevationDenied`. Como o processo elevado não recebe
-stdin/stdout nem variáveis de ambiente, eventos e relatório voltam por
-`%ProgramData%\DriverCalango\runs\<plano>\` (§8). Alternativa futura, se necessária:
-`ShellExecuteExW` via `windows-sys`, isolado num módulo próprio.
+O worker é o próprio binário (`calango.exe` ou `calango-gui.exe`), relançado pelo script
+embutido `elevate.ps1`: `Start-Process -FilePath <exe> -ArgumentList '__worker --plan-file
+"<plano>" --run-id <id>' -Verb RunAs -WindowStyle Hidden -Wait -PassThru`. UAC recusado gera o
+erro Win32 1223 → `CoreError::ElevationDenied` (exit code 5 na CLI). O processo elevado não
+recebe stdin/stdout nem variáveis de ambiente: o plano vai num arquivo da pasta do usuário
+(lido sem seguir links, com limite de tamanho, sem ecoar conteúdo em erros) e eventos/relatório
+voltam por `%ProgramData%\DriverCalango\runs\<plano>\{events.jsonl,report.json}`, que só
+administradores escrevem. Cancelar = criar `<plano>.cancel` ao lado do plano: o worker termina
+a ação em andamento e para. Já elevado (terminal de administrador), o worker é iniciado sem UAC.
 
 ### 6.6 Armadilhas conhecidas (e como o design as evita)
 
@@ -354,7 +365,16 @@ Gerenciador escolhido por `ID`/`ID_LIKE` do `os-release` + presença do binário
 | Snapshot | `dpkg-query -W '-f=${Package}\t${Version}\t${Architecture}\t${Status}\n' <pkgs>` | `rpm -q --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}…' <pkgs>` | `pacman -Q <pkgs>` |
 | Há atualização? (sem root) | `apt-get -s install --only-upgrade <pkgs>` | `dnf check-update <pkgs>` (exit **100** = há atualizações) | `checkupdates` (pacman-contrib, não toca no banco do sistema); sem ele, `pacman -Qu` com aviso |
 | Atualizar | `apt-get install -y --only-upgrade <pkg>=<versão>` (**versão fixada**) | `dnf upgrade -y <pkg>-<versão>` | só `pacman -Syu`, com aviso: o Arch **não suporta atualização parcial** (`-Sy <pkg>` nunca é gerado) |
-| Rollback | `apt-get install -y --allow-downgrades <pkg>=<versão>` | `dnf downgrade -y <pkg>-<versão>` | `pacman -U` do cache `/var/cache/pacman/pkg/` (Etapa 3) |
+| Rollback | `apt-get install -y --allow-downgrades <pkg>=<versão>` | `dnf downgrade -y <pkg>-<versão>` | `pacman -U --noconfirm` dos arquivos exatos de `/var/cache/pacman/pkg/` (o planner localiza `<nome>-<versão>-<arch>.pkg.tar.*`; sem o arquivo, recusa) |
+| Todos os pacotes (aplicativos) | `apt-get -s upgrade` | `dnf check-update` | `checkupdates` |
+
+Além dos pacotes de driver, a fonte **pacotes do sistema** lista todas as demais atualizações
+(navegador, bibliotecas, ferramentas) e as aplica na **mesma transação** do gerenciador, com as
+versões fixadas. **Snap**: `snap refresh --list` (sem root) → `snap refresh <snaps>` no worker;
+backup = revisão atual, rollback = `snap revert --revision=<rev>`. **Flatpak**: `flatpak
+remote-ls --updates` → instalação do sistema pelo worker (`flatpak update --system
+--commit=<c> <ref>`), instalação do usuário **sem elevação**; backup = commit implantado,
+rollback = `--commit=<antigo>`.
 
 O Rust **nunca compara versões de pacote** (as regras do dpkg/rpm/pacman são complexas e
 diferentes): quem diz se há atualização é o próprio gerenciador. O apt recebe ainda
@@ -373,11 +393,17 @@ snapshot registra isso e o dry-run do rollback avisa quando não há como voltar
 
 ### 7.4 Elevação
 
-- Sessão gráfica: `pkexec /usr/bin/calango __worker` (agente polkit). Terminal: `sudo -- …`.
+- GUI: `pkexec <exe> __worker --stdin` (agente polkit). CLI: `sudo -- <exe> __worker --stdin`
+  (senha no terminal; em automação, regra `NOPASSWD`). Root: worker iniciado direto.
 - Plano pelo stdin; eventos e relatório pelo stdout (JSON Lines). `pkexec` reseta o ambiente e
-  exige caminho absoluto: o worker não depende de variáveis de ambiente.
-- Em builds de release, o worker recusa rodar se o próprio executável puder ser alterado por
-  um usuário comum (instalação esperada em `/usr/bin`).
+  exige caminho absoluto: o worker não depende de variáveis de ambiente. Recusa/cancelamento do
+  polkit (126) ou senha errada no sudo → `ElevationDenied`.
+- Pastas: `/var/lib/drivercalango` e `backups/` 0755 (o usuário lista os backups sem root),
+  `runs/` e `/var/log/drivercalango` 0700. O worker só escreve dentro delas (conferido em cada
+  passo de registro) e nunca segue links.
+- Pendente: recusar rodar se o próprio executável puder ser alterado por um usuário comum
+  (hoje o pacote instala em `/usr/bin`, que só o root escreve; o `.tar.gz` fica a critério de
+  quem instala).
 
 ### 7.5 Armadilhas conhecidas
 
@@ -393,7 +419,9 @@ snapshot registra isso e o dry-run do rollback avisa quando não há como voltar
 
 ### 8.1 Invariantes (verificadas pelo planner **e** de novo pelo worker)
 
-- Fases em ordem: `Prepare → Backup → Verify → Apply`.
+- Passos fixos de preparação da pasta protegida sempre antes do plano (não vêm do plano).
+- Fases em ordem: `Prepare → Backup → Verify → Apply`; um único backup por plano (todas as
+  ações de backup usam o mesmo `slot`, fechado por exatamente um `CommitBackup`).
 - Nenhum `Apply` sem `Backup` do mesmo alvo. Backup não tem flag para pular.
 - `Verify` roda no worker **imediatamente antes** de instalar (sem TOCTOU entre quem verifica
   e quem instala).
@@ -401,8 +429,14 @@ snapshot registra isso e o dry-run do rollback avisa quando não há como voltar
   (`HostFingerprint`).
 - `RiskLevel::High` nunca entra em `--all`.
 - O worker lê o plano como entrada não confiável: desserializar já valida; depois confere
-  validade, máquina e ordem; e então **recompila** cada ação. Caminhos são canonicalizados e
-  precisam estar dentro de raízes permitidas.
+  validade, máquina e boot (calculados por ele, nunca lidos do plano) e ordem; compila **todas**
+  as ações antes de executar a primeira e então executa recompilando cada uma. Escritas só
+  dentro das pastas protegidas; um plano por vez (`worker.lock`).
+- Aplicativos por usuário (winget, Flatpak `--user`) não entram no plano elevado: vão num
+  `UserPlan` executado no processo do usuário, depois do plano elevado, com as versões atuais
+  gravadas antes em `app-snapshots/<plano>.json`.
+- Falha numa ação `Prepare`/`Backup`/`Verify` interrompe o plano (nada é instalado sem backup
+  verificado); falha numa instalação pula só as ações restantes do mesmo item.
 
 ### 8.2 Garantias do `--dry-run`
 
@@ -461,7 +495,9 @@ pnputil.exe /delete-driver oem57.inf /uninstall                                 
 
 | Ameaça | Mitigação |
 |---|---|
-| Driver/firmware malicioso ou adulterado | Só canais oficiais; WUA/fwupd/gerenciadores verificam assinaturas e nunca geramos flags que desliguem isso; `.inf` local exige Authenticode válido (opcional: só WHQL) + SHA-256, verificados no worker |
+| Driver/firmware malicioso ou adulterado | Só canais oficiais; WUA/fwupd/gerenciadores/snapd/Flatpak/winget verificam assinaturas ou hashes e nunca geramos flags que desliguem isso; `.inf` local exige catálogo assinado pela Microsoft (WHQL/atestação) + SHA-256, verificados pelo worker numa cópia em pasta só de administradores — trocar os arquivos originais depois da verificação não tem efeito |
+| Worker enganado para copiar/expor arquivos protegidos | Cópias e leituras nunca seguem links (`O_NOFOLLOW`/`FILE_FLAG_OPEN_REPARSE_POINT` + conferência do que foi aberto); `runs\packages` sem leitura para Usuários; erros de plano nunca citam o conteúdo lido |
+| Atualização do próprio DriverCalango adulterada | Lista `SHA256SUMS` assinada com minisign (chave pública embutida no build), SHA-256 do pacote, sem downgrade; sem chave embutida, nada é instalado |
 | Malware sem privilégio pegando carona na elevação | Plano só com ações tipadas validadas (sem comandos); worker recompila; plano expira e é preso à máquina/boot; worker não escreve em caminhos do usuário; backups em pasta só-admin |
 | Injeção | Sem shell; programas de lista fechada por caminho absoluto; newtypes bloqueiam *argument injection* (um "pacote" `-oDPkg::Pre-Invoke::=<cmd>` executaria `<cmd>` como root); parâmetros do PowerShell via JSON, nunca interpolados |
 | Backup corrompido ou trocado | Pasta só-admin, SHA-256 por arquivo, commit atômico, verificação obrigatória antes do rollback |
@@ -491,78 +527,90 @@ Pastas do usuário via `directories::ProjectDirs::from("", "", "DriverCalango")`
 
 ## 11. GUI (Etapa 4)
 
-**eframe/egui 0.37** (no lugar do iced):
-- modo imediato: o estado da tela é uma struct comum; tabelas grandes
-  (`egui_extras::TableBuilder`) e log ao vivo são triviais;
-- integração simples com trabalho em background (abaixo); acessibilidade via AccessKit;
-- API mais estável entre versões que a do iced.
+**eframe/egui 0.37**, binário `calango-gui`, sempre sem privilégios:
 
 ```text
-thread da UI (egui)                         runtime tokio (multi-thread, criado no início)
-  AppState ── UiCommand ──► mpsc ──────────► tarefas: scan, busca, apply (via Elevator)
-  try_recv() a cada frame ◄── UiEvent ◄─────  ProgressSink → canal + ctx.request_repaint()
+thread da UI (egui)                         runtime tokio (2 threads, criado no início)
+  App ── botão ─► Tasks::spawn ─────────────► scan, busca, plano, aplicar (Elevator), backups
+  logic(): try_recv() ◄── Msg ◄─────────────  GuiProgress (ProgressSink) → canal + request_repaint
   botão Cancelar ─────────► CancellationToken
 ```
 
-- **Renderer wgpu** (Direct3D 12/Vulkan). O usuário típico pode estar justamente sem driver de
-  vídeo ("Microsoft Basic Display Adapter"), onde só existe OpenGL 1.1 — por isso o `glow` fica
-  de fora e usamos `WgpuSetupCreateNew::native_adapter_selector` para cair no adaptador de
-  software (WARP no Windows, llvmpipe/lavapipe no Linux) quando não há GPU utilizável. Teste
-  numa VM sem driver de vídeo faz parte da Etapa 4; a CLI cobre qualquer caso restante.
-- Windows: `#![windows_subsystem = "windows"]` e manifesto `asInvoker` + DPI-aware via
-  `build.rs` (`embed-resource` ou `winresource`).
-- Telas: Visão geral (sistema, avisos do scan) · Dispositivos · Atualizações (fonte, confiança,
-  risco, reinício) · Backups (verificar/restaurar) · Registro (eventos ao vivo + auditoria).
-  "Simular" mostra o mesmo preview do `--dry-run`; "Aplicar" usa o mesmo `Elevator` da CLI.
+- Telas: **Visão geral** (sistema, contagens, avisos) · **Dispositivos** · **Atualizações**
+  (drivers/firmware e aplicativos em tabelas separadas, caixas de seleção; risco alto vem
+  desmarcado) · **Backups** (verificar, restaurar, "fazer backup agora") · **Registro**
+  (eventos ao vivo, inclusive as últimas linhas de cada comando do worker) · **Configurações**
+  (apps, pasta de `.inf`, ferramenta do fabricante, WSUS, ponto de restauração).
+- "Revisar e atualizar" abre uma janela com **exatamente** o plano (passos fixos, comandos,
+  simulação do apt) antes de qualquer elevação; "Aplicar" usa o mesmo `Elevator` da CLI (pkexec
+  no Linux, UAC no Windows) e o próprio `calango-gui` vira o worker (`calango-gui __worker`).
+- **Renderer wgpu** com `native_adapter_selector`: GPU de verdade primeiro; sem nenhuma (VM,
+  servidor, "Microsoft Basic Display Adapter"), o rasterizador por software (WARP no Windows,
+  llvmpipe/lavapipe no Linux). Testado num Xvfb com llvmpipe: janela, busca, revisão e
+  aplicação real funcionando.
+- Preferências em `<config>/gui.json`. Windows: `windows_subsystem = "windows"` em release (sem
+  console). Linux: precisa de `libxkbcommon-x11` em tempo de execução (dependência do `.deb`/`.rpm`).
+- Aviso de versão nova no topo (Etapa 5), com botão "Instalar".
 
 ## 12. CLI
 
 | Comando | Faz |
 |---|---|
 | `calango scan [--no-usb] [--no-firmware] [--no-modules] [--all-devices]` | Inventário sem privilégios; salva `last-scan.json` na pasta de dados |
-| `calango updates [--source windows-update\|fwupd\|packages\|ubuntu-drivers]…` | Situação de cada fonte + candidatos (id, versão atual → nova, risco, reinício) |
-| `calango update (--all \| --candidate <id>… \| --target <alvo>…) --dry-run` | Plano completo: backup + verificação + instalação, com os comandos exatos |
-| `calango backup (--all \| --target <alvo>…) --dry-run` | Plano só de backup |
+| `calango updates [--source …] [--drivers-only] [--inf-dir <pasta>] [--vendor-tools]` | Situação de cada fonte + candidatos em duas tabelas: drivers/firmware e aplicativos |
+| `calango update (--all \| --candidate <id>… \| --target <alvo>…) [--dry-run] [--yes]` | Mostra o plano (backup + verificação + instalação, comandos exatos); sem `--dry-run`, confirma e aplica: worker elevado e depois os apps sem elevação |
+| `calango backup (--all \| --target <alvo>…) [--dry-run] [--yes]` | Só backup |
+| `calango backups [--verify <id>]` | Lista os backups (sem root) ou confere os SHA-256 de um |
+| `calango rollback <id> [--dry-run] [--yes]` | Volta ao backup, fazendo antes um backup do estado atual |
 | `calango doctor` | Ferramentas encontradas, privilégio, distro/gerenciador, Proteção do Sistema, WSUS, pastas |
-| `calango __worker` *(Etapa 3)* | Oculto: worker elevado |
-| `calango rollback`, `calango backups` *(Etapa 3)* | Restaurar e listar backups |
+| `calango self-update [--check] [--yes]` | Versão nova no GitHub; instala só com assinatura válida (Etapa 5) |
+| `calango __worker …` | Oculto: o worker elevado (iniciado pelo próprio DriverCalango) |
 
 - Globais: `--json` (stdout só com JSON; progresso vai para o stderr), `-v`/`-vv`, `-q`.
-- `--all` deixa de fora o risco alto (firmware de sistema); some com `--candidate <id>`.
-- `--windows-update-direct` consulta a Microsoft mesmo com WSUS; `--allow-without-restore-point`
-  segue sem ponto de restauração novo.
-- Sem `--dry-run`, `update`/`backup` recusam (a aplicação real é a Etapa 3).
-- Exit codes: `0` sucesso · `1` erro · `2` uso inválido · `4` cancelado (Ctrl+C). Na Etapa 3:
-  `3` sucesso parcial e `4` também para elevação negada.
+- `--all` inclui aplicativos e deixa de fora o risco alto (firmware de sistema); some com
+  `--candidate <id>`. `--drivers-only` deixa os aplicativos de fora.
+- Sem terminal interativo, nada é aplicado sem `--yes`.
+- Exit codes: `0` sucesso · `1` erro · `2` uso inválido · `3` sucesso parcial (alguma ação
+  falhou) · `4` cancelado (Ctrl+C) · `5` elevação negada.
 
 ## 13. Testes
 
 | Camada | Como | Roda em |
 |---|---|---|
-| Parsers | Funções puras sobre fixtures em `tests/fixtures/{windows,linux}/` — trechos copiados de saídas reais (`lspci` de uma VM, `apt-get -s`) e fixtures montadas a partir dos formatos documentados (envelope do PowerShell em pt-BR, JSON do fwupd com as chaves do código-fonte, `dkms status` nos dois formatos) | qualquer SO |
-| Backends | `LinuxBackend` sobre um laptop falso (`FakeFs` em JSON + `FakeRunner`); `WindowsBackend` sobre o envelope pt-BR | qualquer SO |
-| `compile()` | Snapshots `insta` dos comandos gerados para cada `PrivilegedAction`; teste que garante que flags que desligam verificação nunca aparecem | qualquer SO |
-| Segurança | Planos adulterados rejeitados; `ExecutionPlan::validate`; dry-run de ponta a ponta sem nenhum comando com efeito colateral | qualquer SO |
-| Execução real | `ProcessRunner` com timeout, cancelamento, limite de saída, ferramenta ausente | Unix |
-| Integração real | `calango doctor` + `calango scan` de verdade | CI: `ubuntu-latest` e `windows-latest` |
+| Parsers | Funções puras sobre fixtures em `tests/fixtures/{windows,linux}/` — trechos copiados de saídas reais (`lspci` de uma VM, `apt-get -s`) e fixtures montadas a partir dos formatos documentados (envelope do PowerShell em pt-BR, JSON do fwupd, `dkms status`, `snap list`, Flatpak, tabela do winget em pt-BR, `.inf` em UTF-16) | qualquer SO |
+| Backends | `LinuxBackend` sobre um laptop falso (`FakeFs` + `FakeRunner`); `WindowsBackend` sobre o envelope pt-BR | qualquer SO |
+| `compile()` | Snapshots `insta` dos comandos de cada ação; flags que desligam verificação nunca aparecem | qualquer SO |
+| Segurança | Planos adulterados rejeitados; `validate`; dry-run sem comando com efeito colateral; caminhos fora da pasta protegida recusados; links nunca seguidos; plano inválido não ecoa conteúdo; manifesto com `..` recusado | qualquer SO |
+| Worker | `Executor` de ponta a ponta com `FakeRunner`: backup antes de instalar, falha parcial, backup que falha impede a instalação; protocolo do elevador com um worker falso | qualquer SO / Unix |
+| Atualizador | Sem downgrade, links sem https ignorados, assinatura minisign (vetor oficial), SHA-256 da lista | qualquer SO |
+| Integração real | `doctor`, `scan`, `updates`; worker real com `sudo` (backup + verificação) | CI: `ubuntu-latest` e `windows-latest` |
 
-Também verificado nesta etapa: `cargo clippy --target x86_64-pc-windows-msvc` limpo (o código
-`#[cfg(windows)]` compila) e os scripts `.ps1` compostos analisados por um parser de PowerShell
-sem erros. A coleta de fixtures pelo usuário (`calango doctor --collect-fixtures`) fica para a
-Etapa 3.
+**Testado de verdade** (Ubuntu 24.04, como root): backup real; atualização real de um pacote
+(`amd64-microcode`) pelo worker; rollback real para a versão anterior; listagem de 46
+aplicativos com atualização; GUI no Xvfb (llvmpipe) buscando, revisando e aplicando.
+**Não testado de verdade ainda:** o caminho com `sudo`/`pkexec` fora do CI; UAC num Windows
+com tela; Snap e Flatpak reais (só fixtures); winget real (o runner do CI pode não ter); a
+pasta local de `.inf` num Windows real.
 
 ## 14. Roadmap e decisões
 
 - ~~**Etapa 1** — arquitetura e contratos.~~
-- ~~**Etapa 2** — core + CLI: runners real/dry-run/auditoria; backends Windows e Linux com
-  detecção real; fontes Windows Update, fwupd, pacotes da distro e ubuntu-drivers; `Engine`;
-  `compile()` de todas as ações; `--dry-run` completo; 87 testes.~~
-- **Etapa 3 — backup, verificação, atualização:** worker elevado e `Elevator`s (UAC, pkexec,
-  sudo, direto); `BackupStore` (pastas protegidas, commit atômico, verificação); ponto de
-  restauração; Authenticode e SHA-256 (`Verified<T>`); aplicação real; `rollback`/`backups`;
-  pasta local de `.inf`; `doctor --collect-fixtures`.
-- **Etapa 4 — GUI + releases:** app eframe; CI completo; binários e instaladores (§15).
-- **Etapa 5 — autoatualização** do próprio DriverCalango (§15).
+- ~~**Etapa 2** — core + CLI com detecção real e `--dry-run` completo.~~
+- ~~**Etapa 3** — worker elevado e `Elevator`s (UAC, pkexec, sudo, direto); `FsBackupStore`;
+  ponto de restauração; Authenticode/WHQL e SHA-256; aplicação real; `backups`/`rollback`
+  (inclusive Arch pelo cache); pasta local de `.inf`; **aplicativos** (pacotes do sistema, Snap,
+  Flatpak, winget) e ferramenta oficial do fabricante da GPU (opcional).~~
+- ~~**Etapa 4** — GUI eframe; pacotes `.msi`/`.zip`/`.deb`/`.rpm`/`.tar.gz` e workflow de
+  release (§15).~~
+- ~~**Etapa 5** — autoatualização assinada (§15).~~
+
+Pendências conhecidas (não prometidas como feitas):
+
+- APIs de download dos fabricantes de GPU: não implementadas de propósito (§6.3).
+- `doctor --collect-fixtures` (coletar saídas reais para relatório de bug).
+- Assinatura Authenticode dos `.exe`/`.msi` (evita o aviso do SmartScreen; exige certificado).
+- Secure Boot + DKMS: detectar (`mokutil --sb-state`) e avisar antes de instalar módulo.
+- zypper (openSUSE); i18n além do pt-BR.
 
 Decisões da Etapa 1 (tomadas com os padrões propostos):
 
@@ -577,31 +625,32 @@ Decisões da Etapa 1 (tomadas com os padrões propostos):
 
 ## 15. Distribuição e autoatualização (Etapas 4 e 5)
 
-**Download (Etapa 4).** A cada tag `v*`, o GitHub Actions publica:
+**Download (Etapa 4).** A cada tag `v*`, o workflow `release.yml` compila nos dois sistemas,
+testa a instalação do `.deb` e do `.msi` e publica:
 
 | | Arquivos | Instala em |
 |---|---|---|
-| Windows | `.msi` (e `.zip` portátil) | `C:\Program Files\DriverCalango` (só administrador escreve) |
-| Linux | `.deb`, `.rpm`, `.tar.gz` | `/usr/bin` (root) |
-| Ambos | `SHA256SUMS` + assinatura minisign (Ed25519) | — |
+| Windows | `.msi` (atalho no Menu Iniciar, `calango` no PATH) e `.zip` portátil | `C:\Program Files\DriverCalango` (só administrador escreve) |
+| Linux | `.deb`, `.rpm` (CLI + GUI + atalho + ícone) e `.tar.gz` portátil | `/usr/bin` (root) |
+| Ambos | `SHA256SUMS` + `SHA256SUMS.minisig` (Ed25519) | — |
 
 O local de instalação protegido é exigência de segurança: o worker elevado não pode ser um
 executável que um usuário comum consiga trocar. No Windows, `.exe` sem assinatura Authenticode
 dispara o aviso do SmartScreen; para projetos open-source existe assinatura gratuita (SignPath)
-ou barata (Azure Trusted Signing).
+ou barata (Azure Trusted Signing). Configuração da chave e passo a passo: [RELEASES.md](RELEASES.md).
 
-**Autoatualização (Etapa 5).** `calango self-update` e um aviso na GUI:
+**Autoatualização (Etapa 5).** Crate `calango-updater` — o **único** código que acessa a rede
+(`ureq` + rustls com o verificador da plataforma, proxy por `HTTPS_PROXY`). `calango
+self-update` e o aviso na GUI:
 
-1. Consulta a release mais nova no GitHub — no máximo uma vez por dia, desligável; nunca em
-   segundo plano.
-2. Compara versões (semver) e **recusa downgrade**.
-3. Mostra versão e notas e pede confirmação (nada silencioso).
-4. Baixa o pacote da plataforma e verifica a assinatura minisign com a chave pública embutida
-   no binário (`minisign-verify`) e o SHA-256.
-5. Instala: Windows → executa o `.msi` novo pelo UAC; Linux `.tar.gz` → troca o binário com
-   rename atômico (`self-replace`). Instalado via `.deb`/`.rpm`, o app **não se sobrescreve**:
-   indica o gerenciador — ou, publicando um repositório apt próprio, o `apt upgrade` atualiza o
-   DriverCalango junto com o resto.
+1. Consulta a release mais nova no GitHub (GUI: ao abrir, desligável nas Configurações).
+2. Compara versões (semver), ignora pré-releases e **recusa downgrade**.
+3. Mostra a versão e pede confirmação (nada silencioso).
+4. Baixa `SHA256SUMS` e a assinatura, verifica com a chave pública embutida no build
+   (`CALANGO_UPDATE_PUBKEY`, via `minisign-verify`), baixa o pacote e confere o SHA-256.
+5. Instala: binário portátil → troca no lugar (`self-replace`); Windows instalado pelo `.msi`
+   → abre o `.msi` novo no `msiexec` (que pede o UAC); Linux via `.deb`/`.rpm` → **não se
+   sobrescreve** e indica o gerenciador de pacotes.
 
-Isso cria a única conexão de rede própria do app (cliente HTTP: `ureq` com rustls), opcional e
-limitada à verificação da própria atualização; drivers continuam vindo só dos canais oficiais.
+Sem chave embutida (builds locais, ou antes de configurar o segredo), o DriverCalango só avisa
+que existe versão nova e mostra o link.

@@ -1,44 +1,82 @@
 # DriverCalango
 
-Detecção, backup e atualização de drivers e firmware para **Windows 10/11 e Linux**, em Rust.
-Open-source, sem bloatware, sem telemetria: só canais oficiais (Windows Update, LVFS/fwupd,
-repositórios da distro), backup obrigatório antes de qualquer mudança e `--dry-run` que mostra
-exatamente os comandos que seriam executados.
+Detecção, backup e atualização de **drivers, firmware e aplicativos** para **Windows 10/11 e
+Linux**, em Rust. Open-source, sem bloatware, sem telemetria: só canais oficiais (Windows
+Update, LVFS/fwupd, repositórios da distro, Snap, Flatpak, winget), **backup obrigatório antes
+de qualquer mudança**, rollback e `--dry-run` que mostra exatamente os comandos que rodariam.
 
-> **Status:** Etapa 2 de 4 — detecção real e simulação completa. Nada altera o sistema ainda:
-> a aplicação real (worker elevado, backup, verificação de assinatura) chega na Etapa 3.
-> Arquitetura em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+Arquitetura em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · releases e assinatura em
+[docs/RELEASES.md](docs/RELEASES.md).
 
-## Uso
+## Baixar e instalar
+
+Na página de [Releases](https://github.com/robertkevyngg/DriverCalango/releases):
+
+- **Windows:** `drivercalango-<versão>-x86_64-pc-windows-msvc.msi` (ou o `.zip` portátil).
+- **Ubuntu/Debian:** `drivercalango_<versão>_amd64.deb` · **Fedora/openSUSE:** o `.rpm` ·
+  outros: o `.tar.gz`.
+
+Confira a integridade com o `SHA256SUMS` (assinado com minisign). Depois de instalado, o
+próprio DriverCalango avisa quando sai versão nova e se atualiza com a assinatura conferida
+(`calango self-update`).
+
+## Interface gráfica
+
+Abra **DriverCalango** no menu (ou `calango-gui`). Ele lê os dispositivos sem pedir senha;
+em **Atualizações**, marque o que quer atualizar e clique em **Revisar e atualizar**: a
+janela mostra exatamente o que será feito (backup primeiro) e só então pede a senha de
+administrador — uma única vez. Em **Backups**, cada backup pode ser conferido e restaurado.
+
+## Linha de comando
 
 ```bash
-cargo run -p calango-cli -- scan                         # dispositivos, drivers, firmware (sem privilégios)
-cargo run -p calango-cli -- updates                      # atualizações nas fontes oficiais
-cargo run -p calango-cli -- update --all --dry-run       # plano: backup + instalação, comando a comando
-cargo run -p calango-cli -- update --candidate pkg:linux-firmware --dry-run
-cargo run -p calango-cli -- backup --all --dry-run
-cargo run -p calango-cli -- doctor                       # ferramentas, privilégios e pastas
+calango scan                                 # dispositivos, drivers, firmware (sem privilégios)
+calango updates                              # drivers/firmware e aplicativos com atualização
+calango update --all --dry-run               # o plano completo, comando a comando, sem alterar nada
+calango update --all                         # aplica: backup + atualização (pede a senha uma vez)
+calango update --candidate pkg:linux-firmware
+calango backups                              # lista os backups (sem privilégios)
+calango rollback <ID> --dry-run              # volta ao estado de um backup
+calango self-update --check                  # há versão nova do DriverCalango?
+calango doctor                               # ferramentas, privilégios e pastas
 ```
 
-Qualquer comando aceita `--json`. Logs e trilha de auditoria (JSON Lines) ficam na pasta de
-estado do usuário (`~/.local/state/drivercalango` ou `%LOCALAPPDATA%\DriverCalango`).
+Qualquer comando aceita `--json`; `--yes` confirma sem perguntar (obrigatório fora de um
+terminal). Windows: `--inf-dir <pasta>` usa pacotes `.inf` baixados do site do fabricante (só
+com assinatura WHQL da Microsoft) e `--vendor-tools` oferece a ferramenta oficial de drivers da
+NVIDIA/Intel via winget.
+
+Exit codes: `0` ok · `1` erro · `2` uso inválido · `3` sucesso parcial · `4` cancelado ·
+`5` elevação negada.
+
+## Segurança, em resumo
+
+- O scan e a interface rodam **sem privilégios**; só um processo "worker", iniciado sob
+  demanda (UAC, pkexec ou sudo), altera o sistema — e ele revalida e recompila o plano.
+- Nenhum comando passa por shell; programas de uma lista fechada, por caminho absoluto.
+- Backups numa pasta que só administrador/root escreve, com SHA-256 de cada arquivo.
+- Drivers `.inf` locais são copiados para essa pasta e verificados **na cópia** antes de
+  instalar. Atualizações do próprio app exigem assinatura minisign.
+- Logs e trilha de auditoria (JSON Lines) em `~/.local/state/drivercalango` ou
+  `%LOCALAPPDATA%\DriverCalango`; a auditoria do worker fica em pasta protegida.
 
 ## Estrutura
 
 | Crate | Conteúdo |
 |---|---|
-| `crates/core` (`calango-core`) | Modelos, backends Windows/Linux, execução segura de comandos, planos, backup, auditoria |
+| `crates/core` (`calango-core`) | Modelos, backends Windows/Linux, execução segura, planos, worker elevado, backups, auditoria |
 | `crates/cli` (`calango`) | Linha de comando |
-| `crates/gui` (`calango-gui`) | Interface gráfica (egui) — Etapa 4 |
+| `crates/gui` (`calango-gui`) | Interface gráfica (egui/eframe, wgpu com fallback por software) |
+| `crates/updater` (`calango-updater`) | Autoatualização assinada (único código que acessa a rede) |
 
 ## Desenvolvimento
 
-Requer Rust 1.95 ou mais novo.
+Requer Rust 1.95 ou mais novo (o repositório fixa a toolchain em `rust-toolchain.toml`).
 
 ```bash
-cargo test                                               # core + cli (a lógica do Windows também roda no Linux)
+cargo test --workspace                                   # a lógica do Windows também roda no Linux
 cargo clippy --workspace --all-targets -- -D warnings
-cargo check -p calango-gui                               # GUI (wgpu/winit), fora dos default-members
+cargo run -p calango-gui                                 # Linux: precisa de libxkbcommon-x11
 ```
 
 ## Licença

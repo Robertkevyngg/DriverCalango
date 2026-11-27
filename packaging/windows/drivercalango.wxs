@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Instalador MSI do DriverCalango (WiX Toolset v5: `wix build`).
+  Variáveis: -d Version=0.1.0 -d BinDir=<pasta com calango.exe e calango-gui.exe> -d DocDir=<raiz do repositório>
+  O UpgradeCode NUNCA muda: é o que faz a versão nova substituir a antiga (MajorUpgrade).
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="DriverCalango"
+           Manufacturer="DriverCalango"
+           Version="$(Version)"
+           UpgradeCode="17AA6E4B-B877-4FB4-970D-D6084E5E84E8"
+           Scope="perMachine"
+           Compressed="yes"
+           Language="1046">
+    <SummaryInformation Description="Detecção, backup e atualização de drivers, firmware e aplicativos" />
+    <MajorUpgrade DowngradeErrorMessage="Uma versão mais nova do DriverCalango já está instalada." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="DriverCalango">
+        <Component Id="Binaries">
+          <File Id="CalangoExe" Source="$(BinDir)\calango.exe" KeyPath="yes" />
+          <File Id="CalangoGuiExe" Source="$(BinDir)\calango-gui.exe" />
+          <File Id="Readme" Source="$(DocDir)\README.md" />
+          <File Id="LicenseMit" Source="$(DocDir)\LICENSE-MIT" />
+          <File Id="LicenseApache" Source="$(DocDir)\LICENSE-APACHE" />
+          <!-- `calango` disponível em qualquer terminal novo. -->
+          <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="yes" Permanent="no" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut">
+        <Shortcut Id="GuiShortcut"
+                  Name="DriverCalango"
+                  Description="Drivers, firmware e aplicativos em dia, com backup"
+                  Target="[INSTALLFOLDER]calango-gui.exe"
+                  WorkingDirectory="INSTALLFOLDER" />
+        <RegistryValue Root="HKMU" Key="Software\DriverCalango" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Main" Title="DriverCalango">
+      <ComponentRef Id="Binaries" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>

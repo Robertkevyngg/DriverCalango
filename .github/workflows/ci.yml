@@ -34,7 +34,7 @@ jobs:
         run: cargo test --workspace
 
       # Detecção real, somente leitura: valida os scripts PowerShell num Windows de verdade
-      # e o sysfs/lspci num Linux de verdade. Nada é alterado (a CLI só simula nesta etapa).
+      # e o sysfs/lspci num Linux de verdade.
       - name: smoke test — doctor
         run: cargo run -q -p calango-cli -- doctor
       - name: smoke test — scan
@@ -46,9 +46,40 @@ jobs:
         continue-on-error: true
         timeout-minutes: 10
         run: cargo run -q -p calango-cli -- updates
+
+      # Caminho real do worker elevado. Linux: o runner tem sudo sem senha, então a CLI
+      # pede elevação pelo sudo como faria no terminal. Windows: o runner já é
+      # administrador (worker iniciado sem UAC) e o Windows Server não tem ponto de
+      # restauração. Só backup: nada é atualizado no runner.
+      - name: worker elevado — backup real
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          cargo build -q -p calango-cli
+          ./target/debug/calango backup --all --yes
+          ./target/debug/calango backups
+          id=$(./target/debug/calango -q --json backups | jq -r '.[0].id')
+          ./target/debug/calango backups --verify "$id"
+      - name: worker elevado — backup real (Windows)
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        timeout-minutes: 15
+        run: |
+          cargo run -q -p calango-cli -- backup --all --yes --allow-without-restore-point
+          cargo run -q -p calango-cli -- backups
+      - name: auditoria do worker
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p worker-audit
+          if [ "$RUNNER_OS" = "Windows" ]; then src="$PROGRAMDATA/DriverCalango/audit"; else src=/var/log/drivercalango; fi
+          sudo cp -r "$src"/. worker-audit/ 2>/dev/null || cp -r "$src"/. worker-audit/ 2>/dev/null || true
+          sudo chmod -R a+r worker-audit 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: scan-${{ runner.os }}
-          path: scan-${{ runner.os }}.json
+          name: diagnostico-${{ runner.os }}
+          path: |
+            scan-${{ runner.os }}.json
+            worker-audit/
           if-no-files-found: ignore

@@ -14,11 +14,18 @@ path = "src/main.rs"
 
 [dependencies]
 calango-core.workspace = true
+calango-updater.workspace = true
 eframe.workspace = true
 egui_extras.workspace = true
 anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio-util.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true
