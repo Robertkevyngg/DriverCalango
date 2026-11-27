@@ -18,14 +18,24 @@
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="DriverCalango">
-        <Component Id="Binaries">
+        <!-- Um arquivo por componente: os .exe não têm recurso de versão, e o WiX só gera
+             GUIDs automáticos assim. -->
+        <Component Id="CalangoExe">
           <File Id="CalangoExe" Source="$(BinDir)\calango.exe" KeyPath="yes" />
-          <File Id="CalangoGuiExe" Source="$(BinDir)\calango-gui.exe" />
-          <File Id="Readme" Source="$(DocDir)\README.md" />
-          <File Id="LicenseMit" Source="$(DocDir)\LICENSE-MIT" />
-          <File Id="LicenseApache" Source="$(DocDir)\LICENSE-APACHE" />
           <!-- `calango` disponível em qualquer terminal novo. -->
           <Environment Id="PathEntry" Name="PATH" Value="[INSTALLFOLDER]" Action="set" Part="last" System="yes" Permanent="no" />
+        </Component>
+        <Component Id="CalangoGuiExe">
+          <File Id="CalangoGuiExe" Source="$(BinDir)\calango-gui.exe" KeyPath="yes" />
+        </Component>
+        <Component Id="Readme">
+          <File Id="Readme" Source="$(DocDir)\README.md" KeyPath="yes" />
+        </Component>
+        <Component Id="LicenseMit">
+          <File Id="LicenseMit" Source="$(DocDir)\LICENSE-MIT" KeyPath="yes" />
+        </Component>
+        <Component Id="LicenseApache">
+          <File Id="LicenseApache" Source="$(DocDir)\LICENSE-APACHE" KeyPath="yes" />
         </Component>
       </Directory>
     </StandardDirectory>
@@ -42,7 +52,11 @@
     </StandardDirectory>
 
     <Feature Id="Main" Title="DriverCalango">
-      <ComponentRef Id="Binaries" />
+      <ComponentRef Id="CalangoExe" />
+      <ComponentRef Id="CalangoGuiExe" />
+      <ComponentRef Id="Readme" />
+      <ComponentRef Id="LicenseMit" />
+      <ComponentRef Id="LicenseApache" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
   </Package>
