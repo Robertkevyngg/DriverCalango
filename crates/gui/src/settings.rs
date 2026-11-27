@@ -4,10 +4,12 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::theme::ThemeMode;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Mostrar e atualizar aplicativos (winget, Snap, Flatpak, pacotes do sistema).
+    /// Mostrar e atualizar aplicativos (winget, Chocolatey, Snap, Flatpak, Homebrew, pacotes do sistema).
     pub include_apps: bool,
     /// Windows: pasta com pacotes `.inf` baixados do fabricante.
     pub inf_dir: String,
@@ -21,6 +23,8 @@ pub struct Settings {
     pub winget_include_unknown: bool,
     /// Procurar versão nova do DriverCalango ao abrir.
     pub check_self_update: bool,
+    /// Tema visual da interface.
+    pub theme: ThemeMode,
 }
 
 impl Default for Settings {
@@ -33,6 +37,7 @@ impl Default for Settings {
             allow_without_restore_point: false,
             winget_include_unknown: true,
             check_self_update: true,
+            theme: ThemeMode::ViceSunset,
         }
     }
 }

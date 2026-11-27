@@ -8,6 +8,7 @@
 mod app;
 mod settings;
 mod tasks;
+mod theme;
 
 use std::ffi::OsString;
 use std::process::ExitCode;
@@ -58,10 +59,10 @@ fn main() -> ExitCode {
     setup.native_adapter_selector = Some(Arc::new(select_adapter));
     let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("DriverCalango")
+            .with_title("DriverCalango — Vice Edition")
             .with_app_id("drivercalango")
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([760.0, 480.0]),
+            .with_inner_size([1180.0, 760.0])
+            .with_min_inner_size([820.0, 520.0]),
         ..Default::default()
     };
     options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup);
