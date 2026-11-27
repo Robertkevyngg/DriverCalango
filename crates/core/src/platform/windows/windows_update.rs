@@ -134,13 +134,13 @@ impl UpdateSource for WindowsUpdateSource {
                 SourceLocator::WindowsUpdate {
                     update_id,
                     revision,
-                } => Some(PlannedInstall {
-                    action: PrivilegedAction::Windows(WindowsAction::InstallWindowsUpdate {
+                } => Some(PlannedInstall::elevated(
+                    PrivilegedAction::Windows(WindowsAction::InstallWindowsUpdate {
                         update_id: *update_id,
                         revision: *revision,
                     }),
-                    candidates: vec![i],
-                }),
+                    vec![i],
+                )),
                 _ => None,
             })
             .collect())

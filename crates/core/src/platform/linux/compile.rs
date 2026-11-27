@@ -1,13 +1,11 @@
 //! `LinuxAction` → passos concretos. Função pura: o `--dry-run` mostra exatamente o que o
 //! worker elevado executará.
 
-use super::{fwupd, packages};
+use super::{flatpak, fwupd, packages, snap};
 use crate::error::{CoreError, Result};
 use crate::exec::{CommandSpec, ExitMeaning, Tool};
-use crate::model::PackageManagerKind;
-use crate::paths::SystemPaths;
+use crate::model::{FlatpakInstallation, PackageManagerKind};
 use crate::plan::{LinuxAction, PackageSpec, RecordOp, Step};
-use crate::platform::safe_path;
 use crate::validate::PackageName;
 
 /// Conflito de arquivo de configuração: mantém o do usuário, sem perguntar (como o
@@ -19,14 +17,9 @@ const APT_KEEP_CONFIG: [&str; 4] = [
     "Dpkg::Options::=--force-confold",
 ];
 
-pub(super) fn compile(action: &LinuxAction, paths: &SystemPaths) -> Result<Vec<Step>> {
+pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
     use PackageManagerKind::{Apt, Dnf, Pacman};
     Ok(match action {
-        LinuxAction::PrepareSecureStore => vec![
-            create_dir(&paths.root)?,
-            create_dir(&paths.backups)?,
-            create_dir(&paths.audit)?,
-        ],
         LinuxAction::RefreshPackageIndex { manager } => vec![Step::run(match manager {
             Apt => privileged(
                 "pkg.refresh",
@@ -51,6 +44,8 @@ pub(super) fn compile(action: &LinuxAction, paths: &SystemPaths) -> Result<Vec<S
             manager,
             packages,
             firmware,
+            snaps,
+            flatpaks,
         } => {
             let mut steps = Vec::new();
             if let Some(manager) = manager
@@ -61,8 +56,14 @@ pub(super) fn compile(action: &LinuxAction, paths: &SystemPaths) -> Result<Vec<S
             if *firmware {
                 steps.push(Step::run(fwupd::devices_spec()));
             }
+            if !snaps.is_empty() {
+                steps.push(Step::run(snap::list_spec()));
+            }
+            if !flatpaks.is_empty() {
+                steps.push(Step::run(flatpak::list_spec(FlatpakInstallation::System)));
+            }
             steps.push(Step::record(
-                format!("Gravar state.json (versões atuais) no backup {slot}"),
+                format!("Registrar as versões atuais no manifesto do backup {slot}"),
                 RecordOp::StateSnapshot { slot: slot.clone() },
             ));
             steps
@@ -116,12 +117,53 @@ pub(super) fn compile(action: &LinuxAction, paths: &SystemPaths) -> Result<Vec<S
                 .args(pinned_all(Dnf, packages)),
                 Pacman => {
                     return Err(CoreError::Unsupported(
-                        "rollback no Arch usa os pacotes do cache local (Etapa 3)".into(),
+                        "no Arch o rollback reinstala os arquivos do cache do pacman (RestoreFromPacmanCache)"
+                            .into(),
                     ));
                 }
             };
             vec![Step::run(spec)]
         }
+        LinuxAction::RestoreFromPacmanCache { files } => vec![Step::run(
+            privileged(
+                "pkg.restore-cache",
+                Tool::Pacman,
+                "Reinstalar as versões do backup a partir do cache do pacman",
+            )
+            .args(["-U", "--noconfirm"])
+            .args(files.iter().map(ToString::to_string)),
+        )],
+        LinuxAction::SnapRefresh { snaps } => vec![Step::run(
+            privileged("snap.refresh", Tool::Snap, "Atualizar snaps (snap refresh)")
+                .arg("refresh")
+                .args(snaps.iter().map(ToString::to_string)),
+        )],
+        LinuxAction::SnapRevert { snap, revision } => vec![Step::run(
+            privileged(
+                "snap.revert",
+                Tool::Snap,
+                format!("Voltar o snap {snap} para a revisão {revision}"),
+            )
+            .args(["revert", snap.as_str(), &format!("--revision={revision}")]),
+        )],
+        LinuxAction::FlatpakUpdate {
+            flatpak_ref,
+            commit,
+        } => vec![Step::run(flatpak::update_spec(
+            FlatpakInstallation::System,
+            flatpak_ref,
+            commit.as_ref(),
+            format!("Atualizar o Flatpak {flatpak_ref}"),
+        ))],
+        LinuxAction::FlatpakRollback {
+            flatpak_ref,
+            commit,
+        } => vec![Step::run(flatpak::update_spec(
+            FlatpakInstallation::System,
+            flatpak_ref,
+            Some(commit),
+            format!("Voltar o Flatpak {flatpak_ref} ao commit do backup"),
+        ))],
         LinuxAction::UbuntuDriversInstall { driver } => vec![Step::run(
             privileged(
                 "ubuntu-drivers.install",
@@ -231,15 +273,6 @@ fn fwupd_install(device_id: &str, version: &str, downgrade: bool) -> CommandSpec
     spec
 }
 
-fn create_dir(path: &str) -> Result<Step> {
-    Ok(Step::record(
-        format!("Criar {path} (root, 0700)"),
-        RecordOp::CreateDir {
-            path: safe_path(path.to_owned())?,
-        },
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use std::str::FromStr;
@@ -247,8 +280,8 @@ mod tests {
     use super::*;
     use crate::plan::StepKind;
     use crate::validate::{
-        BackupSlotName, FirmwareVersion, FwupdDeviceId, KernelRelease, PackageVersion,
-        UbuntuDriverName,
+        BackupSlotName, FirmwareVersion, FlatpakCommit, FlatpakRef, FwupdDeviceId, KernelRelease,
+        PackageVersion, PacmanCacheFile, SnapName, SnapRevision, UbuntuDriverName,
     };
 
     fn spec(name: &str, version: Option<&str>) -> PackageSpec {
@@ -260,13 +293,39 @@ mod tests {
 
     pub(crate) fn sample_actions() -> Vec<LinuxAction> {
         let fw = FwupdDeviceId::from_str("362301da643102b9f38477387e2193e57abaa590").unwrap();
+        let flatpak = FlatpakRef::from_str("app/org.mozilla.firefox/x86_64/stable").unwrap();
+        let commit = FlatpakCommit::from_str(&"ab".repeat(32)).unwrap();
         let mut actions = vec![
-            LinuxAction::PrepareSecureStore,
             LinuxAction::SnapshotState {
                 slot: BackupSlotName::from_str("20261127T120000Z-0193a3f2").unwrap(),
                 manager: Some(PackageManagerKind::Apt),
                 packages: vec![PackageName::from_str("linux-firmware").unwrap()],
                 firmware: true,
+                snaps: vec![SnapName::from_str("firefox").unwrap()],
+                flatpaks: vec![flatpak.clone()],
+            },
+            LinuxAction::RestoreFromPacmanCache {
+                files: vec![
+                    PacmanCacheFile::from_str(
+                        "/var/cache/pacman/pkg/linux-6.11.5.arch1-1-x86_64.pkg.tar.zst",
+                    )
+                    .unwrap(),
+                ],
+            },
+            LinuxAction::SnapRefresh {
+                snaps: vec![SnapName::from_str("firefox").unwrap()],
+            },
+            LinuxAction::SnapRevert {
+                snap: SnapName::from_str("firefox").unwrap(),
+                revision: SnapRevision::from_str("4136").unwrap(),
+            },
+            LinuxAction::FlatpakUpdate {
+                flatpak_ref: flatpak.clone(),
+                commit: Some(commit.clone()),
+            },
+            LinuxAction::FlatpakRollback {
+                flatpak_ref: flatpak,
+                commit,
             },
             LinuxAction::UbuntuDriversInstall {
                 driver: UbuntuDriverName::from_str("nvidia:560").unwrap(),
@@ -309,7 +368,7 @@ mod tests {
         sample_actions()
             .into_iter()
             .flat_map(|action| {
-                compile(&action, &SystemPaths::linux())
+                compile(&action)
                     .unwrap()
                     .into_iter()
                     .filter_map(move |step| match step.kind {
@@ -359,13 +418,10 @@ mod tests {
                 assert_eq!(spec.privilege, crate::exec::Privilege::Elevated);
             }
         }
-        let upgrade = compile(
-            &LinuxAction::UpgradePackages {
-                manager: PackageManagerKind::Apt,
-                packages: vec![spec("linux-firmware", Some("20241110-1"))],
-            },
-            &SystemPaths::linux(),
-        )
+        let upgrade = compile(&LinuxAction::UpgradePackages {
+            manager: PackageManagerKind::Apt,
+            packages: vec![spec("linux-firmware", Some("20241110-1"))],
+        })
         .unwrap();
         let StepKind::Run(apt) = &upgrade[0].kind else {
             panic!("esperado comando")
@@ -376,12 +432,9 @@ mod tests {
     #[test]
     fn arch_never_partial_upgrades_or_refreshes_alone() {
         assert!(
-            compile(
-                &LinuxAction::RefreshPackageIndex {
-                    manager: PackageManagerKind::Pacman
-                },
-                &SystemPaths::linux()
-            )
+            compile(&LinuxAction::RefreshPackageIndex {
+                manager: PackageManagerKind::Pacman
+            })
             .is_err()
         );
     }
@@ -391,7 +444,7 @@ mod tests {
         let rendered: Vec<serde_json::Value> = sample_actions()
             .iter()
             .map(|action| {
-                let steps = compile(action, &SystemPaths::linux()).unwrap();
+                let steps = compile(action).unwrap();
                 serde_json::json!({
                     "action": action,
                     "steps": steps.iter().map(|s| match &s.kind {

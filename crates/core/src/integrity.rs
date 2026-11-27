@@ -26,10 +26,6 @@ pub struct Verified<T> {
 }
 
 impl<T> Verified<T> {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "usado pelos verificadores na Etapa 3")
-    )]
     pub(crate) const fn new(value: T, evidence: Evidence) -> Self {
         Self { value, evidence }
     }
@@ -91,4 +87,6 @@ pub enum IntegrityError {
     UntrustedSigner { path: PathBuf, signer: String },
     #[error("arquivo ausente: {0}")]
     MissingFile(PathBuf),
+    #[error("manifesto do backup {backup} inválido: {reason}")]
+    BadManifest { backup: String, reason: String },
 }

@@ -1,6 +1,7 @@
 //! Fachada usada por CLI e GUI: scan, busca de atualizações, montagem de planos com backup
-//! obrigatório e preview do `--dry-run`. A aplicação real (worker elevado) entra na Etapa 3.
+//! obrigatório, preview do `--dry-run` e aplicação (worker elevado + ações sem elevação).
 
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -10,19 +11,22 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::audit::{AuditEvent, AuditRecord, AuditSink};
+use crate::backup::BackupManifest;
 use crate::error::{CoreError, Result};
-use crate::exec::Privilege;
+use crate::exec::{CommandRunner, Elevator, ExecError, ExitMeaning, Privilege};
+use crate::integrity::Verified;
 use crate::model::{
     RiskLevel, SCHEMA_VERSION, ScanReport, ScanWarning, SourceKind, UpdateCandidate, UpdateTarget,
 };
 use crate::plan::{
-    ExecutionPlan, OnFailure, Phase, PlanId, PlannedAction, PrivilegedAction, Step, StepKind,
-    WindowsAction,
+    ActionResult, ActionStatus, ExecutionPlan, ExecutionReport, LinuxAction, OnFailure, Phase,
+    PlanId, PlanOutcome, PlannedAction, PrivilegedAction, Step, StepKind, UserPlan,
+    UserPlannedAction, WindowsAction,
 };
 use crate::platform::{
-    Availability, PlatformBackend, ProbeOutcome, ScanOptions, Simulation, TrustModel,
+    Availability, PlanAction, PlatformBackend, ProbeOutcome, ScanOptions, Simulation, TrustModel,
 };
-use crate::progress::OpContext;
+use crate::progress::{OpContext, ProgressEvent};
 use crate::validate::BackupSlotName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,9 +76,9 @@ pub struct SourceReport {
 pub enum Selection {
     /// Tudo, **exceto** risco alto (firmware de sistema), que exige seleção explícita.
     AllSafe,
-    /// Candidatos pelo id (`pkg:linux-firmware`, `fwupd:<id>`, `wu:<guid>`…).
+    /// Candidatos pelo id (`pkg:linux-firmware`, `fwupd:<id>`, `wu:<guid>`, `winget:<id>`…).
     Candidates(Vec<String>),
-    /// Candidatos de dispositivos/pacotes específicos.
+    /// Candidatos de dispositivos/pacotes/apps específicos.
     Targets(Vec<String>),
 }
 
@@ -87,13 +91,35 @@ pub struct SelectionOutcome {
     pub unknown: Vec<String>,
 }
 
+/// Plano de uma atualização: parte elevada (worker, um pedido de elevação) e parte sem
+/// elevação (apps por usuário). Qualquer uma pode faltar.
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdatePlan {
+    pub elevated: Option<ExecutionPlan>,
+    pub user: Option<UserPlan>,
+}
+
 /// Exatamente o que seria executado, ação por ação.
 #[derive(Debug, Clone, Serialize)]
 pub struct PlanPreview {
     pub plan: ExecutionPlan,
+    /// Passos fixos que o worker executa antes de qualquer plano (pasta protegida).
+    pub bootstrap: Vec<Step>,
     pub actions: Vec<ActionPreview>,
     /// Um único pedido de elevação cobre o plano inteiro.
     pub elevation_required: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UserPreview {
+    pub plan: UserPlan,
+    pub actions: Vec<ActionPreview>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdatePreview {
+    pub elevated: Option<PlanPreview>,
+    pub user: Option<UserPreview>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -107,6 +133,30 @@ pub struct ActionPreview {
     pub steps: Vec<Step>,
     pub simulation: Option<Simulation>,
     pub simulation_error: Option<String>,
+}
+
+/// Resultado de aplicar um [`UpdatePlan`].
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateOutcome {
+    pub elevated: Option<ExecutionReport>,
+    pub user: Option<ExecutionReport>,
+}
+
+impl UpdateOutcome {
+    pub fn reboot_required(&self) -> bool {
+        [&self.elevated, &self.user]
+            .into_iter()
+            .flatten()
+            .any(|r| r.reboot_required)
+    }
+
+    /// Pior resultado entre as duas partes.
+    pub fn succeeded(&self) -> bool {
+        [&self.elevated, &self.user]
+            .into_iter()
+            .flatten()
+            .all(|r| r.outcome == PlanOutcome::Completed)
+    }
 }
 
 impl Engine {
@@ -246,26 +296,29 @@ impl Engine {
                 }
             }
         }
-        outcome.selected.dedup_by(|a, b| a.id == b.id);
+        let mut seen = std::collections::BTreeSet::new();
+        outcome.selected.retain(|c| seen.insert(c.id.clone()));
         outcome
     }
 
-    /// Plano de atualização: backup obrigatório (fases Prepare/Backup) + instalações (Apply).
+    /// Plano de atualização: backup obrigatório (fases Prepare/Backup) + instalações (Apply)
+    /// no worker; apps sem elevação num [`UserPlan`] à parte.
     pub fn plan_update(
         &self,
         report: &ScanReport,
         selected: &[UpdateCandidate],
-    ) -> Result<ExecutionPlan> {
+    ) -> Result<UpdatePlan> {
         if selected.is_empty() {
             return Err(CoreError::Policy("nenhuma atualização selecionada".into()));
         }
         let id = PlanId(Uuid::now_v7());
         let slot = slot_name(Timestamp::now(), id)?;
 
-        let mut installs = Vec::new();
+        let mut elevated: Vec<(PrivilegedAction, Option<u32>)> = Vec::new();
+        let mut elevated_targets: Vec<UpdateTarget> = Vec::new();
+        let mut user: Vec<UserPlannedAction> = Vec::new();
         let sources = self.backend.update_sources();
         let mut kinds: Vec<SourceKind> = selected.iter().map(|c| c.locator.kind()).collect();
-        kinds.dedup();
         kinds.sort();
         kinds.dedup();
         for kind in kinds {
@@ -282,14 +335,37 @@ impl Engine {
                     [only] => u32::try_from(indices[*only]).ok(),
                     _ => None,
                 };
-                installs.push((planned.action, target));
+                match planned.action {
+                    PlanAction::Elevated(action) => {
+                        for &i in &planned.candidates {
+                            elevated_targets.push(group[i].target.clone());
+                        }
+                        elevated.push((action, target));
+                    }
+                    PlanAction::User(action) => user.push(UserPlannedAction {
+                        id: u32::try_from(user.len()).unwrap_or(u32::MAX),
+                        target,
+                        action,
+                    }),
+                }
             }
         }
 
-        let targets: Vec<UpdateTarget> = selected.iter().map(|c| c.target.clone()).collect();
-        let backup = self.backend.plan_backup(report, &targets, &slot)?;
-        let actions = backup.into_iter().map(|a| (a, None)).chain(installs);
-        self.build_plan(report, id, actions)
+        let elevated = if elevated.is_empty() {
+            None
+        } else {
+            let installs = merge_package_upgrades(elevated);
+            let backup = self.backend.plan_backup(report, &elevated_targets, &slot)?;
+            let actions = backup.into_iter().map(|a| (a, None)).chain(installs);
+            Some(self.build_plan(report, id, actions)?)
+        };
+        let user = (!user.is_empty()).then(|| UserPlan {
+            schema_version: SCHEMA_VERSION,
+            id: PlanId(Uuid::now_v7()),
+            created_at: Timestamp::now(),
+            actions: user,
+        });
+        Ok(UpdatePlan { elevated, user })
     }
 
     /// Plano só de backup (para `calango backup`).
@@ -302,6 +378,35 @@ impl Engine {
         let slot = slot_name(Timestamp::now(), id)?;
         let actions = self.backend.plan_backup(report, targets, &slot)?;
         self.build_plan(report, id, actions.into_iter().map(|a| (a, None)))
+    }
+
+    /// Rollback para um backup **verificado**. Antes de restaurar, faz backup do estado atual
+    /// dos mesmos itens (um rollback também é uma instalação — e pode ser desfeito).
+    pub fn plan_rollback(
+        &self,
+        report: &ScanReport,
+        manifest: &Verified<BackupManifest>,
+    ) -> Result<ExecutionPlan> {
+        let restore = self.backend.plan_rollback(report, manifest)?;
+        if restore.is_empty() {
+            return Err(CoreError::Policy(
+                "nada a restaurar: os itens já estão como no backup".into(),
+            ));
+        }
+        let mut targets: Vec<UpdateTarget> = Vec::new();
+        for entry in &manifest.get().entries {
+            if !targets.contains(&entry.target) {
+                targets.push(entry.target.clone());
+            }
+        }
+        let id = PlanId(Uuid::now_v7());
+        let slot = slot_name(Timestamp::now(), id)?;
+        let backup = self.backend.plan_backup(report, &targets, &slot)?;
+        let actions = backup
+            .into_iter()
+            .map(|a| (a, None))
+            .chain(restore.into_iter().map(|a| (a, None)));
+        self.build_plan(report, id, actions)
     }
 
     fn build_plan(
@@ -393,10 +498,248 @@ impl Engine {
                 });
         Ok(PlanPreview {
             plan: plan.clone(),
+            bootstrap: self.backend.bootstrap()?,
             actions,
             elevation_required,
         })
     }
+
+    pub fn preview_user(&self, plan: &UserPlan) -> Result<UserPreview> {
+        let actions = plan
+            .actions
+            .iter()
+            .map(|planned| {
+                Ok(ActionPreview {
+                    id: planned.id,
+                    phase: Phase::Apply,
+                    target: planned.target,
+                    summary: planned.action.describe(),
+                    trust: Some(planned.action.trust_note()),
+                    on_failure: OnFailure::SkipTarget,
+                    steps: self.backend.compile_user(&planned.action)?,
+                    simulation: None,
+                    simulation_error: None,
+                })
+            })
+            .collect::<Result<_>>()?;
+        Ok(UserPreview {
+            plan: plan.clone(),
+            actions,
+        })
+    }
+
+    pub async fn preview_update(
+        &self,
+        plan: &UpdatePlan,
+        ctx: &OpContext,
+    ) -> Result<UpdatePreview> {
+        let elevated = match &plan.elevated {
+            Some(plan) => Some(self.preview(plan, ctx).await?),
+            None => None,
+        };
+        let user = plan
+            .user
+            .as_ref()
+            .map(|p| self.preview_user(p))
+            .transpose()?;
+        Ok(UpdatePreview { elevated, user })
+    }
+
+    /// Aplica o plano elevado: **um** pedido de elevação inicia o worker, que revalida e
+    /// executa tudo.
+    pub async fn apply(
+        &self,
+        plan: &ExecutionPlan,
+        elevator: &dyn Elevator,
+        ctx: &OpContext,
+    ) -> Result<ExecutionReport> {
+        self.audit(
+            AuditRecord::now(AuditEvent::ElevationRequested {
+                method: elevator.method(),
+            })
+            .for_plan(plan.id),
+        );
+        let result = elevator.run_worker(plan, ctx).await;
+        match &result {
+            Ok(report) => {
+                self.audit(
+                    AuditRecord::now(AuditEvent::ElevationResult { granted: true })
+                        .for_plan(plan.id),
+                );
+                self.audit(
+                    AuditRecord::now(AuditEvent::PlanFinished {
+                        outcome: report.outcome.clone(),
+                    })
+                    .for_plan(plan.id),
+                );
+            }
+            Err(CoreError::ElevationDenied) => self.audit(
+                AuditRecord::now(AuditEvent::ElevationResult { granted: false }).for_plan(plan.id),
+            ),
+            Err(_) => {}
+        }
+        result
+    }
+
+    /// Aplica um plano sem elevação no próprio processo. Antes, grava as versões atuais em
+    /// `<snapshot_dir>/app-snapshots/<plano>.json` (registro para desfazer à mão, se preciso).
+    /// `runner` precisa ser um runner real (o do processo normal fica atrás do dry-run).
+    pub async fn apply_user(
+        &self,
+        plan: &UserPlan,
+        runner: &dyn CommandRunner,
+        snapshot_dir: Option<&Path>,
+        ctx: &OpContext,
+    ) -> Result<ExecutionReport> {
+        let started_at = Timestamp::now();
+        let snapshot = self.backend.user_snapshot(plan, ctx).await?;
+        if let Some(dir) = snapshot_dir {
+            let dir = dir.join("app-snapshots");
+            let record = serde_json::json!({
+                "schema_version": SCHEMA_VERSION,
+                "plan": plan,
+                "created_at": started_at,
+                "installed": snapshot,
+            });
+            let written = std::fs::create_dir_all(&dir).and_then(|()| {
+                std::fs::write(
+                    dir.join(format!("{}.json", plan.id)),
+                    serde_json::to_vec_pretty(&record).unwrap_or_default(),
+                )
+            });
+            if let Err(err) = written {
+                return Err(CoreError::Io {
+                    path: dir,
+                    source: err,
+                });
+            }
+        }
+
+        let mut results = Vec::new();
+        let (mut any_failed, mut cancelled, mut reboot_required) = (false, false, false);
+        for planned in &plan.actions {
+            if cancelled || ctx.cancel.is_cancelled() {
+                cancelled = true;
+                results.push(ActionResult {
+                    action_id: planned.id,
+                    status: ActionStatus::NotRun,
+                    message: Some("cancelado pelo usuário".into()),
+                });
+                continue;
+            }
+            ctx.emit(ProgressEvent::ActionStarted {
+                action_id: planned.id,
+                description: planned.action.describe(),
+            });
+            let outcome = self.run_user_action(planned, runner, ctx).await;
+            let (status, message) = match outcome {
+                Ok(true) => {
+                    reboot_required = true;
+                    (ActionStatus::SucceededRebootRequired, None)
+                }
+                Ok(false) => (ActionStatus::Succeeded, None),
+                Err(CoreError::Exec(ExecError::Cancelled)) => {
+                    cancelled = true;
+                    (ActionStatus::Failed, Some("cancelado".into()))
+                }
+                Err(err) => {
+                    any_failed = true;
+                    (ActionStatus::Failed, Some(err.to_string()))
+                }
+            };
+            ctx.emit(ProgressEvent::ActionFinished {
+                action_id: planned.id,
+                status,
+            });
+            results.push(ActionResult {
+                action_id: planned.id,
+                status,
+                message,
+            });
+        }
+        let outcome = if cancelled {
+            PlanOutcome::Cancelled
+        } else if any_failed {
+            PlanOutcome::PartiallyCompleted
+        } else {
+            PlanOutcome::Completed
+        };
+        self.audit(
+            AuditRecord::now(AuditEvent::PlanFinished {
+                outcome: outcome.clone(),
+            })
+            .for_plan(plan.id),
+        );
+        Ok(ExecutionReport {
+            schema_version: SCHEMA_VERSION,
+            plan_id: plan.id,
+            started_at,
+            finished_at: Timestamp::now(),
+            outcome,
+            actions: results,
+            backup: None,
+            reboot_required,
+        })
+    }
+
+    /// `Ok(true)` = concluída com reinício pendente.
+    async fn run_user_action(
+        &self,
+        planned: &UserPlannedAction,
+        runner: &dyn CommandRunner,
+        ctx: &OpContext,
+    ) -> Result<bool> {
+        let mut reboot = false;
+        for step in self.backend.compile_user(&planned.action)? {
+            let StepKind::Run(spec) = step.kind else {
+                return Err(CoreError::Policy(
+                    "ação sem elevação só pode executar comandos".into(),
+                ));
+            };
+            if spec.privilege != Privilege::User {
+                return Err(CoreError::Policy(format!(
+                    "{} exige elevação e não pode rodar no processo do usuário",
+                    spec.purpose
+                )));
+            }
+            let output = runner.run(&spec, ctx).await?;
+            match output.meaning {
+                ExitMeaning::Success | ExitMeaning::NothingToDo => {}
+                ExitMeaning::SuccessRebootRequired => reboot = true,
+                ExitMeaning::Failure => return Err(ExecError::failed(&spec, &output).into()),
+            }
+        }
+        Ok(reboot)
+    }
+}
+
+/// Junta as atualizações de pacotes do mesmo gerenciador (drivers + sistema) numa transação.
+fn merge_package_upgrades(
+    installs: Vec<(PrivilegedAction, Option<u32>)>,
+) -> Vec<(PrivilegedAction, Option<u32>)> {
+    let mut merged: Vec<(PrivilegedAction, Option<u32>)> = Vec::new();
+    for (action, target) in installs {
+        if let PrivilegedAction::Linux(LinuxAction::UpgradePackages { manager, packages }) = &action
+            && let Some((
+                PrivilegedAction::Linux(LinuxAction::UpgradePackages {
+                    packages: existing, ..
+                }),
+                existing_target,
+            )) = merged.iter_mut().find(|(a, _)| {
+                matches!(a, PrivilegedAction::Linux(LinuxAction::UpgradePackages { manager: m, .. }) if m == manager)
+            })
+        {
+            for package in packages {
+                if !existing.iter().any(|p| p.name == package.name) {
+                    existing.push(package.clone());
+                }
+            }
+            *existing_target = None;
+            continue;
+        }
+        merged.push((action, target));
+    }
+    merged
 }
 
 fn target_matches(target: &UpdateTarget, wanted: &str) -> bool {
@@ -404,6 +747,9 @@ fn target_matches(target: &UpdateTarget, wanted: &str) -> bool {
         UpdateTarget::Device(id) => id.0.eq_ignore_ascii_case(wanted),
         UpdateTarget::Firmware { device_id } => device_id == wanted,
         UpdateTarget::Package { name } => name == wanted,
+        UpdateTarget::App { id } => {
+            id == wanted || id.rsplit(':').next().is_some_and(|tail| tail == wanted)
+        }
     }
 }
 
@@ -456,9 +802,14 @@ mod tests {
             "firmware UEFI fica de fora"
         );
         let plan = engine.plan_update(&report, &selection.selected).unwrap();
-        let preview = engine.preview(&plan, &ctx).await.unwrap();
+        let preview = engine.preview_update(&plan, &ctx).await.unwrap();
+        let preview = preview.elevated.expect("parte elevada");
 
         assert!(preview.elevation_required);
+        assert!(
+            !preview.bootstrap.is_empty(),
+            "o dry-run mostra a preparação da pasta"
+        );
         assert!(
             dry.blocked().is_empty(),
             "o preview nem tenta comandos com efeito"
@@ -477,7 +828,11 @@ mod tests {
         let ctx = OpContext::detached();
         let report = engine.scan(&ScanOptions::default(), &ctx).await.unwrap();
         let search = engine.find_updates(&report, &[], &ctx).await;
-        let plan = engine.plan_update(&report, &search.candidates).unwrap();
+        let plan = engine
+            .plan_update(&report, &search.candidates)
+            .unwrap()
+            .elevated
+            .unwrap();
 
         let phases: Vec<Phase> = plan.actions.iter().map(PlannedAction::phase).collect();
         let mut sorted = phases.clone();
@@ -500,7 +855,8 @@ mod tests {
             .unwrap();
         assert!(commit < first_apply);
 
-        // Pacotes: uma transação; fwupd e ubuntu-drivers: uma ação por candidato, com alvo.
+        // Pacotes (drivers + sistema): uma transação; fwupd e ubuntu-drivers: uma ação por
+        // candidato, com alvo.
         let upgrades: Vec<_> = plan
             .actions
             .iter()

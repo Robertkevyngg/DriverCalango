@@ -43,21 +43,19 @@ pub(super) const INVENTORY: PsScript = script!("inventory.ps1", "system.ps1", "i
 pub(super) const WU_SEARCH: PsScript = script!("wu_search.ps1", "wu_search.ps1");
 pub(super) const WU_INSTALL: PsScript = script!("wu_install.ps1", "wu_install.ps1");
 pub(super) const RESTORE_POINT: PsScript = script!("restore_point.ps1", "restore_point.ps1");
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "verificação de assinatura do worker (Etapa 3)")
-)]
 pub(super) const VERIFY_SIGNATURE: PsScript =
     script!("verify_signature.ps1", "verify_signature.ps1");
+pub(super) const ELEVATE: PsScript = script!("elevate.ps1", "elevate.ps1");
 
 #[cfg(test)]
-pub(super) const ALL: [PsScript; 6] = [
+pub(super) const ALL: [PsScript; 7] = [
     SYSTEM,
     INVENTORY,
     WU_SEARCH,
     WU_INSTALL,
     RESTORE_POINT,
     VERIFY_SIGNATURE,
+    ELEVATE,
 ];
 
 /// Limite da linha de comando do Windows (32.767), com folga para os demais argumentos.

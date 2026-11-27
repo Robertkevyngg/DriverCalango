@@ -59,6 +59,11 @@ impl CommandRunner for ProcessRunner {
         if spec.privilege == Privilege::Elevated && !self.inside_worker {
             return Err(ExecError::NotElevated(spec.purpose.to_string()));
         }
+        if tool.user_only() && self.inside_worker {
+            return Err(ExecError::NotElevated(format!(
+                "`{tool}` nunca roda elevado (fica numa pasta gravável pelo usuário)"
+            )));
+        }
         let program = self.locator.locate(tool).ok_or_else(|| ExecError::Spawn {
             tool,
             source: io::Error::new(

@@ -101,8 +101,8 @@ pub(super) fn list_spec(manager: PackageManagerKind) -> CommandSpec {
     .c_locale()
 }
 
-/// Pacotes instalados que casam com as regras.
-pub(super) fn parse_installed(manager: PackageManagerKind, text: &str) -> Vec<PackageRef> {
+/// Pacotes instalados (`nome versão arquitetura`), sem os removidos com config restante.
+fn parse_rows(manager: PackageManagerKind, text: &str) -> Vec<(String, String, Option<String>)> {
     text.lines()
         .filter_map(|line| {
             let (name, version, arch) = match manager {
@@ -122,17 +122,46 @@ pub(super) fn parse_installed(manager: PackageManagerKind, text: &str) -> Vec<Pa
                     (name, version, None)
                 }
             };
-            let category = classify(manager, name)?;
             let version = match manager {
                 PackageManagerKind::Dnf => version.strip_prefix("0:").unwrap_or(version),
                 _ => version,
             };
-            Some(PackageRef {
-                manager,
-                name: name.to_owned(),
-                version: version.to_owned(),
-                arch: arch.map(str::to_owned),
-                category: Some(category),
+            Some((name.to_owned(), version.to_owned(), arch.map(str::to_owned)))
+        })
+        .collect()
+}
+
+/// Todos os pacotes instalados; `category` preenchida só para os que casam com as regras.
+pub(super) fn parse_all(manager: PackageManagerKind, text: &str) -> Vec<PackageRef> {
+    parse_rows(manager, text)
+        .into_iter()
+        .map(|(name, version, arch)| PackageRef {
+            manager,
+            category: classify(manager, &name),
+            name,
+            version,
+            arch,
+        })
+        .collect()
+}
+
+/// Pacotes instalados que casam com as regras.
+#[cfg(test)]
+pub(super) fn parse_installed(manager: PackageManagerKind, text: &str) -> Vec<PackageRef> {
+    parse_all(manager, text)
+        .into_iter()
+        .filter(|p| p.category.is_some())
+        .collect()
+}
+
+/// Versões lidas pelo worker no momento do backup (mesmo formato da listagem).
+pub(super) fn parse_snapshot(manager: PackageManagerKind, text: &str) -> Vec<PackageSpec> {
+    parse_rows(manager, text)
+        .into_iter()
+        .filter_map(|(name, version, _)| {
+            Some(PackageSpec {
+                name: PackageName::from_str(&name).ok()?,
+                version: Some(PackageVersion::from_str(&version).ok()?),
             })
         })
         .collect()
@@ -171,6 +200,45 @@ pub(super) fn check_spec(
         .timeout(Duration::from_secs(300)),
         PackageManagerKind::Pacman => CommandSpec::read_only(
             CHECK_KEY,
+            Tool::Pacman,
+            "Verificar atualizações na base local (pacman -Qu)",
+        )
+        .arg("-Qu")
+        .exit_code(1, ExitMeaning::NothingToDo),
+    };
+    spec.c_locale()
+}
+
+pub(super) const CHECK_ALL_KEY: &str = "pkg.check-all";
+
+/// Todas as atualizações disponíveis (não só as de driver), sem root.
+pub(super) fn check_all_spec(manager: PackageManagerKind, has_checkupdates: bool) -> CommandSpec {
+    let spec = match manager {
+        PackageManagerKind::Apt => CommandSpec::read_only(
+            CHECK_ALL_KEY,
+            Tool::AptGet,
+            "Simular a atualização de todos os pacotes (apt-get -s upgrade, sem root)",
+        )
+        .args(["-s", "upgrade"])
+        .timeout(Duration::from_secs(180)),
+        PackageManagerKind::Dnf => CommandSpec::read_only(
+            CHECK_ALL_KEY,
+            Tool::Dnf,
+            "Verificar atualizações de todos os pacotes (dnf check-update)",
+        )
+        .args(["check-update", "-q"])
+        .exit_code(100, ExitMeaning::Success)
+        .exit_code(0, ExitMeaning::NothingToDo)
+        .timeout(Duration::from_secs(300)),
+        PackageManagerKind::Pacman if has_checkupdates => CommandSpec::read_only(
+            CHECK_ALL_KEY,
+            Tool::Checkupdates,
+            "Verificar atualizações sem tocar no banco do sistema (checkupdates)",
+        )
+        .exit_code(2, ExitMeaning::NothingToDo)
+        .timeout(Duration::from_secs(300)),
+        PackageManagerKind::Pacman => CommandSpec::read_only(
+            CHECK_ALL_KEY,
             Tool::Pacman,
             "Verificar atualizações na base local (pacman -Qu)",
         )
@@ -446,9 +514,149 @@ impl UpdateSource for DistroPackagesSource {
         }
         Ok(by_manager
             .into_iter()
-            .map(|(manager, (packages, indices))| PlannedInstall {
-                action: PrivilegedAction::Linux(LinuxAction::UpgradePackages { manager, packages }),
-                candidates: indices,
+            .map(|(manager, (packages, indices))| {
+                PlannedInstall::elevated(
+                    PrivilegedAction::Linux(LinuxAction::UpgradePackages { manager, packages }),
+                    indices,
+                )
+            })
+            .collect())
+    }
+}
+
+/// Fonte "pacotes do sistema": todos os pacotes que **não** são de driver/firmware/kernel
+/// (navegador, bibliotecas, ferramentas), pelo mesmo gerenciador e com versões fixadas.
+#[derive(Debug)]
+pub(super) struct SystemPackagesSource {
+    pub runner: Arc<dyn CommandRunner>,
+}
+
+#[async_trait]
+impl UpdateSource for SystemPackagesSource {
+    fn kind(&self) -> SourceKind {
+        SourceKind::SystemPackages
+    }
+
+    fn trust(&self) -> TrustModel {
+        TrustModel::DelegatedToTool {
+            verifier: "gerenciador de pacotes da distro (assinaturas GPG dos repositórios)",
+        }
+    }
+
+    fn availability(&self, report: &ScanReport) -> Availability {
+        match manager_of(report) {
+            None => Availability::Unavailable {
+                reason: "gerenciador de pacotes não identificado (apt, dnf ou pacman)".into(),
+            },
+            Some(_) => Availability::Ready,
+        }
+    }
+
+    async fn find_updates(&self, report: &ScanReport, ctx: &OpContext) -> Result<SourceOutcome> {
+        let Some(manager) = manager_of(report) else {
+            return Ok(SourceOutcome::default());
+        };
+        let spec = check_all_spec(manager, report.capabilities.has(Tool::Checkupdates));
+        let output = self.runner.run(&spec, ctx).await?;
+        let changes = match output.meaning {
+            ExitMeaning::NothingToDo => Vec::new(),
+            _ if output.succeeded() => {
+                let text = output.stdout_text();
+                match manager {
+                    PackageManagerKind::Apt => parse_apt_simulation(&text),
+                    PackageManagerKind::Dnf => parse_dnf_check_update(&text),
+                    PackageManagerKind::Pacman => parse_pacman_updates(&text),
+                }
+            }
+            _ => return Err(ExecError::failed(&spec, &output).into()),
+        };
+        let drivers: std::collections::BTreeSet<&str> = report
+            .inventory
+            .driver_packages
+            .iter()
+            .map(|p| p.name.as_str())
+            .collect();
+        let installed: BTreeMap<&str, &PackageRef> = report
+            .inventory
+            .system_packages
+            .iter()
+            .map(|p| (p.name.as_str(), p))
+            .collect();
+        let mut seen = std::collections::BTreeSet::new();
+        let candidates = changes
+            .iter()
+            .filter(|c| c.kind == ChangeKind::Install)
+            .filter(|c| !drivers.contains(c.name.as_str()) && classify(manager, &c.name).is_none())
+            .filter(|c| manager != PackageManagerKind::Apt || c.current.is_some())
+            .filter(|c| PackageName::from_str(&c.name).is_ok())
+            .filter(|c| seen.insert(c.name.clone()))
+            .filter_map(|c| {
+                let new = c.new.as_deref()?;
+                let current = c
+                    .current
+                    .clone()
+                    .or_else(|| installed.get(c.name.as_str()).map(|p| p.version.clone()));
+                Some(UpdateCandidate {
+                    id: format!("sys:{}", c.name),
+                    kind: UpdateKind::Package,
+                    target: UpdateTarget::Package {
+                        name: c.name.clone(),
+                    },
+                    title: c.name.clone(),
+                    current_version: current,
+                    available_version: Some(new.to_owned()),
+                    release_date: None,
+                    download_size: None,
+                    reboot: RebootRequirement::No,
+                    risk: RiskLevel::Low,
+                    urgency: None,
+                    description: None,
+                    locator: SourceLocator::SystemPackages {
+                        manager,
+                        name: c.name.clone(),
+                        version: new.to_owned(),
+                    },
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut warnings = Vec::new();
+        if manager == PackageManagerKind::Pacman && !candidates.is_empty() {
+            warnings.push(warning(
+                "pacman",
+                "no Arch não existe atualização parcial: aplicar qualquer item executa `pacman -Syu` (sistema inteiro)",
+            ));
+        }
+        Ok(SourceOutcome {
+            candidates,
+            warnings,
+        })
+    }
+
+    fn plan_install(&self, candidates: &[UpdateCandidate]) -> Result<Vec<PlannedInstall>> {
+        let mut by_manager: BTreeMap<PackageManagerKind, (Vec<PackageSpec>, Vec<usize>)> =
+            BTreeMap::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            if let SourceLocator::SystemPackages {
+                manager,
+                name,
+                version,
+            } = &candidate.locator
+            {
+                let entry = by_manager.entry(*manager).or_default();
+                entry.0.push(PackageSpec {
+                    name: PackageName::from_str(name)?,
+                    version: Some(PackageVersion::from_str(version)?),
+                });
+                entry.1.push(index);
+            }
+        }
+        Ok(by_manager
+            .into_iter()
+            .map(|(manager, (packages, indices))| {
+                PlannedInstall::elevated(
+                    PrivilegedAction::Linux(LinuxAction::UpgradePackages { manager, packages }),
+                    indices,
+                )
             })
             .collect())
     }

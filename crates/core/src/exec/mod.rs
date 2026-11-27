@@ -12,12 +12,14 @@
 
 mod auditing;
 mod dry_run;
+mod elevate;
 mod locate;
 mod process;
 
 pub use auditing::AuditingRunner;
 pub use auditing::display_args;
 pub use dry_run::DryRunRunner;
+pub use elevate::{ElevatorOptions, UnixElevator, WindowsElevator, native_elevator};
 pub use locate::{SystemToolLocator, ToolLocator};
 pub use process::{DEFAULT_MAX_OUTPUT, ProcessRunner};
 
@@ -63,10 +65,15 @@ pub enum Tool {
     Dkms,
     Pkexec,
     Sudo,
+    Snap,
+    Flatpak,
+    /// `winget.exe` do App Installer. Fica na pasta do usuário (alias de execução do MSIX),
+    /// por isso **só roda sem elevação**: o `ProcessRunner` do worker elevado recusa.
+    Winget,
 }
 
 impl Tool {
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 20] = [
         Self::WindowsPowerShell,
         Self::PnpUtil,
         Self::Icacls,
@@ -84,6 +91,9 @@ impl Tool {
         Self::Dkms,
         Self::Pkexec,
         Self::Sudo,
+        Self::Snap,
+        Self::Flatpak,
+        Self::Winget,
     ];
 
     /// Nome do executável. A resolução para caminho absoluto é do [`ToolLocator`].
@@ -106,14 +116,24 @@ impl Tool {
             Self::Dkms => "dkms",
             Self::Pkexec => "pkexec",
             Self::Sudo => "sudo",
+            Self::Snap => "snap",
+            Self::Flatpak => "flatpak",
+            Self::Winget => "winget.exe",
         }
     }
 
     pub const fn platform(self) -> Platform {
         match self {
-            Self::WindowsPowerShell | Self::PnpUtil | Self::Icacls => Platform::Windows,
+            Self::WindowsPowerShell | Self::PnpUtil | Self::Icacls | Self::Winget => {
+                Platform::Windows
+            }
             _ => Platform::Linux,
         }
+    }
+
+    /// Ferramentas que nunca rodam no worker elevado (caminho gravável pelo usuário).
+    pub const fn user_only(self) -> bool {
+        matches!(self, Self::Winget)
     }
 }
 
@@ -388,7 +408,7 @@ pub trait CommandRunner: Send + Sync + fmt::Debug {
     ) -> std::result::Result<CommandOutput, ExecError>;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ElevationMethod {
     /// Já elevado (terminal de administrador / root): o worker é iniciado diretamente.
@@ -399,6 +419,17 @@ pub enum ElevationMethod {
     Pkexec,
     /// Linux em terminal: `sudo`.
     Sudo,
+}
+
+impl fmt::Display for ElevationMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::AlreadyElevated => "já elevado",
+            Self::Uac => "UAC",
+            Self::Pkexec => "pkexec (polkit)",
+            Self::Sudo => "sudo",
+        })
+    }
 }
 
 /// Elevação sob demanda. O scan nunca pede privilégio; aplicar um plano (backup +

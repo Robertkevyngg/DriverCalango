@@ -213,10 +213,10 @@ impl UpdateSource for UbuntuDriversSource {
                         }],
                     },
                 };
-                Ok(PlannedInstall {
-                    action: PrivilegedAction::Linux(action),
-                    candidates: vec![i],
-                })
+                Ok(PlannedInstall::elevated(
+                    PrivilegedAction::Linux(action),
+                    vec![i],
+                ))
             })
             .collect()
     }

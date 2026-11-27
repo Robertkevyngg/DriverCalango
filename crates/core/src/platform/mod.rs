@@ -15,16 +15,18 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use serde::Serialize;
 
-use crate::backup::BackupManifest;
+use crate::backup::{BackupDraft, BackupManifest};
 use crate::error::{CoreError, Result};
-use crate::exec::{CommandRunner, Tool, ToolLocator};
-use crate::integrity::Verified;
+use crate::exec::{CommandKey, CommandOutput, CommandRunner, Tool, ToolLocator};
+use crate::integrity::{Evidence, Verified};
 use crate::model::{
     Capabilities, Inventory, Platform, ScanReport, ScanWarning, SourceKind, SystemInfo,
     UpdateCandidate, UpdateTarget,
 };
 use crate::paths::SystemPaths;
-use crate::plan::{CommonAction, PrivilegedAction, RecordOp, Step};
+use crate::plan::{
+    CommonAction, PrivilegedAction, RecordOp, Step, UserAction, UserPlan, Verification,
+};
 use crate::progress::OpContext;
 use crate::validate::{BackupSlotName, SafePath};
 
@@ -35,6 +37,16 @@ pub struct BackendEnv {
     pub locator: Arc<dyn ToolLocator>,
     pub system_paths: SystemPaths,
     pub windows_update: windows::WindowsUpdateOptions,
+    pub sources: SourceOptions,
+}
+
+/// Fontes opcionais (desligadas por padrão).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceOptions {
+    /// Windows: pasta com pacotes `.inf` baixados do site do fabricante.
+    pub local_inf_dir: Option<std::path::PathBuf>,
+    /// Windows: oferecer a ferramenta oficial de drivers do fabricante da GPU (via winget).
+    pub vendor_tools: bool,
 }
 
 /// Backend da plataforma deste binário.
@@ -145,13 +157,90 @@ pub trait PlatformBackend: Send + Sync + fmt::Debug {
     ) -> Result<Option<Simulation>> {
         Ok(None)
     }
+
+    /// Passos fixos que o worker executa **antes de qualquer plano**: cria a pasta protegida
+    /// e corrige dono/permissões (não dependem do plano; o dry-run também os mostra).
+    fn bootstrap(&self) -> Result<Vec<Step>>;
+
+    /// Worker: interpreta as saídas de uma ação cujos passos rodaram sem erro (resultado do
+    /// ponto de restauração, versões para o snapshot, arquivos exportados, reinício
+    /// pendente). `Err` marca a ação como falha (e aplica o `OnFailure` dela).
+    fn after_action(
+        &self,
+        _action: &PrivilegedAction,
+        _outputs: &[StepOutput],
+        _draft: &mut BackupDraft,
+    ) -> Result<ActionNote> {
+        Ok(ActionNote::default())
+    }
+
+    /// Worker: verificação de assinatura feita pelo sistema (Authenticode no Windows).
+    async fn verify_signature(&self, check: &Verification, _ctx: &OpContext) -> Result<Evidence> {
+        Err(CoreError::Unsupported(format!(
+            "verificação {check:?} nesta plataforma"
+        )))
+    }
+
+    /// Compila uma ação sem elevação (aplicativos por usuário).
+    fn compile_user(&self, action: &UserAction) -> Result<Vec<Step>> {
+        Err(CoreError::Unsupported(action.describe()))
+    }
+
+    /// Versões atuais dos alvos de um plano sem elevação, gravadas antes de aplicá-lo.
+    async fn user_snapshot(&self, _plan: &UserPlan, _ctx: &OpContext) -> Result<serde_json::Value> {
+        Ok(serde_json::Value::Null)
+    }
+}
+
+/// Saída de um passo `Run` executado pelo worker (entrada de [`PlatformBackend::after_action`]).
+#[derive(Debug, Clone)]
+pub struct StepOutput {
+    pub key: CommandKey,
+    pub output: CommandOutput,
+}
+
+impl StepOutput {
+    /// Primeira saída com esta chave.
+    pub fn find<'a>(outputs: &'a [Self], key: &str) -> Option<&'a CommandOutput> {
+        outputs.iter().find(|o| o.key.0 == key).map(|o| &o.output)
+    }
+}
+
+/// O que uma ação concluída acrescenta ao relatório.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionNote {
+    pub reboot_required: bool,
+    pub warning: Option<String>,
+}
+
+/// Ação planejada por uma fonte: elevada (worker) ou sem elevação (processo do usuário).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanAction {
+    Elevated(PrivilegedAction),
+    User(UserAction),
 }
 
 /// Instalação planejada por uma fonte, com os candidatos (índices) que ela atende.
 #[derive(Debug, Clone)]
 pub struct PlannedInstall {
-    pub action: PrivilegedAction,
+    pub action: PlanAction,
     pub candidates: Vec<usize>,
+}
+
+impl PlannedInstall {
+    pub fn elevated(action: PrivilegedAction, candidates: Vec<usize>) -> Self {
+        Self {
+            action: PlanAction::Elevated(action),
+            candidates,
+        }
+    }
+
+    pub fn user(action: UserAction, candidates: Vec<usize>) -> Self {
+        Self {
+            action: PlanAction::User(action),
+            candidates,
+        }
+    }
 }
 
 /// Candidatos encontrados por uma fonte, mais avisos (ex.: WSUS sem drivers).
@@ -210,10 +299,28 @@ pub enum TrustModel {
 pub(crate) fn compile_common(action: &CommonAction) -> Vec<Step> {
     match action {
         CommonAction::CommitBackup { slot } => vec![Step::record(
-            format!("Calcular SHA-256, gravar manifest.json e publicar o backup {slot}"),
+            format!(
+                "Gravar manifest.json (com o SHA-256 de cada arquivo) e publicar o backup {slot}"
+            ),
             RecordOp::CommitBackup { slot: slot.clone() },
         )],
     }
+}
+
+/// Passo de criação de diretório protegido.
+pub(crate) fn create_dir_step(path: &str, private: bool) -> Result<Step> {
+    let mode = if private {
+        "só root/administradores"
+    } else {
+        "usuários só leem"
+    };
+    Ok(Step::record(
+        format!("Criar {path} ({mode})"),
+        RecordOp::CreateDir {
+            path: safe_path(path.to_owned())?,
+            private,
+        },
+    ))
 }
 
 /// Converte um caminho montado pelo próprio backend em [`SafePath`].

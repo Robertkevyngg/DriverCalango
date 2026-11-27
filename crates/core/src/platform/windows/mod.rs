@@ -6,30 +6,48 @@
 
 mod compile;
 mod inventory;
+mod local_inf;
 mod powershell;
+mod vendor;
 mod windows_update;
+mod winget;
 
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
+use serde::Deserialize;
 
-use crate::backup::{BackupContent, BackupManifest};
-use crate::error::Result;
-use crate::exec::{CommandRunner, Tool, ToolLocator};
-use crate::integrity::Verified;
-use crate::model::{Capabilities, Platform, ScanReport, UpdateTarget};
+use crate::backup::{BackupContent, BackupDraft, BackupEntry, BackupManifest, RestorePointStatus};
+use crate::error::{CoreError, Result};
+use crate::exec::{CommandOutput, CommandRunner, CommandSpec, Effect, Tool, ToolLocator};
+use crate::fsutil;
+use crate::inf;
+use crate::integrity::{Evidence, IntegrityError, Verified};
+use crate::model::{Capabilities, DeviceId, Platform, ScanReport, UpdateTarget};
 use crate::paths::SystemPaths;
-use crate::plan::{CommonAction, PrivilegedAction, Step, WindowsAction};
+use crate::plan::{
+    CommonAction, PrivilegedAction, SignaturePolicy, Step, UserAction, UserPlan, Verification,
+    WindowsAction,
+};
 use crate::platform::{
-    BackendEnv, PlatformBackend, ProbeOutcome, ScanOptions, ScanOutcome, UpdateSource,
-    compile_common, tool_statuses, wrong_platform,
+    ActionNote, BackendEnv, PlatformBackend, ProbeOutcome, ScanOptions, ScanOutcome, SourceOptions,
+    StepOutput, UpdateSource, compile_common, tool_statuses, wrong_platform,
 };
 use crate::progress::{OpContext, ProgressEvent};
-use crate::validate::{BackupSlotName, OemInf, RestorePointLabel};
+use crate::validate::{BackupSlotName, DeviceInstanceId, OemInf, RestorePointLabel};
 
-const TOOLS: [Tool; 3] = [Tool::WindowsPowerShell, Tool::PnpUtil, Tool::Icacls];
+const TOOLS: [Tool; 4] = [
+    Tool::WindowsPowerShell,
+    Tool::PnpUtil,
+    Tool::Icacls,
+    Tool::Winget,
+];
+
+/// Assinante dos catálogos WHQL e de atestação (a Microsoft assina os dois).
+const WHQL_SIGNER: &str = "Microsoft Windows Hardware Compatibility Publisher";
 
 /// Opções do Windows Update.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -45,6 +63,7 @@ pub struct WindowsBackend {
     locator: Arc<dyn ToolLocator>,
     paths: SystemPaths,
     wu: WindowsUpdateOptions,
+    sources: SourceOptions,
 }
 
 impl WindowsBackend {
@@ -54,12 +73,85 @@ impl WindowsBackend {
             locator: env.locator,
             paths: env.system_paths,
             wu: env.windows_update,
+            sources: env.sources,
         }
     }
 
     fn capabilities(&self) -> Capabilities {
         tool_statuses(&*self.locator, &TOOLS)
     }
+
+    fn staging(draft: &BackupDraft) -> Result<&Path> {
+        draft
+            .slot
+            .as_ref()
+            .map(|s| s.staging_dir.as_path())
+            .ok_or_else(|| CoreError::Policy("exportação fora da fase de backup".into()))
+    }
+}
+
+/// Comando que inicia o worker (`exe __worker …`) e espera ele terminar; com `elevate`,
+/// pelo UAC. Usado pelo `Elevator` do Windows.
+pub(crate) fn launch_worker_spec(exe: &Path, arguments: &str, elevate: bool) -> CommandSpec {
+    let base = CommandSpec {
+        effect: Effect::Mutating,
+        cancellable: false,
+        timeout: Duration::from_secs(6 * 60 * 60),
+        ..CommandSpec::read_only(
+            "win.launch-worker",
+            Tool::WindowsPowerShell,
+            if elevate {
+                "Pedir elevação (UAC) e iniciar o worker do DriverCalango"
+            } else {
+                "Iniciar o worker do DriverCalango"
+            },
+        )
+    };
+    powershell::command(
+        base,
+        &powershell::ELEVATE,
+        &serde_json::json!({
+            "exe": exe.to_string_lossy(),
+            "arguments": arguments,
+            "elevate": elevate,
+        }),
+    )
+}
+
+/// Resultado do `elevate.ps1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaunchResult {
+    Finished { exit_code: Option<i32> },
+    Cancelled,
+}
+
+pub(crate) fn parse_launch(spec: &CommandSpec, output: &CommandOutput) -> Result<LaunchResult> {
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct Data {
+        elevation: Option<Launch>,
+    }
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct Launch {
+        cancelled: bool,
+        exit_code: Option<i32>,
+    }
+    let envelope = powershell::parse_envelope::<Data>(spec, output)?;
+    if let Some(error) = envelope.errors.first() {
+        return Err(CoreError::Tool {
+            origin: "Start-Process",
+            message: error.message.clone(),
+        });
+    }
+    let launch = envelope.data.and_then(|d| d.elevation).unwrap_or_default();
+    Ok(if launch.cancelled {
+        LaunchResult::Cancelled
+    } else {
+        LaunchResult::Finished {
+            exit_code: launch.exit_code,
+        }
+    })
 }
 
 #[async_trait]
@@ -115,10 +207,26 @@ impl PlatformBackend for WindowsBackend {
     }
 
     fn update_sources(&self) -> Vec<Arc<dyn UpdateSource>> {
-        vec![Arc::new(windows_update::WindowsUpdateSource {
-            runner: Arc::clone(&self.runner),
-            options: self.wu,
-        })]
+        let mut sources: Vec<Arc<dyn UpdateSource>> = vec![
+            Arc::new(windows_update::WindowsUpdateSource {
+                runner: Arc::clone(&self.runner),
+                options: self.wu,
+            }),
+            Arc::new(winget::WingetSource {
+                runner: Arc::clone(&self.runner),
+            }),
+        ];
+        if let Some(folder) = &self.sources.local_inf_dir {
+            sources.push(Arc::new(local_inf::LocalInfSource {
+                folder: folder.clone(),
+            }));
+        }
+        if self.sources.vendor_tools {
+            sources.push(Arc::new(vendor::VendorToolsSource {
+                runner: Arc::clone(&self.runner),
+            }));
+        }
+        sources
     }
 
     /// Ponto de restauração + export dos pacotes **de terceiros** dos dispositivos-alvo.
@@ -133,10 +241,9 @@ impl PlatformBackend for WindowsBackend {
             "DriverCalango: antes de {} alteração(ões)",
             targets.len()
         ))?;
-        let mut actions = vec![
-            PrivilegedAction::Windows(WindowsAction::PrepareSecureStore),
-            PrivilegedAction::Windows(WindowsAction::CreateRestorePoint { label }),
-        ];
+        let mut actions = vec![PrivilegedAction::Windows(
+            WindowsAction::CreateRestorePoint { label },
+        )];
         let mut exported: Vec<OemInf> = Vec::new();
         for target in targets {
             let UpdateTarget::Device(id) = target else {
@@ -160,6 +267,7 @@ impl PlatformBackend for WindowsBackend {
             actions.push(PrivilegedAction::Windows(WindowsAction::ExportDriver {
                 published_name: inf,
                 slot: slot.clone(),
+                device: DeviceInstanceId::from_str(&id.0)?,
             }));
         }
         actions.push(PrivilegedAction::Common(CommonAction::CommitBackup {
@@ -208,13 +316,301 @@ impl PlatformBackend for WindowsBackend {
             PrivilegedAction::Linux(_) => Err(wrong_platform(Platform::Windows, action)),
         }
     }
+
+    fn bootstrap(&self) -> Result<Vec<Step>> {
+        compile::bootstrap(&self.paths)
+    }
+
+    fn after_action(
+        &self,
+        action: &PrivilegedAction,
+        outputs: &[StepOutput],
+        draft: &mut BackupDraft,
+    ) -> Result<ActionNote> {
+        let PrivilegedAction::Windows(action) = action else {
+            return Ok(ActionNote::default());
+        };
+        match action {
+            WindowsAction::CreateRestorePoint { .. } => {
+                let (status, outcome) = restore_point_result(outputs)?;
+                draft.restore_point = status;
+                outcome.map(|()| ActionNote::default())
+            }
+            WindowsAction::ExportDriver {
+                published_name,
+                device,
+                ..
+            } => {
+                let staging = Self::staging(draft)?.to_path_buf();
+                let dir = staging.join("drivers").join(published_name.as_str());
+                let files = fsutil::hashed_files(&dir, &staging)?;
+                if files.is_empty() {
+                    return Err(CoreError::Tool {
+                        origin: "pnputil",
+                        message: format!("nenhum arquivo exportado para {published_name}"),
+                    });
+                }
+                // Fornecedor/versão/data vêm do .inf exportado (o nome original do pacote).
+                let inf_file = files.iter().find(|f| {
+                    f.path.parent() == Some(dir.strip_prefix(&staging).unwrap_or(&dir))
+                        && f.path
+                            .extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("inf"))
+                });
+                let parsed = match inf_file {
+                    Some(file) => Some(inf::parse(&fsutil::read_limited(
+                        &staging.join(&file.path),
+                        8 * 1024 * 1024,
+                    )?)),
+                    None => None,
+                };
+                let driver_ver = parsed.as_ref().and_then(inf::InfFile::driver_ver);
+                draft.entries.push(BackupEntry {
+                    target: UpdateTarget::Device(DeviceId(device.to_string())),
+                    content: BackupContent::ExportedDriver {
+                        published_name: published_name.clone(),
+                        inf_file: inf_file.and_then(|f| {
+                            f.path.file_name().map(|n| n.to_string_lossy().into_owned())
+                        }),
+                        provider: parsed.as_ref().and_then(inf::InfFile::provider),
+                        version: driver_ver.as_ref().and_then(|d| d.version.clone()),
+                        date: driver_ver.and_then(|d| d.date),
+                    },
+                    files,
+                });
+                Ok(ActionNote::default())
+            }
+            WindowsAction::InstallWindowsUpdate { .. } => windows_update_result(outputs),
+            _ => Ok(ActionNote::default()),
+        }
+    }
+
+    async fn verify_signature(&self, check: &Verification, ctx: &OpContext) -> Result<Evidence> {
+        let (params, policy, subject) = match check {
+            Verification::Authenticode { path, policy } => {
+                (serde_json::json!({ "path": path }), *policy, path)
+            }
+            Verification::DriverPackageSignature { inf, policy } => {
+                (serde_json::json!({ "inf": inf }), *policy, inf)
+            }
+            other => {
+                return Err(CoreError::Unsupported(format!("verificação {other:?}")));
+            }
+        };
+        let spec = powershell::read_only(
+            "win.verify-signature",
+            &powershell::VERIFY_SIGNATURE,
+            format!("Verificar a assinatura Authenticode de {subject}"),
+            &params,
+        );
+        let output = self.runner.run(&spec, ctx).await?;
+        let envelope = powershell::parse_envelope::<SignatureData>(&spec, &output)?;
+        let bad = |status: String| -> CoreError {
+            IntegrityError::BadSignature {
+                path: subject.as_path().to_path_buf(),
+                status,
+            }
+            .into()
+        };
+        if let Some(error) = envelope.errors.first() {
+            return Err(bad(error.message.clone()));
+        }
+        let signature = envelope
+            .data
+            .and_then(|d| d.signature)
+            .ok_or_else(|| bad("sem resultado".into()))?;
+        if signature.status != "Valid" {
+            return Err(bad(format!(
+                "{} ({})",
+                signature.status,
+                signature.message.unwrap_or_default()
+            )));
+        }
+        let signer = signature.signer.unwrap_or_default();
+        let issuer = signature.issuer.unwrap_or_default();
+        let whql = signer.contains(WHQL_SIGNER) && issuer.contains("Microsoft");
+        if policy == SignaturePolicy::RequireWhql && !whql {
+            return Err(IntegrityError::UntrustedSigner {
+                path: subject.as_path().to_path_buf(),
+                signer,
+            }
+            .into());
+        }
+        Ok(Evidence::Authenticode {
+            signer,
+            thumbprint: signature.thumbprint.unwrap_or_default(),
+            whql,
+        })
+    }
+
+    fn compile_user(&self, action: &UserAction) -> Result<Vec<Step>> {
+        match action {
+            UserAction::WingetUpgrade { id, version } => {
+                Ok(vec![Step::run(winget::upgrade_spec(id, version.as_ref()))])
+            }
+            UserAction::WingetInstall { id } => Ok(vec![Step::run(winget::install_spec(id))]),
+            UserAction::FlatpakUserUpdate { .. } => Err(CoreError::Unsupported(action.describe())),
+        }
+    }
+
+    /// Versões instaladas agora (da própria lista do `winget upgrade`) dos apps do plano.
+    async fn user_snapshot(&self, plan: &UserPlan, ctx: &OpContext) -> Result<serde_json::Value> {
+        let wanted: Vec<&str> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match &a.action {
+                UserAction::WingetUpgrade { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        let rows: Vec<serde_json::Value> = winget::upgradable(&*self.runner, ctx)
+            .await?
+            .into_iter()
+            .filter(|row| wanted.contains(&row.id.as_str()))
+            .map(
+                |row| serde_json::json!({ "id": row.id, "name": row.name, "version": row.version }),
+            )
+            .collect();
+        Ok(serde_json::json!({ "winget": rows }))
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SignatureData {
+    signature: Option<SignatureResult>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SignatureResult {
+    status: String,
+    message: Option<String>,
+    signer: Option<String>,
+    thumbprint: Option<String>,
+    issuer: Option<String>,
+}
+
+/// Ponto de restauração: o número de sequência antes/depois diz se foi criado (o Windows só
+/// avisa, sem erro, quando já existe um das últimas 24 h).
+fn restore_point_result(outputs: &[StepOutput]) -> Result<(RestorePointStatus, Result<()>)> {
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct Data {
+        restore_point: Option<RestorePoint>,
+    }
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct RestorePoint {
+        created: bool,
+        sequence_number: u32,
+    }
+    let output = StepOutput::find(outputs, "win.restore-point")
+        .ok_or_else(|| CoreError::Policy("sem saída do ponto de restauração".into()))?;
+    let spec = CommandSpec::read_only("win.restore-point", Tool::WindowsPowerShell, "")
+        .script("restore_point.ps1");
+    let envelope = powershell::parse_envelope::<Data>(&spec, output)?;
+    if let Some(error) = envelope.errors.first() {
+        let status = RestorePointStatus::Failed {
+            message: error.message.clone(),
+        };
+        let err = CoreError::Tool {
+            origin: "Checkpoint-Computer",
+            message: format!(
+                "{} (a Proteção do Sistema pode estar desativada)",
+                error.message
+            ),
+        };
+        return Ok((status, Err(err)));
+    }
+    let point = envelope
+        .data
+        .and_then(|d| d.restore_point)
+        .unwrap_or_default();
+    Ok(if point.created {
+        (
+            RestorePointStatus::Created {
+                sequence_number: point.sequence_number,
+            },
+            Ok(()),
+        )
+    } else {
+        (
+            RestorePointStatus::SkippedFrequencyLimit,
+            Err(CoreError::Policy(
+                "o Windows não criou um ponto de restauração novo (limite de um a cada 24 h); \
+                 o backup dos drivers continua valendo — repita com --allow-without-restore-point \
+                 para seguir sem ele"
+                    .into(),
+            )),
+        )
+    })
+}
+
+/// `ResultCode` do WUA: 2 = sucesso, 3 = sucesso com erros; o resto é falha.
+fn windows_update_result(outputs: &[StepOutput]) -> Result<ActionNote> {
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct Data {
+        install: Option<Install>,
+    }
+    #[derive(Debug, Default, Deserialize)]
+    #[serde(rename_all = "camelCase", default)]
+    struct Install {
+        result_code: i32,
+        reboot_required: bool,
+        hresult: i64,
+    }
+    let output = StepOutput::find(outputs, "win.wu-install")
+        .ok_or_else(|| CoreError::Policy("sem saída do Windows Update".into()))?;
+    let spec = CommandSpec::read_only("win.wu-install", Tool::WindowsPowerShell, "")
+        .script("wu_install.ps1");
+    let envelope = powershell::parse_envelope::<Data>(&spec, output)?;
+    if let Some(error) = envelope.errors.first() {
+        return Err(CoreError::Tool {
+            origin: "Windows Update",
+            message: error.message.clone(),
+        });
+    }
+    let install = envelope.data.and_then(|d| d.install).unwrap_or_default();
+    match install.result_code {
+        2 | 3 => Ok(ActionNote {
+            reboot_required: install.reboot_required,
+            warning: (install.result_code == 3)
+                .then(|| "o Windows Update concluiu com erros parciais".to_owned()),
+        }),
+        code => Err(CoreError::Tool {
+            origin: "Windows Update",
+            message: format!(
+                "instalação falhou (ResultCode {code}, HRESULT 0x{:08X})",
+                install.hresult
+            ),
+        }),
+    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::model::{SCHEMA_VERSION, SourceKind};
     use crate::testing::{FakeResponse, FakeRunner, FixedToolLocator};
+
+    /// Relatório vazio de Windows (testes das fontes).
+    pub(crate) fn empty_report() -> ScanReport {
+        ScanReport {
+            schema_version: SCHEMA_VERSION,
+            id: uuid::Uuid::nil(),
+            started_at: jiff::Timestamp::UNIX_EPOCH,
+            finished_at: jiff::Timestamp::UNIX_EPOCH,
+            system: inventory::system_info(&inventory::SystemData::default()),
+            capabilities: tool_statuses(&FixedToolLocator::all(), &TOOLS),
+            inventory: crate::model::Inventory::default(),
+            warnings: Vec::new(),
+        }
+    }
 
     const INVENTORY: &str = include_str!("../../../tests/fixtures/windows/inventory_ptbr.json");
     const SEARCH: &str = include_str!("../../../tests/fixtures/windows/wu_search.json");
@@ -225,6 +621,7 @@ mod tests {
             locator: Arc::new(FixedToolLocator::all()),
             system_paths: SystemPaths::windows(r"C:\ProgramData"),
             windows_update: WindowsUpdateOptions::default(),
+            sources: SourceOptions::default(),
         })
     }
 
@@ -341,7 +738,10 @@ mod tests {
                 target,
                 content: BackupContent::ExportedDriver {
                     published_name: OemInf::from_str("oem42.inf").unwrap(),
-                    driver: Box::new(driver),
+                    inf_file: Some("nv_dispig.inf".into()),
+                    provider: driver.provider.clone(),
+                    version: driver.version.clone(),
+                    date: driver.date,
                 },
                 files: Vec::new(),
             }],

@@ -17,6 +17,8 @@ pub trait ToolLocator: Send + Sync + fmt::Debug {
 #[derive(Debug, Clone)]
 pub struct SystemToolLocator {
     windows_root: PathBuf,
+    /// `%LOCALAPPDATA%`: só para o alias do `winget.exe` (executado sem elevação).
+    local_app_data: Option<PathBuf>,
     unix_dirs: Vec<PathBuf>,
 }
 
@@ -29,11 +31,20 @@ impl SystemToolLocator {
             .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
         Self {
             windows_root,
+            local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
             unix_dirs: Self::UNIX_DIRS.iter().map(PathBuf::from).collect(),
         }
     }
 
     fn candidates(&self, tool: Tool) -> Vec<PathBuf> {
+        if tool == Tool::Winget {
+            return match &self.local_app_data {
+                Some(dir) if cfg!(windows) => {
+                    vec![dir.join(r"Microsoft\WindowsApps\winget.exe")]
+                }
+                _ => Vec::new(),
+            };
+        }
         let windows_relative = match tool {
             Tool::WindowsPowerShell => Some(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
             Tool::PnpUtil => Some(r"System32\pnputil.exe"),
@@ -61,9 +72,14 @@ impl Default for SystemToolLocator {
 
 impl ToolLocator for SystemToolLocator {
     fn locate(&self, tool: Tool) -> Option<PathBuf> {
-        self.candidates(tool)
-            .into_iter()
-            .find(|path| is_executable(path))
+        self.candidates(tool).into_iter().find(|path| {
+            // O alias do winget é um reparse point (AppExecLink): basta existir.
+            if tool == Tool::Winget {
+                std::fs::symlink_metadata(path).is_ok()
+            } else {
+                is_executable(path)
+            }
+        })
     }
 }
 

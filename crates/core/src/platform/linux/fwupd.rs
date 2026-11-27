@@ -312,13 +312,13 @@ impl UpdateSource for FwupdSource {
                 _ => None,
             })
             .map(|(i, device_id, version)| {
-                Ok(PlannedInstall {
-                    action: PrivilegedAction::Linux(LinuxAction::FwupdUpdate {
+                Ok(PlannedInstall::elevated(
+                    PrivilegedAction::Linux(LinuxAction::FwupdUpdate {
                         device_id: FwupdDeviceId::from_str(device_id)?,
                         version: FirmwareVersion::from_str(version)?,
                     }),
-                    candidates: vec![i],
-                })
+                    vec![i],
+                ))
             })
             .collect()
     }
@@ -364,7 +364,7 @@ mod tests {
         assert_eq!(planned.len(), 2);
         assert!(matches!(
             &planned[0].action,
-            PrivilegedAction::Linux(LinuxAction::FwupdUpdate { version, .. }) if version.as_str() == "0.1.33"
+            crate::platform::PlanAction::Elevated(PrivilegedAction::Linux(LinuxAction::FwupdUpdate { version, .. })) if version.as_str() == "0.1.33"
         ));
     }
 

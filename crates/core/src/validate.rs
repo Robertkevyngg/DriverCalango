@@ -185,7 +185,99 @@ impl SafePath {
     pub fn as_path(&self) -> &Path {
         Path::new(&self.0)
     }
+
+    /// Diretório pai, se houver (`C:\x\y.inf` → `C:\x`), com o separador do próprio caminho.
+    pub fn parent(&self) -> Option<Self> {
+        let cut = self.0.rfind(['/', '\\'])?;
+        let parent = &self.0[..cut];
+        let parent = if parent.is_empty() || parent.ends_with(':') {
+            &self.0[..=cut]
+        } else {
+            parent
+        };
+        Self::from_str(parent).ok()
+    }
+
+    /// Último componente (`C:\x\y.inf` → `y.inf`).
+    pub fn file_name(&self) -> &str {
+        self.0.rsplit(['/', '\\']).next().unwrap_or(&self.0)
+    }
 }
+
+validated_string!(
+    /// InstanceId PnP do Windows (`PCI\VEN_10DE&DEV_2504&…\4&1A2B3C&0&0008`). Só é gravado
+    /// no manifesto do backup para ligar o pacote exportado ao dispositivo — nunca vira
+    /// argumento de comando.
+    DeviceInstanceId,
+    "InstanceId de dispositivo",
+    |s| {
+        if s.is_empty() || s.len() > 512 {
+            Err("comprimento fora do limite")
+        } else if s.chars().any(char::is_control) {
+            Err("caracteres de controle não são permitidos")
+        } else {
+            Ok(())
+        }
+    }
+);
+
+validated_string!(
+    /// Id de pacote do winget (`Mozilla.Firefox`, `7zip.7zip`, `Microsoft.VisualStudioCode`).
+    WingetId,
+    "id do winget",
+    |s| check_token(s, 128, winget_id_char)
+);
+
+validated_string!(
+    /// Nome de snap (`firefox`, `core22`, `gnome-42-2204`).
+    SnapName,
+    "nome de snap",
+    |s| check_token(s, 64, snap_name_char)
+);
+
+validated_string!(
+    /// Revisão de snap (`4173`).
+    SnapRevision,
+    "revisão de snap",
+    |s| {
+        if !s.is_empty() && s.len() <= 12 && s.bytes().all(|b| b.is_ascii_digit()) {
+            Ok(())
+        } else {
+            Err("esperado um número")
+        }
+    }
+);
+
+validated_string!(
+    /// Ref do Flatpak (`app/org.mozilla.firefox/x86_64/stable`, `runtime/org.gnome.Platform/x86_64/46`).
+    FlatpakRef,
+    "ref do Flatpak",
+    check_flatpak_ref
+);
+
+validated_string!(
+    /// Commit OSTree (SHA-256 em hexadecimal minúsculo, 64 caracteres).
+    FlatpakCommit,
+    "commit do Flatpak",
+    |s| {
+        if s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+            Ok(())
+        } else {
+            Err("esperados 64 caracteres hexadecimais minúsculos")
+        }
+    }
+);
+
+validated_string!(
+    /// Pacote no cache local do pacman (`/var/cache/pacman/pkg/<nome>-<versão>-<arch>.pkg.tar.zst`),
+    /// usado no rollback do Arch. Só aceita arquivos diretamente dentro do cache.
+    PacmanCacheFile,
+    "pacote do cache do pacman",
+    check_pacman_cache_file
+);
+
+/// Pasta do cache de pacotes do pacman.
+pub const PACMAN_CACHE_DIR: &str = "/var/cache/pacman/pkg/";
 
 /// SHA-256 (32 bytes), serializado como 64 caracteres hexadecimais.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -269,6 +361,46 @@ fn kernel_release_char(c: char) -> bool {
 
 fn slot_name_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "-_".contains(c)
+}
+
+fn winget_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "+-._".contains(c)
+}
+
+fn snap_name_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'
+}
+
+fn flatpak_ref_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-._".contains(c)
+}
+
+/// `app|runtime/<id>/<arch>/<branch>`, cada parte um token seguro.
+fn check_flatpak_ref(s: &str) -> Result<(), &'static str> {
+    if s.len() > 255 {
+        return Err("comprimento fora do limite");
+    }
+    let parts: Vec<&str> = s.split('/').collect();
+    let [kind, id, arch, branch] = parts.as_slice() else {
+        return Err("esperado app|runtime/<id>/<arch>/<branch>");
+    };
+    if !matches!(*kind, "app" | "runtime") {
+        return Err("esperado app|runtime/<id>/<arch>/<branch>");
+    }
+    for part in [id, arch, branch] {
+        check_token(part, 200, flatpak_ref_char)?;
+    }
+    Ok(())
+}
+
+fn check_pacman_cache_file(s: &str) -> Result<(), &'static str> {
+    let name = s
+        .strip_prefix(PACMAN_CACHE_DIR)
+        .ok_or("deve estar em /var/cache/pacman/pkg/")?;
+    if !(name.ends_with(".pkg.tar.zst") || name.ends_with(".pkg.tar.xz")) {
+        return Err("esperado .pkg.tar.zst ou .pkg.tar.xz");
+    }
+    check_token(name, 255, |c| package_version_char(c) || c == '@')
 }
 
 /// Token de 1..=`max` bytes ASCII, iniciado por letra ou dígito (nunca `-`, que viraria opção).
@@ -367,6 +499,52 @@ mod tests {
         assert_eq!(json, format!("\"{hex}\""));
         let back: Sha256Digest = serde_json::from_str(&json).expect("desserializa");
         assert_eq!(back, digest);
+    }
+
+    #[test]
+    fn app_identifiers_block_option_injection() {
+        assert!(WingetId::from_str("Mozilla.Firefox").is_ok());
+        assert!(WingetId::from_str("--override").is_err());
+        assert!(SnapName::from_str("gnome-42-2204").is_ok());
+        assert!(SnapName::from_str("Firefox").is_err());
+        assert!(FlatpakRef::from_str("app/org.mozilla.firefox/x86_64/stable").is_ok());
+        assert!(FlatpakRef::from_str("app/org.x/x86_64/--commit=abc").is_err());
+        assert!(FlatpakRef::from_str("org.mozilla.firefox").is_err());
+        assert!(
+            PacmanCacheFile::from_str(
+                "/var/cache/pacman/pkg/linux-6.11.5.arch1-1-x86_64.pkg.tar.zst"
+            )
+            .is_ok()
+        );
+        assert!(PacmanCacheFile::from_str("/tmp/linux-6.11.5-1-x86_64.pkg.tar.zst").is_err());
+        assert!(
+            PacmanCacheFile::from_str("/var/cache/pacman/pkg/../../../etc/x.pkg.tar.zst").is_err()
+        );
+    }
+
+    #[test]
+    fn safe_path_parent_and_file_name() {
+        let inf = SafePath::from_str(r"C:\Drivers\Intel\Netwtw10.inf").unwrap();
+        assert_eq!(inf.parent().unwrap().as_str(), r"C:\Drivers\Intel");
+        assert_eq!(inf.file_name(), "Netwtw10.inf");
+        let root = SafePath::from_str(r"C:\x.inf").unwrap();
+        assert_eq!(root.parent().unwrap().as_str(), r"C:\");
+        assert_eq!(
+            SafePath::from_str("/srv/a.inf")
+                .unwrap()
+                .parent()
+                .unwrap()
+                .as_str(),
+            "/srv"
+        );
+        assert_eq!(
+            SafePath::from_str("/a.inf")
+                .unwrap()
+                .parent()
+                .unwrap()
+                .as_str(),
+            "/"
+        );
     }
 
     #[test]

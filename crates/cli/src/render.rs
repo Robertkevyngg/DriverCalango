@@ -5,13 +5,18 @@ use std::fmt::Write as _;
 use comfy_table::presets::UTF8_FULL_CONDENSED;
 use comfy_table::{ContentArrangement, Table};
 
-use calango_core::engine::{PlanPreview, SelectionOutcome, UpdateSearch};
+use calango_core::backup::{BackupSummary, RestorePointStatus};
+use calango_core::engine::{
+    ActionPreview, PlanPreview, SelectionOutcome, UpdatePreview, UpdateSearch,
+};
 use calango_core::exec::{CommandSpec, display_args};
 use calango_core::model::{
     Capabilities, DeviceClass, DeviceStatus, DriverOrigin, Platform, RebootRequirement, RiskLevel,
     ScanReport, ScanWarning, SourceKind, SystemInfo, ToolStatus, UpdateCandidate,
 };
-use calango_core::plan::{RecordOp, StepKind, Verification};
+use calango_core::plan::{
+    ActionStatus, ExecutionReport, PlanOutcome, RecordOp, Step, StepKind, Verification,
+};
 use calango_core::platform::Availability;
 
 fn table(header: &[&str]) -> Table {
@@ -93,7 +98,7 @@ pub fn scan(report: &ScanReport) {
         let driver = device.driver.as_ref();
         let name = driver.map_or_else(String::new, |d| match (&d.module, &d.inf_name) {
             (Some(module), _) if module != &d.name => format!("{} ({module})", d.name),
-            (_, Some(inf)) => format!("{} ({inf})", d.name),
+            (_, Some(inf)) if !inf.eq_ignore_ascii_case(&d.name) => format!("{} ({inf})", d.name),
             _ => d.name.clone(),
         });
         devices.add_row(vec![
@@ -170,6 +175,11 @@ pub fn source_name(kind: SourceKind) -> &'static str {
         SourceKind::Fwupd => "fwupd/LVFS",
         SourceKind::DistroPackages => "pacotes da distro",
         SourceKind::UbuntuDrivers => "ubuntu-drivers",
+        SourceKind::SystemPackages => "pacotes do sistema",
+        SourceKind::Snap => "Snap",
+        SourceKind::Flatpak => "Flatpak",
+        SourceKind::Winget => "winget",
+        SourceKind::VendorTools => "fabricante",
         _ => "outra",
     }
 }
@@ -210,19 +220,31 @@ pub fn updates(search: &UpdateSearch) {
         println!("Nenhuma atualização disponível.");
         return;
     }
-    let mut candidates = table(&[
-        "ID",
-        "Fonte",
-        "Atualização",
-        "Atual → nova",
-        "Risco",
-        "Reinício",
-    ]);
-    for c in &search.candidates {
-        candidates.add_row(candidate_row(c));
+    let (apps, drivers): (Vec<&UpdateCandidate>, Vec<&UpdateCandidate>) = search
+        .candidates
+        .iter()
+        .partition(|c| c.locator.kind().is_app_source());
+    for (title, group) in [("Drivers e firmware", drivers), ("Aplicativos", apps)] {
+        if group.is_empty() {
+            continue;
+        }
+        println!("{title} ({}):", group.len());
+        let mut candidates = table(&[
+            "ID",
+            "Fonte",
+            "Atualização",
+            "Atual → nova",
+            "Risco",
+            "Reinício",
+        ]);
+        for c in group {
+            candidates.add_row(candidate_row(c));
+        }
+        println!("{candidates}");
     }
-    println!("{candidates}");
-    println!("Simule com: calango update --all --dry-run  (ou --candidate <ID>)");
+    println!(
+        "Simule com: calango update --all --dry-run  (ou --candidate <ID>); aplique tirando o --dry-run."
+    );
 }
 
 fn candidate_row(c: &UpdateCandidate) -> Vec<String> {
@@ -273,12 +295,57 @@ pub fn command_line(platform: Platform, spec: &CommandSpec) -> String {
     line
 }
 
-pub fn preview(preview: &PlanPreview, selection: Option<&SelectionOutcome>) {
+fn step_lines(platform: Platform, steps: &[Step], indent: usize) {
+    for step in steps {
+        match &step.kind {
+            StepKind::Run(spec) => {
+                println!("{:>indent$}$ {}", "", command_line(platform, spec));
+                for (key, value) in &spec.env {
+                    if key != "LC_ALL" && key != "LANGUAGE" {
+                        println!("{:>w$}{key}={value}", "", w = indent + 2);
+                    }
+                }
+            }
+            StepKind::Verify(check) => println!("{:>indent$}✓ {}", "", verification(check)),
+            StepKind::Record(op) => println!("{:>indent$}• {}", "", record(op)),
+        }
+    }
+}
+
+fn action_lines(platform: Platform, action: &ActionPreview) {
+    println!(
+        "{:>3}  {:<9} {}",
+        action.id + 1,
+        action.phase.to_string(),
+        action.summary
+    );
+    if let Some(trust) = action.trust {
+        println!("{:>15}↳ {trust}", "");
+    }
+    step_lines(platform, &action.steps, 15);
+    if let Some(simulation) = &action.simulation {
+        println!("{:>15}{}:", "", simulation.title);
+        for line in &simulation.lines {
+            println!("{:>17}{line}", "");
+        }
+    }
+    if let Some(error) = &action.simulation_error {
+        println!("{:>15}(simulação indisponível: {error})", "");
+    }
+}
+
+/// Plano elevado: preparação fixa do worker + ações.
+pub fn plan_preview(preview: &PlanPreview, dry_run: bool) {
     let platform = preview.plan.platform;
-    println!("Plano {}   SIMULAÇÃO — nada será alterado", preview.plan.id);
+    let mode = if dry_run {
+        "SIMULAÇÃO — nada será alterado"
+    } else {
+        "o que será feito"
+    };
+    println!("Plano {}   {mode}", preview.plan.id);
     if preview.elevation_required {
         println!(
-            "Para aplicar: um único pedido de elevação ({}) para o plano inteiro (Etapa 3).",
+            "Um único pedido de elevação ({}) cobre o plano inteiro.",
             match platform {
                 Platform::Windows => "UAC",
                 Platform::Linux => "pkexec ou sudo",
@@ -286,38 +353,31 @@ pub fn preview(preview: &PlanPreview, selection: Option<&SelectionOutcome>) {
         );
     }
     println!();
+    println!("  0  preparar  Pasta protegida do DriverCalango (sempre, antes de qualquer plano)");
+    step_lines(platform, &preview.bootstrap, 15);
     for action in &preview.actions {
+        action_lines(platform, action);
+    }
+    println!();
+    println!(
+        "Válido até {} para esta máquina e este boot.",
+        preview.plan.expires_at.strftime("%Y-%m-%d %H:%M:%S UTC")
+    );
+}
+
+pub fn preview(preview: &UpdatePreview, selection: Option<&SelectionOutcome>, dry_run: bool) {
+    if let Some(elevated) = &preview.elevated {
+        plan_preview(elevated, dry_run);
+    }
+    if let Some(user) = &preview.user {
+        println!();
         println!(
-            "{:>3}  {:<9} {}",
-            action.id + 1,
-            action.phase.to_string(),
-            action.summary
+            "Aplicativos, sem elevação ({} ação(ões); as versões atuais são registradas antes):",
+            user.actions.len()
         );
-        if let Some(trust) = action.trust {
-            println!("{:>15}↳ {trust}", "");
-        }
-        for step in &action.steps {
-            match &step.kind {
-                StepKind::Run(spec) => {
-                    println!("{:>15}$ {}", "", command_line(platform, spec));
-                    for (key, value) in &spec.env {
-                        if key != "LC_ALL" && key != "LANGUAGE" {
-                            println!("{:>17}{key}={value}", "");
-                        }
-                    }
-                }
-                StepKind::Verify(check) => println!("{:>15}✓ {}", "", verification(check)),
-                StepKind::Record(op) => println!("{:>15}• {}", "", record(op)),
-            }
-        }
-        if let Some(simulation) = &action.simulation {
-            println!("{:>15}{}:", "", simulation.title);
-            for line in &simulation.lines {
-                println!("{:>17}{line}", "");
-            }
-        }
-        if let Some(error) = &action.simulation_error {
-            println!("{:>15}(simulação indisponível: {error})", "");
+        let platform = Platform::current().unwrap_or(Platform::Linux);
+        for action in &user.actions {
+            action_lines(platform, action);
         }
     }
     if let Some(selection) = selection
@@ -329,11 +389,105 @@ pub fn preview(preview: &PlanPreview, selection: Option<&SelectionOutcome>) {
             println!("  • {} — {}", c.id, c.title);
         }
     }
+}
+
+fn action_status(status: ActionStatus) -> &'static str {
+    match status {
+        ActionStatus::Succeeded => "ok",
+        ActionStatus::SucceededRebootRequired => "ok (reinício pendente)",
+        ActionStatus::SucceededWithWarning => "ok, com aviso",
+        ActionStatus::Failed => "FALHOU",
+        ActionStatus::NotRun => "não executada",
+    }
+}
+
+pub fn outcome(outcome: &PlanOutcome) -> String {
+    match outcome {
+        PlanOutcome::Completed => "concluído".into(),
+        PlanOutcome::PartiallyCompleted => "concluído em parte (algumas ações falharam)".into(),
+        PlanOutcome::Aborted { reason } => format!("interrompido: {reason}"),
+        PlanOutcome::Cancelled => "cancelado".into(),
+        PlanOutcome::Rejected { reason } => format!("recusado pelo worker: {reason}"),
+    }
+}
+
+/// Resultado de uma execução (worker ou ações sem elevação).
+pub fn report(title: &str, report: &ExecutionReport, summaries: &[(u32, String)]) {
     println!();
-    println!(
-        "Válido até {} para esta máquina e este boot.",
-        preview.plan.expires_at.strftime("%Y-%m-%d %H:%M:%S UTC")
-    );
+    println!("{title}: {}", outcome(&report.outcome));
+    for result in &report.actions {
+        let summary = summaries
+            .iter()
+            .find(|(id, _)| *id == result.action_id)
+            .map_or("", |(_, s)| s.as_str());
+        println!(
+            "  {:>3}  {:<22} {summary}",
+            result.action_id + 1,
+            action_status(result.status)
+        );
+        if let Some(message) = &result.message
+            && result.status != ActionStatus::Succeeded
+        {
+            println!("{:>30}{message}", "");
+        }
+    }
+    if let Some(backup) = &report.backup {
+        println!("Backup: {backup}  (desfazer: calango rollback {backup})");
+    }
+    if report.reboot_required {
+        println!("Reinicie o computador para concluir.");
+    }
+}
+
+pub fn restore_point(status: &RestorePointStatus) -> String {
+    match status {
+        RestorePointStatus::NotApplicable => "-".into(),
+        RestorePointStatus::Created { sequence_number } => format!("criado (nº {sequence_number})"),
+        RestorePointStatus::SkippedFrequencyLimit => "não criado (limite de 24 h)".into(),
+        RestorePointStatus::Disabled => "Proteção do Sistema desativada".into(),
+        RestorePointStatus::Failed { message } => format!("falhou: {message}"),
+    }
+}
+
+fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KiB", "MiB", "GiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+pub fn backups(list: &[BackupSummary], root: &str) {
+    if list.is_empty() {
+        println!("Nenhum backup em {root}.");
+        return;
+    }
+    let mut rows = table(&[
+        "ID",
+        "Criado em (UTC)",
+        "Itens",
+        "Tamanho",
+        "Ponto de restauração",
+    ]);
+    for backup in list {
+        rows.add_row(vec![
+            backup.id.to_string(),
+            backup.created_at.strftime("%Y-%m-%d %H:%M").to_string(),
+            backup.items.join(", "),
+            size(backup.total_bytes),
+            restore_point(&backup.restore_point),
+        ]);
+    }
+    println!("{rows}");
+    println!("Pasta: {root}");
+    println!("Restaurar: calango rollback <ID> --dry-run   (tire o --dry-run para aplicar)");
 }
 
 fn verification(check: &Verification) -> String {
@@ -353,8 +507,22 @@ fn verification(check: &Verification) -> String {
 
 fn record(op: &RecordOp) -> String {
     match op {
-        RecordOp::CreateDir { path } => format!("criar {path}"),
-        RecordOp::StateSnapshot { slot } => format!("gravar state.json no backup {slot}"),
+        RecordOp::CreateDir {
+            path,
+            private: true,
+        } => {
+            format!("criar {path} (só root/administradores)")
+        }
+        RecordOp::CreateDir { path, .. } => format!("criar {path} (usuários só leem)"),
+        RecordOp::EnsureNoLinks { path } => {
+            format!("recusar links simbólicos/junções dentro de {path}")
+        }
+        RecordOp::StateSnapshot { slot } => {
+            format!("registrar as versões atuais no manifesto do backup {slot}")
+        }
+        RecordOp::StagePackage { inf, dest } => {
+            format!("copiar a pasta do pacote de {inf} para {dest} (sem seguir links)")
+        }
         RecordOp::CommitBackup { slot } => {
             format!("gravar manifest.json (SHA-256 de cada arquivo) e publicar o backup {slot}")
         }

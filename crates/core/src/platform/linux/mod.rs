@@ -7,11 +7,13 @@
 
 mod compile;
 mod dkms;
+mod flatpak;
 pub mod fs;
 mod fwupd;
 mod lspci;
 mod modules;
 mod packages;
+mod snap;
 mod sysfs;
 mod system;
 mod ubuntu_drivers;
@@ -27,24 +29,30 @@ use tokio::task::JoinSet;
 pub use fs::FakeFs;
 pub use fs::{HostFs, RealFs};
 
-use crate::backup::{BackupContent, BackupManifest};
-use crate::error::Result;
+use crate::backup::{BackupContent, BackupDraft, BackupEntry, BackupManifest};
+use crate::error::{CoreError, Result};
 use crate::exec::{CommandRunner, CommandSpec, ExecError, ExitMeaning, Tool, ToolLocator};
 use crate::integrity::Verified;
 use crate::model::{
-    Capabilities, DriverOrigin, Inventory, KernelModule, Platform, ScanReport, ScanWarning,
-    UpdateTarget,
+    Capabilities, DriverOrigin, FlatpakInstallation, InstalledApp, Inventory, KernelModule,
+    PackageManagerKind, Platform, ScanReport, ScanWarning, UpdateTarget,
 };
 use crate::paths::SystemPaths;
-use crate::plan::{CommonAction, LinuxAction, PrivilegedAction, Step};
+use crate::plan::{
+    CommonAction, LinuxAction, PackageSpec, PrivilegedAction, Step, UserAction, UserPlan,
+};
 use crate::platform::{
-    BackendEnv, PlatformBackend, ProbeOutcome, ScanOptions, ScanOutcome, Simulation, UpdateSource,
-    compile_common, tool_statuses, warning, wrong_platform,
+    ActionNote, BackendEnv, PlatformBackend, ProbeOutcome, ScanOptions, ScanOutcome, Simulation,
+    StepOutput, UpdateSource, compile_common, create_dir_step, tool_statuses, warning,
+    wrong_platform,
 };
 use crate::progress::{OpContext, ProgressEvent};
-use crate::validate::{BackupSlotName, PackageName};
+use crate::validate::{
+    BackupSlotName, FirmwareVersion, FlatpakCommit, FlatpakRef, FwupdDeviceId, PACMAN_CACHE_DIR,
+    PackageName, PacmanCacheFile, SnapName, SnapRevision,
+};
 
-const TOOLS: [Tool; 14] = [
+const TOOLS: [Tool; 16] = [
     Tool::Lspci,
     Tool::Lsusb,
     Tool::Modinfo,
@@ -59,6 +67,8 @@ const TOOLS: [Tool; 14] = [
     Tool::Dkms,
     Tool::Pkexec,
     Tool::Sudo,
+    Tool::Snap,
+    Tool::Flatpak,
 ];
 
 #[derive(Debug)]
@@ -86,6 +96,41 @@ impl LinuxBackend {
 
     fn capabilities(&self) -> Capabilities {
         tool_statuses(&*self.locator, &TOOLS)
+    }
+
+    /// Arch: arquivo exato de cada versão no cache local (`<nome>-<versão>-<arch>.pkg.tar.*`).
+    fn pacman_cache_files(&self, specs: &[PackageSpec]) -> Result<Vec<PacmanCacheFile>> {
+        let cached = self
+            .fs
+            .list_dir(std::path::Path::new(PACMAN_CACHE_DIR))
+            .unwrap_or_default();
+        let mut files = Vec::new();
+        let mut missing = Vec::new();
+        for spec in specs {
+            let Some(version) = &spec.version else {
+                continue;
+            };
+            let prefix = format!("{}-{version}-", spec.name);
+            let found = cached.iter().find(|file| {
+                file.strip_prefix(&prefix).is_some_and(|rest| {
+                    !rest.contains('-')
+                        && (rest.ends_with(".pkg.tar.zst") || rest.ends_with(".pkg.tar.xz"))
+                })
+            });
+            match found {
+                Some(file) => files.push(PacmanCacheFile::from_str(&format!(
+                    "{PACMAN_CACHE_DIR}{file}"
+                ))?),
+                None => missing.push(format!("{} {version}", spec.name)),
+            }
+        }
+        if !missing.is_empty() {
+            return Err(CoreError::Unsupported(format!(
+                "não estão mais no cache do pacman ({PACMAN_CACHE_DIR}): {}",
+                missing.join(", ")
+            )));
+        }
+        Ok(files)
     }
 
     async fn run_text(&self, spec: &CommandSpec, ctx: &OpContext) -> Result<String> {
@@ -182,6 +227,61 @@ impl LinuxBackend {
             }
         }
         entries.into_iter().map(|e| e.module).collect()
+    }
+
+    async fn read_applications(
+        &self,
+        capabilities: &Capabilities,
+        inventory: &mut Inventory,
+        ctx: &OpContext,
+        warnings: &mut Vec<ScanWarning>,
+    ) {
+        if capabilities.has(Tool::Snap) {
+            match self.run_text(&snap::list_spec(), ctx).await {
+                Ok(text) => {
+                    inventory
+                        .applications
+                        .extend(
+                            snap::parse_table(&text)
+                                .into_iter()
+                                .map(|row| InstalledApp {
+                                    id: format!("snap:{}", row.name),
+                                    name: row.name,
+                                    version: Some(row.version),
+                                    revision: Some(row.revision),
+                                }),
+                        )
+                }
+                Err(err) => warnings.push(warning("snap", err.to_string())),
+            }
+        }
+        if capabilities.has(Tool::Flatpak) {
+            for (installation, scope) in [
+                (FlatpakInstallation::System, "system"),
+                (FlatpakInstallation::User, "user"),
+            ] {
+                match self.run_text(&flatpak::list_spec(installation), ctx).await {
+                    Ok(text) => {
+                        inventory
+                            .applications
+                            .extend(flatpak::parse_rows(&text).into_iter().map(|row| {
+                                InstalledApp {
+                                    id: format!("flatpak:{scope}:{}", row.flatpak_ref),
+                                    name: row
+                                        .flatpak_ref
+                                        .split('/')
+                                        .nth(1)
+                                        .unwrap_or(&row.flatpak_ref)
+                                        .to_owned(),
+                                    version: row.version,
+                                    revision: row.commit,
+                                }
+                            }))
+                    }
+                    Err(err) => warnings.push(warning("flatpak", err.to_string())),
+                }
+            }
+        }
     }
 
     async fn read_firmware(
@@ -328,9 +428,23 @@ impl PlatformBackend for LinuxBackend {
                 name: format!("pacotes ({manager})"),
             });
             match self.run_text(&packages::list_spec(manager), ctx).await {
-                Ok(text) => inventory.driver_packages = packages::parse_installed(manager, &text),
+                Ok(text) => {
+                    let (drivers, others) = packages::parse_all(manager, &text)
+                        .into_iter()
+                        .partition(|p| p.category.is_some());
+                    inventory.driver_packages = drivers;
+                    inventory.system_packages = others;
+                }
                 Err(err) => warnings.push(warning("pacotes", err.to_string())),
             }
+        }
+
+        if capabilities.has(Tool::Snap) || capabilities.has(Tool::Flatpak) {
+            ctx.emit(ProgressEvent::ScanPhase {
+                name: "aplicativos (snap/Flatpak)".into(),
+            });
+            self.read_applications(&capabilities, &mut inventory, ctx, &mut warnings)
+                .await;
         }
 
         warnings.sort_by(|a, b| a.origin.cmp(&b.origin));
@@ -343,21 +457,20 @@ impl PlatformBackend for LinuxBackend {
     }
 
     fn update_sources(&self) -> Vec<Arc<dyn UpdateSource>> {
+        let runner = || Arc::clone(&self.runner);
         vec![
-            Arc::new(packages::DistroPackagesSource {
-                runner: Arc::clone(&self.runner),
-            }),
-            Arc::new(fwupd::FwupdSource {
-                runner: Arc::clone(&self.runner),
-            }),
-            Arc::new(ubuntu_drivers::UbuntuDriversSource {
-                runner: Arc::clone(&self.runner),
-            }),
+            Arc::new(packages::DistroPackagesSource { runner: runner() }),
+            Arc::new(fwupd::FwupdSource { runner: runner() }),
+            Arc::new(ubuntu_drivers::UbuntuDriversSource { runner: runner() }),
+            Arc::new(packages::SystemPackagesSource { runner: runner() }),
+            Arc::new(snap::SnapSource { runner: runner() }),
+            Arc::new(flatpak::FlatpakSource { runner: runner() }),
         ]
     }
 
     /// Snapshot das versões atuais de **todos** os pacotes de driver/firmware/kernel (não só
-    /// dos alvos: dependências também mudam) e, se houver firmware na lista, do fwupd.
+    /// dos alvos: dependências também mudam), dos pacotes, snaps e Flatpaks do sistema que
+    /// são alvo e, se houver firmware na lista, do fwupd.
     fn plan_backup(
         &self,
         report: &ScanReport,
@@ -369,55 +482,85 @@ impl PlatformBackend for LinuxBackend {
             .distro
             .as_ref()
             .and_then(|d| d.package_manager);
-        let packages = report
+        let mut packages: Vec<PackageName> = report
             .inventory
             .driver_packages
             .iter()
             .filter_map(|p| PackageName::from_str(&p.name).ok())
             .collect();
+        let (mut snaps, mut flatpaks) = (Vec::new(), Vec::new());
+        for target in targets {
+            match target {
+                UpdateTarget::Package { name } => {
+                    if let Ok(name) = PackageName::from_str(name)
+                        && !packages.contains(&name)
+                    {
+                        packages.push(name);
+                    }
+                }
+                UpdateTarget::App { id } => {
+                    if let Some(name) = id.strip_prefix("snap:") {
+                        snaps.push(SnapName::from_str(name)?);
+                    } else if let Some(r) = id.strip_prefix("flatpak:system:") {
+                        flatpaks.push(FlatpakRef::from_str(r)?);
+                    }
+                }
+                UpdateTarget::Device(_) | UpdateTarget::Firmware { .. } => {}
+            }
+        }
         let firmware = targets
             .iter()
             .any(|t| matches!(t, UpdateTarget::Firmware { .. }));
         Ok(vec![
-            PrivilegedAction::Linux(LinuxAction::PrepareSecureStore),
             PrivilegedAction::Linux(LinuxAction::SnapshotState {
                 slot: slot.clone(),
                 manager,
                 packages,
                 firmware,
+                snaps,
+                flatpaks,
             }),
             PrivilegedAction::Common(CommonAction::CommitBackup { slot: slot.clone() }),
         ])
     }
 
-    /// Volta só o que mudou desde o backup (versão atual ≠ versão registrada).
+    /// Volta só o que mudou desde o backup. Pacotes: uma transação por gerenciador (no Arch,
+    /// pelos arquivos do cache local); firmware, snaps e Flatpaks: uma ação por item.
     fn plan_rollback(
         &self,
         report: &ScanReport,
         manifest: &Verified<BackupManifest>,
     ) -> Result<Vec<PrivilegedAction>> {
+        let current_version = |name: &str| {
+            report
+                .inventory
+                .driver_packages
+                .iter()
+                .chain(&report.inventory.system_packages)
+                .find(|p| p.name == name)
+                .map(|p| p.version.as_str())
+        };
+        let current_app = |id: &str| {
+            report
+                .inventory
+                .applications
+                .iter()
+                .find(|a| a.id == id)
+                .and_then(|a| a.revision.as_deref())
+        };
+        let mut packages: BTreeMap<PackageManagerKind, Vec<PackageSpec>> = BTreeMap::new();
         let mut actions = Vec::new();
         for entry in &manifest.get().entries {
             match &entry.content {
-                BackupContent::PackageVersions { manager, packages } => {
-                    let changed: Vec<_> = packages
-                        .iter()
-                        .filter(|backed| {
-                            let current = report
-                                .inventory
-                                .driver_packages
-                                .iter()
-                                .find(|p| p.name == backed.name.as_str())
-                                .map(|p| p.version.as_str());
-                            current != backed.version.as_ref().map(|v| v.as_str())
-                        })
-                        .cloned()
-                        .collect();
-                    if !changed.is_empty() {
-                        actions.push(PrivilegedAction::Linux(LinuxAction::RestorePackages {
-                            manager: *manager,
-                            packages: changed,
-                        }));
+                BackupContent::PackageVersions {
+                    manager,
+                    packages: backed,
+                } => {
+                    for spec in backed {
+                        let wanted = spec.version.as_ref().map(|v| v.as_str());
+                        if current_version(spec.name.as_str()) != wanted {
+                            packages.entry(*manager).or_default().push(spec.clone());
+                        }
                     }
                 }
                 BackupContent::FirmwareVersion { device_id, version } => {
@@ -434,18 +577,208 @@ impl PlatformBackend for LinuxBackend {
                         }));
                     }
                 }
+                BackupContent::SnapRevision { snap, revision, .. } => {
+                    if current_app(&format!("snap:{snap}")) != Some(revision.as_str()) {
+                        actions.push(PrivilegedAction::Linux(LinuxAction::SnapRevert {
+                            snap: snap.clone(),
+                            revision: revision.clone(),
+                        }));
+                    }
+                }
+                BackupContent::FlatpakCommit {
+                    flatpak_ref,
+                    commit,
+                } => {
+                    if current_app(&format!("flatpak:system:{flatpak_ref}"))
+                        != Some(commit.as_str())
+                    {
+                        actions.push(PrivilegedAction::Linux(LinuxAction::FlatpakRollback {
+                            flatpak_ref: flatpak_ref.clone(),
+                            commit: commit.clone(),
+                        }));
+                    }
+                }
                 BackupContent::ExportedDriver { .. } | BackupContent::KernelModules { .. } => {}
             }
         }
-        Ok(actions)
+        let mut package_actions = Vec::new();
+        for (manager, specs) in packages {
+            package_actions.push(match manager {
+                PackageManagerKind::Pacman => {
+                    PrivilegedAction::Linux(LinuxAction::RestoreFromPacmanCache {
+                        files: self.pacman_cache_files(&specs)?,
+                    })
+                }
+                manager => PrivilegedAction::Linux(LinuxAction::RestorePackages {
+                    manager,
+                    packages: specs,
+                }),
+            });
+        }
+        package_actions.extend(actions);
+        Ok(package_actions)
     }
 
     fn compile(&self, action: &PrivilegedAction) -> Result<Vec<Step>> {
         match action {
-            PrivilegedAction::Linux(linux) => compile::compile(linux, &self.paths),
+            PrivilegedAction::Linux(linux) => compile::compile(linux),
             PrivilegedAction::Common(common) => Ok(compile_common(common)),
             PrivilegedAction::Windows(_) => Err(wrong_platform(Platform::Linux, action)),
         }
+    }
+
+    /// `/var/lib/drivercalango` e `backups/` legíveis pelo usuário (lista de backups sem
+    /// root); `runs/` e o log de auditoria só para o root.
+    fn bootstrap(&self) -> Result<Vec<Step>> {
+        Ok(vec![
+            create_dir_step(&self.paths.root, false)?,
+            create_dir_step(&self.paths.backups, false)?,
+            create_dir_step(&self.paths.runs, true)?,
+            create_dir_step(&self.paths.audit, true)?,
+        ])
+    }
+
+    fn after_action(
+        &self,
+        action: &PrivilegedAction,
+        outputs: &[StepOutput],
+        draft: &mut BackupDraft,
+    ) -> Result<ActionNote> {
+        let PrivilegedAction::Linux(LinuxAction::SnapshotState {
+            manager,
+            packages,
+            snaps,
+            flatpaks,
+            ..
+        }) = action
+        else {
+            return Ok(ActionNote::default());
+        };
+        if let (Some(manager), Some(output)) = (manager, StepOutput::find(outputs, "pkg.snapshot"))
+        {
+            for spec in packages::parse_snapshot(*manager, &output.stdout_text()) {
+                if !packages.contains(&spec.name) {
+                    continue;
+                }
+                draft.entries.push(BackupEntry {
+                    target: UpdateTarget::Package {
+                        name: spec.name.to_string(),
+                    },
+                    content: BackupContent::PackageVersions {
+                        manager: *manager,
+                        packages: vec![spec],
+                    },
+                    files: Vec::new(),
+                });
+            }
+        }
+        if let Some(output) = StepOutput::find(outputs, fwupd::DEVICES_KEY)
+            && output.succeeded()
+        {
+            for device in fwupd::parse_devices(&output.stdout_text())? {
+                if !device.flags.iter().any(|f| f == "updatable") {
+                    continue;
+                }
+                let (Ok(device_id), Some(Ok(version))) = (
+                    FwupdDeviceId::from_str(&device.id),
+                    device.version.as_deref().map(FirmwareVersion::from_str),
+                ) else {
+                    continue;
+                };
+                draft.entries.push(BackupEntry {
+                    target: UpdateTarget::Firmware {
+                        device_id: device.id.clone(),
+                    },
+                    content: BackupContent::FirmwareVersion { device_id, version },
+                    files: Vec::new(),
+                });
+            }
+        }
+        if let Some(output) = StepOutput::find(outputs, snap::LIST_KEY) {
+            for row in snap::parse_table(&output.stdout_text()) {
+                let (Ok(snap), Ok(revision)) = (
+                    SnapName::from_str(&row.name),
+                    SnapRevision::from_str(&row.revision),
+                ) else {
+                    continue;
+                };
+                if snaps.contains(&snap) {
+                    draft.entries.push(BackupEntry {
+                        target: UpdateTarget::App {
+                            id: format!("snap:{snap}"),
+                        },
+                        content: BackupContent::SnapRevision {
+                            snap,
+                            revision,
+                            version: Some(row.version),
+                        },
+                        files: Vec::new(),
+                    });
+                }
+            }
+        }
+        if let Some(output) = StepOutput::find(outputs, flatpak::LIST_KEY) {
+            for row in flatpak::parse_rows(&output.stdout_text()) {
+                let (Ok(flatpak_ref), Some(Ok(commit))) = (
+                    FlatpakRef::from_str(&row.flatpak_ref),
+                    row.commit.as_deref().map(FlatpakCommit::from_str),
+                ) else {
+                    continue;
+                };
+                if flatpaks.contains(&flatpak_ref) {
+                    draft.entries.push(BackupEntry {
+                        target: UpdateTarget::App {
+                            id: format!("flatpak:system:{flatpak_ref}"),
+                        },
+                        content: BackupContent::FlatpakCommit {
+                            flatpak_ref,
+                            commit,
+                        },
+                        files: Vec::new(),
+                    });
+                }
+            }
+        }
+        Ok(ActionNote::default())
+    }
+
+    fn compile_user(&self, action: &UserAction) -> Result<Vec<Step>> {
+        match action {
+            UserAction::FlatpakUserUpdate {
+                flatpak_ref,
+                commit,
+            } => Ok(vec![Step::run(flatpak::update_spec(
+                FlatpakInstallation::User,
+                flatpak_ref,
+                commit.as_ref(),
+                format!("Atualizar o Flatpak do usuário {flatpak_ref}"),
+            ))]),
+            other => Err(CoreError::Unsupported(other.describe())),
+        }
+    }
+
+    /// Commits atuais dos Flatpaks do usuário que o plano vai atualizar.
+    async fn user_snapshot(&self, plan: &UserPlan, ctx: &OpContext) -> Result<serde_json::Value> {
+        let wanted: Vec<&str> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match &a.action {
+                UserAction::FlatpakUserUpdate { flatpak_ref, .. } => Some(flatpak_ref.as_str()),
+                _ => None,
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        let text = self
+            .run_text(&flatpak::list_spec(FlatpakInstallation::User), ctx)
+            .await?;
+        let rows: Vec<serde_json::Value> = flatpak::parse_rows(&text)
+            .into_iter()
+            .filter(|r| wanted.contains(&r.flatpak_ref.as_str()))
+            .map(|r| serde_json::json!({ "ref": r.flatpak_ref, "version": r.version, "commit": r.commit }))
+            .collect();
+        Ok(serde_json::json!({ "flatpak_user": rows }))
     }
 
     async fn simulate(

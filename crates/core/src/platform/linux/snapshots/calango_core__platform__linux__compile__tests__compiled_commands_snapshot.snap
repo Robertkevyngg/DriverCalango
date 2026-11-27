@@ -1,45 +1,24 @@
 ---
 source: crates/core/src/platform/linux/compile.rs
+assertion_line: 460
 expression: rendered
 ---
 [
   {
     "action": {
-      "op": "prepare-secure-store"
-    },
-    "steps": [
-      {
-        "kind": "record",
-        "spec": {
-          "path": "/var/lib/drivercalango",
-          "record": "create-dir"
-        }
-      },
-      {
-        "kind": "record",
-        "spec": {
-          "path": "/var/lib/drivercalango/backups",
-          "record": "create-dir"
-        }
-      },
-      {
-        "kind": "record",
-        "spec": {
-          "path": "/var/log/drivercalango",
-          "record": "create-dir"
-        }
-      }
-    ]
-  },
-  {
-    "action": {
       "firmware": true,
+      "flatpaks": [
+        "app/org.mozilla.firefox/x86_64/stable"
+      ],
       "manager": "apt",
       "op": "snapshot-state",
       "packages": [
         "linux-firmware"
       ],
-      "slot": "20261127T120000Z-0193a3f2"
+      "slot": "20261127T120000Z-0193a3f2",
+      "snaps": [
+        "firefox"
+      ]
     },
     "steps": [
       {
@@ -57,11 +36,110 @@ expression: rendered
         "run": "fwupdmgr get-devices --json --no-unreported-check"
       },
       {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "snap list"
+      },
+      {
+        "env": {
+          "FLATPAK_FANCY_OUTPUT": "0",
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "flatpak list --system --columns=ref,version,active:f"
+      },
+      {
         "kind": "record",
         "spec": {
           "record": "state-snapshot",
           "slot": "20261127T120000Z-0193a3f2"
         }
+      }
+    ]
+  },
+  {
+    "action": {
+      "files": [
+        "/var/cache/pacman/pkg/linux-6.11.5.arch1-1-x86_64.pkg.tar.zst"
+      ],
+      "op": "restore-from-pacman-cache"
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "pacman -U --noconfirm /var/cache/pacman/pkg/linux-6.11.5.arch1-1-x86_64.pkg.tar.zst"
+      }
+    ]
+  },
+  {
+    "action": {
+      "op": "snap-refresh",
+      "snaps": [
+        "firefox"
+      ]
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "snap refresh firefox"
+      }
+    ]
+  },
+  {
+    "action": {
+      "op": "snap-revert",
+      "revision": "4136",
+      "snap": "firefox"
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "snap revert firefox --revision=4136"
+      }
+    ]
+  },
+  {
+    "action": {
+      "commit": "abababababababababababababababababababababababababababababababab",
+      "flatpak_ref": "app/org.mozilla.firefox/x86_64/stable",
+      "op": "flatpak-update"
+    },
+    "steps": [
+      {
+        "env": {
+          "FLATPAK_FANCY_OUTPUT": "0",
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "flatpak update --system --noninteractive -y --commit=abababababababababababababababababababababababababababababababab app/org.mozilla.firefox/x86_64/stable"
+      }
+    ]
+  },
+  {
+    "action": {
+      "commit": "abababababababababababababababababababababababababababababababab",
+      "flatpak_ref": "app/org.mozilla.firefox/x86_64/stable",
+      "op": "flatpak-rollback"
+    },
+    "steps": [
+      {
+        "env": {
+          "FLATPAK_FANCY_OUTPUT": "0",
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "flatpak update --system --noninteractive -y --commit=abababababababababababababababababababababababababababababababab app/org.mozilla.firefox/x86_64/stable"
       }
     ]
   },

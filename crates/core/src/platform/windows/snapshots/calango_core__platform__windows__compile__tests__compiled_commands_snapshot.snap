@@ -1,63 +1,9 @@
 ---
 source: crates/core/src/platform/windows/compile.rs
+assertion_line: 364
 expression: rendered
 ---
 [
-  {
-    "action": {
-      "op": "prepare-secure-store"
-    },
-    "steps": [
-      {
-        "kind": "record",
-        "spec": {
-          "path": "C:\\ProgramData\\DriverCalango",
-          "record": "create-dir"
-        }
-      },
-      {
-        "kind": "record",
-        "spec": {
-          "path": "C:\\ProgramData\\DriverCalango\\backups",
-          "record": "create-dir"
-        }
-      },
-      {
-        "kind": "record",
-        "spec": {
-          "path": "C:\\ProgramData\\DriverCalango\\audit",
-          "record": "create-dir"
-        }
-      },
-      {
-        "kind": "record",
-        "spec": {
-          "path": "C:\\ProgramData\\DriverCalango\\runs",
-          "record": "create-dir"
-        }
-      },
-      {
-        "env": {},
-        "exit_codes": [
-          [
-            0,
-            "success"
-          ]
-        ],
-        "run": "icacls.exe C:\\ProgramData\\DriverCalango /setowner *S-1-5-32-544 /T /C /Q"
-      },
-      {
-        "env": {},
-        "exit_codes": [
-          [
-            0,
-            "success"
-          ]
-        ],
-        "run": "icacls.exe C:\\ProgramData\\DriverCalango /inheritance:r /grant:r *S-1-5-32-544:(OI)(CI)F *S-1-5-18:(OI)(CI)F *S-1-5-32-545:(OI)(CI)RX /T /C /Q"
-      }
-    ]
-  },
   {
     "action": {
       "label": "DriverCalango: antes de 1 alteração",
@@ -80,6 +26,7 @@ expression: rendered
   },
   {
     "action": {
+      "device": "PCI\\VEN_10DE&DEV_2520&SUBSYS_0A1C1028\\4&1A2B3C4D&0&0008",
       "op": "export-driver",
       "published_name": "oem42.inf",
       "slot": "20261127T120000Z-0193a3f2"
@@ -89,6 +36,7 @@ expression: rendered
         "kind": "record",
         "spec": {
           "path": "C:\\ProgramData\\DriverCalango\\backups\\.staging\\20261127T120000Z-0193a3f2\\drivers\\oem42.inf",
+          "private": false,
           "record": "create-dir"
         }
       },
@@ -117,18 +65,26 @@ expression: rendered
     },
     "steps": [
       {
+        "kind": "record",
+        "spec": {
+          "dest": "C:\\ProgramData\\DriverCalango\\runs\\packages\\e99270c4fa9f6ea7",
+          "inf": "C:\\Drivers\\Intel\\Netwtw10.inf",
+          "record": "stage-package"
+        }
+      },
+      {
         "kind": "verify",
         "spec": {
           "check": "sha256",
           "expected": "e99270c4fa9f6ea70486c8a763d7519b57ce1a4a9a0c6e0ca3bec74a82e38c24",
-          "path": "C:\\Drivers\\Intel\\Netwtw10.inf"
+          "path": "C:\\ProgramData\\DriverCalango\\runs\\packages\\e99270c4fa9f6ea7\\Netwtw10.inf"
         }
       },
       {
         "kind": "verify",
         "spec": {
           "check": "driver-package-signature",
-          "inf": "C:\\Drivers\\Intel\\Netwtw10.inf",
+          "inf": "C:\\ProgramData\\DriverCalango\\runs\\packages\\e99270c4fa9f6ea7\\Netwtw10.inf",
           "policy": "require-whql"
         }
       }
@@ -146,7 +102,7 @@ expression: rendered
         "spec": {
           "check": "sha256",
           "expected": "e99270c4fa9f6ea70486c8a763d7519b57ce1a4a9a0c6e0ca3bec74a82e38c24",
-          "path": "C:\\Drivers\\Intel\\Netwtw10.inf"
+          "path": "C:\\ProgramData\\DriverCalango\\runs\\packages\\e99270c4fa9f6ea7\\Netwtw10.inf"
         }
       },
       {
@@ -161,7 +117,7 @@ expression: rendered
             "success-reboot-required"
           ]
         ],
-        "run": "pnputil.exe /add-driver C:\\Drivers\\Intel\\Netwtw10.inf /install"
+        "run": "pnputil.exe /add-driver C:\\ProgramData\\DriverCalango\\runs\\packages\\e99270c4fa9f6ea7\\Netwtw10.inf /install"
       }
     ]
   },

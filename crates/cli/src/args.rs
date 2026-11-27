@@ -1,5 +1,7 @@
 //! Definição da linha de comando.
 
+use std::path::PathBuf;
+
 use clap::{ArgAction, ArgGroup, Args, Parser, Subcommand, ValueEnum};
 
 use calango_core::model::SourceKind;
@@ -8,11 +10,13 @@ use calango_core::model::SourceKind;
 #[command(
     name = "calango",
     version,
-    about = "DriverCalango: detecção, backup e atualização de drivers e firmware",
-    long_about = "DriverCalango: detecção, backup e atualização de drivers e firmware por canais \
-                  oficiais (Windows Update, LVFS/fwupd, repositórios da distro).\n\n\
-                  O scan roda sem privilégios. Nesta versão (Etapa 2) as alterações só podem ser \
-                  simuladas com --dry-run, que mostra exatamente os comandos que seriam executados."
+    about = "DriverCalango: detecção, backup e atualização de drivers, firmware e aplicativos",
+    long_about = "DriverCalango: detecção, backup e atualização de drivers, firmware e aplicativos \
+                  por canais oficiais (Windows Update, LVFS/fwupd, repositórios da distro, winget, \
+                  Snap, Flatpak).\n\n\
+                  O scan roda sem privilégios. Toda alteração faz backup antes, pede elevação uma \
+                  única vez (UAC, pkexec ou sudo) e pode ser simulada com --dry-run, que mostra \
+                  exatamente os comandos que seriam executados."
 )]
 pub struct Cli {
     /// Saída em JSON no stdout (para scripts).
@@ -35,14 +39,20 @@ pub struct Cli {
 pub enum Command {
     /// Inventário de dispositivos, drivers, módulos e firmware (sem privilégios).
     Scan(ScanArgs),
-    /// Lista as atualizações disponíveis nas fontes oficiais.
+    /// Lista as atualizações disponíveis: drivers, firmware e aplicativos.
     Updates(UpdatesArgs),
-    /// Planeja backup + atualização e mostra exatamente o que seria feito (--dry-run).
+    /// Backup + atualização (simule antes com --dry-run).
     Update(UpdateArgs),
-    /// Planeja só o backup e mostra exatamente o que seria feito (--dry-run).
+    /// Backup dos drivers/pacotes atuais, sem atualizar nada.
     Backup(BackupArgs),
+    /// Lista os backups (ou confere os SHA-256 de um deles).
+    Backups(BackupsArgs),
+    /// Volta ao estado de um backup (fazendo antes um backup do estado atual).
+    Rollback(RollbackArgs),
     /// Ferramentas disponíveis, privilégios e pastas usadas.
     Doctor,
+    /// Procura uma versão nova do DriverCalango e a instala (assinatura conferida).
+    SelfUpdate(SelfUpdateArgs),
 }
 
 #[derive(Debug, Args)]
@@ -64,18 +74,34 @@ pub struct ScanArgs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum SourceArg {
     WindowsUpdate,
+    /// Pasta local de pacotes .inf (exige --inf-dir).
+    LocalInf,
     Fwupd,
+    /// Pacotes de driver/firmware/kernel da distro.
     Packages,
     UbuntuDrivers,
+    /// Demais pacotes da distro (aplicativos e bibliotecas).
+    System,
+    Snap,
+    Flatpak,
+    Winget,
+    /// Ferramenta oficial de drivers do fabricante da GPU (exige --vendor-tools).
+    Vendor,
 }
 
 impl From<SourceArg> for SourceKind {
     fn from(value: SourceArg) -> Self {
         match value {
             SourceArg::WindowsUpdate => Self::WindowsUpdate,
+            SourceArg::LocalInf => Self::LocalInfRepository,
             SourceArg::Fwupd => Self::Fwupd,
             SourceArg::Packages => Self::DistroPackages,
             SourceArg::UbuntuDrivers => Self::UbuntuDrivers,
+            SourceArg::System => Self::SystemPackages,
+            SourceArg::Snap => Self::Snap,
+            SourceArg::Flatpak => Self::Flatpak,
+            SourceArg::Winget => Self::Winget,
+            SourceArg::Vendor => Self::VendorTools,
         }
     }
 }
@@ -86,9 +112,23 @@ pub struct SourceArgs {
     #[arg(long = "source", value_enum, value_name = "FONTE")]
     pub sources: Vec<SourceArg>,
 
+    /// Só drivers e firmware (deixa os aplicativos de fora).
+    #[arg(long)]
+    pub drivers_only: bool,
+
     /// Windows: consultar o Windows Update da Microsoft mesmo com WSUS/política corporativa.
     #[arg(long)]
     pub windows_update_direct: bool,
+
+    /// Windows: pasta com pacotes de driver (.inf) baixados do site do fabricante. Só pacotes
+    /// com assinatura WHQL/atestação da Microsoft são instalados.
+    #[arg(long, value_name = "PASTA")]
+    pub inf_dir: Option<PathBuf>,
+
+    /// Windows: oferecer a ferramenta oficial de drivers do fabricante da GPU (NVIDIA/Intel),
+    /// instalada pelo winget depois de conferir o pacote no repositório.
+    #[arg(long)]
+    pub vendor_tools: bool,
 }
 
 #[derive(Debug, Args)]
@@ -98,23 +138,33 @@ pub struct UpdatesArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// Mostra exatamente o que seria feito, sem alterar nada.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Aplica sem perguntar (obrigatório fora de um terminal).
+    #[arg(short = 'y', long)]
+    pub yes: bool,
+}
+
+#[derive(Debug, Args)]
 #[command(group(ArgGroup::new("selection").required(true).multiple(true).args(["all", "candidate", "target"])))]
 pub struct UpdateArgs {
     /// Todas as atualizações, exceto as de risco alto (firmware de sistema).
     #[arg(long)]
     pub all: bool,
 
-    /// Id de `calango updates` (pode repetir), ex.: `pkg:linux-firmware`.
+    /// Id de `calango updates` (pode repetir), ex.: `pkg:linux-firmware`, `winget:Git.Git`.
     #[arg(long = "candidate", value_name = "ID")]
     pub candidate: Vec<String>,
 
-    /// Dispositivo (id do scan), id de firmware ou nome de pacote (pode repetir).
+    /// Dispositivo (id do scan), id de firmware, nome de pacote ou app (pode repetir).
     #[arg(long = "target", value_name = "ALVO")]
     pub target: Vec<String>,
 
-    /// Mostra exatamente o que seria feito, sem alterar nada.
-    #[arg(long)]
-    pub dry_run: bool,
+    #[command(flatten)]
+    pub apply: ApplyArgs,
 
     /// Windows: seguir mesmo se o Windows não criar um ponto de restauração novo.
     #[arg(long)]
@@ -135,9 +185,35 @@ pub struct BackupArgs {
     #[arg(long = "target", value_name = "ALVO")]
     pub target: Vec<String>,
 
-    /// Mostra exatamente o que seria feito, sem alterar nada.
+    #[command(flatten)]
+    pub apply: ApplyArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct BackupsArgs {
+    /// Recalcula o SHA-256 de todos os arquivos deste backup.
+    #[arg(long, value_name = "ID")]
+    pub verify: Option<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct RollbackArgs {
+    /// Id do backup (veja `calango backups`).
+    pub backup: String,
+
+    #[command(flatten)]
+    pub apply: ApplyArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct SelfUpdateArgs {
+    /// Só verifica se há versão nova.
     #[arg(long)]
-    pub dry_run: bool,
+    pub check: bool,
+
+    /// Instala sem perguntar.
+    #[arg(short = 'y', long)]
+    pub yes: bool,
 }
 
 #[cfg(test)]
@@ -157,5 +233,14 @@ mod tests {
         let cli =
             Cli::try_parse_from(["calango", "update", "--all", "--dry-run", "--json"]).unwrap();
         assert!(cli.json);
+        let cli = Cli::try_parse_from(["calango", "rollback", "20261127T120000Z-0193a3f2", "-y"])
+            .unwrap();
+        assert!(matches!(
+            cli.command,
+            Command::Rollback(RollbackArgs {
+                apply: ApplyArgs { yes: true, .. },
+                ..
+            })
+        ));
     }
 }

@@ -1,0 +1,337 @@
+//! Fonte "pasta local de drivers": pacotes `.inf` que o usuário baixou do site oficial do
+//! fabricante. O DriverCalango lê os `.inf` (sem executar nada), casa os Hardware IDs com os
+//! dispositivos e oferece os pacotes mais novos que o driver instalado.
+//!
+//! Na instalação, o worker copia a pasta do pacote para a pasta protegida e verifica **a
+//! cópia**: SHA-256 do `.inf` (o mesmo da busca) e assinatura WHQL/atestação da Microsoft no
+//! catálogo `.cat` — só então o `pnputil` instala, a partir da cópia.
+
+use std::cmp::Ordering;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+
+use async_trait::async_trait;
+
+use crate::error::{CoreError, Result};
+use crate::fsutil;
+use crate::inf::{self, InfArch};
+use crate::model::{
+    Device, DeviceStatus, RebootRequirement, RiskLevel, ScanReport, SourceKind, SourceLocator,
+    UpdateCandidate, UpdateKind, UpdateTarget,
+};
+use crate::plan::{PrivilegedAction, SignaturePolicy, WindowsAction};
+use crate::platform::{Availability, PlannedInstall, SourceOutcome, TrustModel, UpdateSource};
+use crate::progress::OpContext;
+use crate::validate::{SafePath, Sha256Digest};
+
+const MAX_DEPTH: usize = 8;
+const MAX_INFS: usize = 5_000;
+const MAX_INF_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Um `.inf` lido da pasta.
+#[derive(Debug, Clone)]
+pub(super) struct LocalPackage {
+    pub path: PathBuf,
+    pub sha256: Sha256Digest,
+    pub provider: Option<String>,
+    pub version: Option<String>,
+    pub date: Option<jiff::civil::Date>,
+    pub models: Vec<inf::InfModel>,
+}
+
+/// Percorre a pasta (sem seguir links) e lê os `.inf` que declaram catálogo (pacote assinado).
+pub(super) fn read_folder(root: &Path, arch: InfArch) -> Result<(Vec<LocalPackage>, Vec<String>)> {
+    let mut packages = Vec::new();
+    let mut problems = Vec::new();
+    let mut pending = vec![(root.to_path_buf(), 0_usize)];
+    let mut seen = 0;
+    while let Some((dir, depth)) = pending.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) => {
+                problems.push(format!("{}: {err}", dir.display()));
+                continue;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if fsutil::is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                if depth < MAX_DEPTH {
+                    pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            let is_inf = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("inf"));
+            if !is_inf {
+                continue;
+            }
+            seen += 1;
+            if seen > MAX_INFS {
+                problems.push(format!(
+                    "mais de {MAX_INFS} arquivos .inf; o resto foi ignorado"
+                ));
+                return Ok((packages, problems));
+            }
+            let data = match fsutil::read_limited(&path, MAX_INF_BYTES) {
+                Ok(data) => data,
+                Err(err) => {
+                    problems.push(err.to_string());
+                    continue;
+                }
+            };
+            let parsed = inf::parse(&data);
+            if parsed.catalog_file(arch).is_none() {
+                continue; // sem catálogo = sem assinatura: nunca oferecido
+            }
+            let models = parsed.models(arch);
+            if models.is_empty() {
+                continue;
+            }
+            let driver_ver = parsed.driver_ver();
+            packages.push(LocalPackage {
+                sha256: Sha256Digest::of(&data),
+                provider: parsed.provider(),
+                version: driver_ver.as_ref().and_then(|d| d.version.clone()),
+                date: driver_ver.and_then(|d| d.date),
+                models,
+                path,
+            });
+        }
+    }
+    packages.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok((packages, problems))
+}
+
+/// O pacote se aplica ao dispositivo? (Hardware IDs e Compatible IDs, sem diferenciar
+/// maiúsculas.) Devolve a descrição do modelo que casou.
+fn matching_model<'a>(package: &'a LocalPackage, device: &Device) -> Option<&'a inf::InfModel> {
+    package.models.iter().find(|model| {
+        model.hardware_ids.iter().any(|id| {
+            device
+                .hardware_ids
+                .iter()
+                .chain(&device.compatible_ids)
+                .any(|own| own.eq_ignore_ascii_case(id))
+        })
+    })
+}
+
+/// Mais novo que o instalado? Sem driver instalado (código 28), qualquer pacote serve.
+fn is_newer(package: &LocalPackage, device: &Device) -> bool {
+    let current = device.driver.as_ref().and_then(|d| d.version.as_deref());
+    match (current, package.version.as_deref()) {
+        (_, None) => false,
+        (None, Some(_)) => device.status == DeviceStatus::NoDriver || device.driver.is_none(),
+        (Some(current), Some(candidate)) => {
+            inf::compare_driver_versions(candidate, current) == Some(Ordering::Greater)
+        }
+    }
+}
+
+pub(super) fn candidates(report: &ScanReport, packages: &[LocalPackage]) -> Vec<UpdateCandidate> {
+    let mut out = Vec::new();
+    for device in &report.inventory.devices {
+        // Melhor pacote = versão mais alta entre os que se aplicam.
+        let best = packages
+            .iter()
+            .filter_map(|p| matching_model(p, device).map(|m| (p, m)))
+            .filter(|(p, _)| is_newer(p, device))
+            .max_by(|(a, _), (b, _)| {
+                let (a, b) = (
+                    a.version.as_deref().unwrap_or("0"),
+                    b.version.as_deref().unwrap_or("0"),
+                );
+                inf::compare_driver_versions(a, b).unwrap_or(Ordering::Equal)
+            });
+        let Some((package, model)) = best else {
+            continue;
+        };
+        let hex = package.sha256.to_string();
+        let provider = package
+            .provider
+            .clone()
+            .unwrap_or_else(|| "fabricante".into());
+        out.push(UpdateCandidate {
+            id: format!("inf:{}@{}", &hex[..16], device.id.0),
+            kind: UpdateKind::Driver,
+            target: UpdateTarget::Device(device.id.clone()),
+            title: format!("{} ({provider}, pasta local)", model.description),
+            current_version: device.driver.as_ref().and_then(|d| d.version.clone()),
+            available_version: package.version.clone(),
+            release_date: package.date,
+            download_size: None,
+            reboot: RebootRequirement::Possible,
+            risk: RiskLevel::Medium,
+            urgency: None,
+            description: Some(format!("{}", package.path.display())),
+            locator: SourceLocator::LocalInfRepository {
+                inf_path: package.path.clone(),
+                inf_sha256: hex,
+            },
+        });
+    }
+    out
+}
+
+#[derive(Debug)]
+pub(super) struct LocalInfSource {
+    pub folder: PathBuf,
+}
+
+#[async_trait]
+impl UpdateSource for LocalInfSource {
+    fn kind(&self) -> SourceKind {
+        SourceKind::LocalInfRepository
+    }
+
+    fn trust(&self) -> TrustModel {
+        TrustModel::VerifiedByCalango
+    }
+
+    fn availability(&self, _report: &ScanReport) -> Availability {
+        if self.folder.is_dir() {
+            Availability::Ready
+        } else {
+            Availability::Unavailable {
+                reason: format!("a pasta {} não existe", self.folder.display()),
+            }
+        }
+    }
+
+    async fn find_updates(&self, report: &ScanReport, _ctx: &OpContext) -> Result<SourceOutcome> {
+        let folder = self.folder.clone();
+        let arch = InfArch::from_arch(&report.system.arch);
+        let (packages, problems) = tokio::task::spawn_blocking(move || read_folder(&folder, arch))
+            .await
+            .map_err(|e| CoreError::Unsupported(format!("leitura da pasta interrompida: {e}")))??;
+        Ok(SourceOutcome {
+            candidates: candidates(report, &packages),
+            warnings: problems
+                .into_iter()
+                .map(|p| crate::platform::warning("pasta local", p))
+                .collect(),
+        })
+    }
+
+    /// Por pacote: verificar (fase Verify, aborta o plano se falhar) e instalar (Apply).
+    fn plan_install(&self, candidates: &[UpdateCandidate]) -> Result<Vec<PlannedInstall>> {
+        let mut by_inf: Vec<(SafePath, Sha256Digest, Vec<usize>)> = Vec::new();
+        for (index, candidate) in candidates.iter().enumerate() {
+            let SourceLocator::LocalInfRepository {
+                inf_path,
+                inf_sha256,
+            } = &candidate.locator
+            else {
+                continue;
+            };
+            let path = SafePath::try_from(inf_path.to_string_lossy().into_owned())?;
+            let digest = Sha256Digest::from_str(inf_sha256)?;
+            match by_inf
+                .iter_mut()
+                .find(|(p, d, _)| p == &path && d == &digest)
+            {
+                Some((_, _, indices)) => indices.push(index),
+                None => by_inf.push((path, digest, vec![index])),
+            }
+        }
+        let mut planned = Vec::new();
+        for (inf, inf_sha256, indices) in by_inf {
+            planned.push(PlannedInstall::elevated(
+                PrivilegedAction::Windows(WindowsAction::VerifyDriverPackage {
+                    inf: inf.clone(),
+                    inf_sha256,
+                    // Drivers de kernel no Windows 10/11 precisam da assinatura da Microsoft
+                    // (WHQL ou atestação): mesmo assinante nos dois casos.
+                    policy: SignaturePolicy::RequireWhql,
+                }),
+                indices.clone(),
+            ));
+            planned.push(PlannedInstall::elevated(
+                PrivilegedAction::Windows(WindowsAction::InstallDriverPackage { inf, inf_sha256 }),
+                indices,
+            ));
+        }
+        Ok(planned)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Bus, DeviceClass, DeviceId, DriverInfo, DriverOrigin};
+
+    const INF: &str = "[Version]\nSignature=\"$WINDOWS NT$\"\nClass=Net\nProvider=%Mfg%\n\
+CatalogFile=net.cat\nDriverVer=05/14/2024,23.60.0.10\n\
+[Manufacturer]\n%Mfg%=Models,NTamd64\n[Models.NTamd64]\n%Desc%=Inst,PCI\\VEN_8086&DEV_A0F0\n\
+[Strings]\nMfg=\"Intel\"\nDesc=\"Wi-Fi AX201\"\n";
+
+    fn device(version: Option<&str>) -> Device {
+        Device {
+            id: DeviceId(r"PCI\VEN_8086&DEV_A0F0&SUBSYS_00748086\3&11583659&0&A3".into()),
+            name: "Wi-Fi".into(),
+            class: DeviceClass::Wireless,
+            bus: Bus::Pci,
+            vendor: None,
+            product: None,
+            hardware_ids: vec![
+                r"PCI\VEN_8086&DEV_A0F0&SUBSYS_00748086".into(),
+                r"PCI\VEN_8086&DEV_A0F0".into(),
+            ],
+            compatible_ids: Vec::new(),
+            status: DeviceStatus::Ok,
+            driver: Some(DriverInfo {
+                name: "Netwtw10".into(),
+                module: None,
+                provider: Some("Intel".into()),
+                version: version.map(str::to_owned),
+                date: None,
+                inf_name: Some("oem12.inf".into()),
+                signer: None,
+                origin: DriverOrigin::WindowsOem,
+                package: None,
+            }),
+        }
+    }
+
+    #[test]
+    fn offers_only_newer_signed_packages_that_match_the_hardware() {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::create_dir_all(tmp.path().join("intel")).unwrap();
+        fs::write(tmp.path().join("intel").join("net.inf"), INF).unwrap();
+        // Sem CatalogFile: ignorado.
+        fs::write(
+            tmp.path().join("unsigned.inf"),
+            INF.replace("CatalogFile=net.cat\n", ""),
+        )
+        .unwrap();
+        let (packages, problems) = read_folder(tmp.path(), InfArch::Amd64).unwrap();
+        assert!(problems.is_empty());
+        assert_eq!(packages.len(), 1);
+
+        let older = device(Some("22.200.0.6"));
+        let newer = device(Some("23.80.0.1"));
+        assert!(is_newer(&packages[0], &older));
+        assert!(!is_newer(&packages[0], &newer));
+        assert!(matching_model(&packages[0], &older).is_some());
+
+        let source = LocalInfSource {
+            folder: tmp.path().into(),
+        };
+        let mut report = crate::platform::windows::tests::empty_report();
+        report.inventory.devices = vec![older];
+        let found = candidates(&report, &packages);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].available_version.as_deref(), Some("23.60.0.10"));
+        let planned = source.plan_install(&found).unwrap();
+        assert_eq!(planned.len(), 2, "verificar + instalar");
+    }
+}

@@ -1,23 +1,35 @@
 //! Implementação dos subcomandos.
 
 use std::fmt;
+use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
+use std::str::FromStr;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
 use serde_json::json;
 
 use calango_core::audit::{AuditSink, JsonlAuditSink};
-use calango_core::engine::{Engine, EngineConfig, PlanPreview, Selection};
-use calango_core::exec::{
-    AuditingRunner, CommandRunner, DryRunRunner, ProcessRunner, SystemToolLocator, ToolLocator,
+use calango_core::backup::{BackupId, BackupStore, FsBackupStore};
+use calango_core::engine::{
+    Engine, EngineConfig, PlanPreview, Selection, SelectionOutcome, UpdateOutcome, UpdatePlan,
+    UpdatePreview,
 };
-use calango_core::model::{DriverOrigin, ScanReport, UpdateTarget};
+use calango_core::exec::{
+    AuditingRunner, CommandRunner, DryRunRunner, Elevator, ElevatorOptions, ProcessRunner,
+    SystemToolLocator, ToolLocator, native_elevator,
+};
+use calango_core::model::{DriverOrigin, ScanReport, SourceKind, UpdateTarget};
 use calango_core::paths::{SystemPaths, UserPaths};
+use calango_core::plan::{ExecutionReport, PlanOutcome};
 use calango_core::platform::windows::WindowsUpdateOptions;
-use calango_core::platform::{BackendEnv, ScanOptions, native_backend};
+use calango_core::platform::{BackendEnv, ScanOptions, SourceOptions, native_backend};
 use calango_core::progress::OpContext;
+use calango_core::validate::BackupSlotName;
 
-use crate::args::{BackupArgs, ScanArgs, SourceArgs, UpdateArgs, UpdatesArgs};
+use crate::args::{
+    ApplyArgs, BackupArgs, BackupsArgs, RollbackArgs, ScanArgs, SourceArgs, UpdateArgs, UpdatesArgs,
+};
 use crate::render;
 
 /// Erro de uso (vira exit code 2, como os erros do clap).
@@ -32,6 +44,28 @@ impl fmt::Display for UsageError {
 
 impl std::error::Error for UsageError {}
 
+/// Como um comando terminou (o `main` transforma em exit code).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    Success,
+    /// Algumas ações falharam (exit code 3).
+    Partial,
+    /// Cancelado (exit code 4).
+    Cancelled,
+}
+
+impl Outcome {
+    fn of(reports: &[&ExecutionReport]) -> Self {
+        if reports.iter().any(|r| r.outcome == PlanOutcome::Cancelled) {
+            Self::Cancelled
+        } else if reports.iter().all(|r| r.outcome == PlanOutcome::Completed) {
+            Self::Success
+        } else {
+            Self::Partial
+        }
+    }
+}
+
 pub struct Session {
     pub json: bool,
     pub ctx: OpContext,
@@ -39,29 +73,42 @@ pub struct Session {
 }
 
 impl Session {
-    /// Runner real → auditoria → dry-run. Na Etapa 2 o `DryRunRunner` fica sempre por fora:
-    /// nenhum comando com efeito colateral consegue rodar, nem por engano.
+    fn audit_sink(&self) -> Option<Arc<dyn AuditSink>> {
+        self.user_paths
+            .as_ref()
+            .map(|p| Arc::new(JsonlAuditSink::new(&p.audit)) as Arc<dyn AuditSink>)
+    }
+
+    /// Runner real com auditoria — **só** para o que roda sem elevação de propósito: o
+    /// PowerShell que pede o UAC e os apps por usuário (winget, Flatpak do usuário).
+    fn real_runner(&self, locator: &Arc<dyn ToolLocator>) -> Arc<dyn CommandRunner> {
+        let runner: Arc<dyn CommandRunner> = Arc::new(ProcessRunner::new(Arc::clone(locator)));
+        match self.audit_sink() {
+            Some(sink) => Arc::new(AuditingRunner::new(runner, sink)),
+            None => runner,
+        }
+    }
+
+    /// Engine cujo runner fica atrás do `DryRunRunner`: scan, busca, planos e preview nunca
+    /// executam nada que altere o sistema. A aplicação passa pelo worker elevado.
     fn engine(
         &self,
         sources: Option<&SourceArgs>,
         allow_without_restore_point: bool,
     ) -> Result<Engine> {
         let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
-        let mut runner: Arc<dyn CommandRunner> = Arc::new(ProcessRunner::new(Arc::clone(&locator)));
-        let audit: Option<Arc<dyn AuditSink>> = self
-            .user_paths
-            .as_ref()
-            .map(|p| Arc::new(JsonlAuditSink::new(&p.audit)) as Arc<dyn AuditSink>);
-        if let Some(sink) = &audit {
-            runner = Arc::new(AuditingRunner::new(runner, Arc::clone(sink)));
-        }
-        let runner: Arc<dyn CommandRunner> = Arc::new(DryRunRunner::new(runner));
+        let runner: Arc<dyn CommandRunner> =
+            Arc::new(DryRunRunner::new(self.real_runner(&locator)));
         let backend = native_backend(BackendEnv {
             runner,
             locator,
             system_paths: SystemPaths::native(),
             windows_update: WindowsUpdateOptions {
                 query_microsoft_directly: sources.is_some_and(|s| s.windows_update_direct),
+            },
+            sources: SourceOptions {
+                local_inf_dir: sources.and_then(|s| s.inf_dir.clone()),
+                vendor_tools: sources.is_some_and(|s| s.vendor_tools),
             },
         })?;
         let engine = Engine::new(
@@ -71,10 +118,32 @@ impl Session {
                 ..EngineConfig::default()
             },
         );
-        Ok(match audit {
+        Ok(match self.audit_sink() {
             Some(sink) => engine.with_audit(sink),
             None => engine,
         })
+    }
+
+    fn data_dir(&self) -> PathBuf {
+        self.user_paths
+            .as_ref()
+            .map_or_else(std::env::temp_dir, |p| p.data.clone())
+    }
+
+    fn elevator(&self, report: &ScanReport) -> Result<Arc<dyn Elevator>> {
+        let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
+        let exe = std::env::current_exe().context("não foi possível localizar o executável")?;
+        Ok(native_elevator(
+            ElevatorOptions {
+                exe,
+                prefer_graphical: false,
+                plan_dir: self.data_dir().join("plans"),
+                runner: self.real_runner(&locator),
+            },
+            &*locator,
+            report.system.elevated,
+            &SystemPaths::native(),
+        )?)
     }
 
     fn print_json(value: &impl serde::Serialize) -> Result<()> {
@@ -98,7 +167,38 @@ impl Session {
         }
     }
 
-    pub async fn scan(&self, args: &ScanArgs) -> Result<()> {
+    /// Pergunta antes de alterar o sistema. Sem terminal, só com `--yes`.
+    fn confirm(&self, apply: &ApplyArgs) -> Result<bool> {
+        if apply.yes {
+            return Ok(true);
+        }
+        if self.json || !std::io::stdin().is_terminal() {
+            return Err(UsageError(
+                "sem terminal interativo nada é aplicado sem confirmação: use --yes (ou --dry-run)"
+                    .into(),
+            )
+            .into());
+        }
+        eprint!("\nAplicar estas alterações? [s/N] ");
+        std::io::stderr().flush().ok();
+        let mut answer = String::new();
+        std::io::stdin().lock().read_line(&mut answer)?;
+        Ok(matches!(
+            answer.trim().to_lowercase().as_str(),
+            "s" | "sim" | "y" | "yes"
+        ))
+    }
+
+    async fn scan_for_plan(&self, engine: &Engine) -> Result<ScanReport> {
+        let report = engine
+            .scan(&ScanOptions::default(), &self.ctx)
+            .await
+            .context("falha no scan")?;
+        self.save_report(&report);
+        Ok(report)
+    }
+
+    pub async fn scan(&self, args: &ScanArgs) -> Result<Outcome> {
         let engine = self.engine(None, false)?;
         let options = ScanOptions {
             include_usb: !args.no_usb,
@@ -113,39 +213,51 @@ impl Session {
             .context("falha no scan")?;
         self.save_report(&report);
         if self.json {
-            Self::print_json(&report)
+            Self::print_json(&report)?;
         } else {
             render::scan(&report);
-            Ok(())
         }
+        Ok(Outcome::Success)
     }
 
-    pub async fn updates(&self, args: &UpdatesArgs) -> Result<()> {
+    fn only_sources(args: &SourceArgs) -> Vec<SourceKind> {
+        let mut only: Vec<SourceKind> = args.sources.iter().map(|&s| s.into()).collect();
+        if args.drivers_only {
+            if only.is_empty() {
+                only = [
+                    SourceKind::WindowsUpdate,
+                    SourceKind::LocalInfRepository,
+                    SourceKind::Fwupd,
+                    SourceKind::DistroPackages,
+                    SourceKind::UbuntuDrivers,
+                ]
+                .into();
+            }
+            only.retain(|k| !k.is_app_source());
+        }
+        only
+    }
+
+    pub async fn updates(&self, args: &UpdatesArgs) -> Result<Outcome> {
         let engine = self.engine(Some(&args.sources), false)?;
-        let report = engine
-            .scan(&ScanOptions::default(), &self.ctx)
-            .await
-            .context("falha no scan")?;
-        self.save_report(&report);
-        let only: Vec<_> = args.sources.sources.iter().map(|&s| s.into()).collect();
-        let search = engine.find_updates(&report, &only, &self.ctx).await;
+        let report = self.scan_for_plan(&engine).await?;
+        let search = engine
+            .find_updates(&report, &Self::only_sources(&args.sources), &self.ctx)
+            .await;
         if self.json {
-            Self::print_json(&search)
+            Self::print_json(&search)?;
         } else {
             render::updates(&search);
-            Ok(())
         }
+        Ok(Outcome::Success)
     }
 
-    pub async fn update(&self, args: &UpdateArgs) -> Result<()> {
-        require_dry_run(args.dry_run, "update")?;
+    pub async fn update(&self, args: &UpdateArgs) -> Result<Outcome> {
         let engine = self.engine(Some(&args.sources), args.allow_without_restore_point)?;
-        let report = engine
-            .scan(&ScanOptions::default(), &self.ctx)
-            .await
-            .context("falha no scan")?;
-        let only: Vec<_> = args.sources.sources.iter().map(|&s| s.into()).collect();
-        let search = engine.find_updates(&report, &only, &self.ctx).await;
+        let report = self.scan_for_plan(&engine).await?;
+        let search = engine
+            .find_updates(&report, &Self::only_sources(&args.sources), &self.ctx)
+            .await;
         for source in search.sources.iter().filter(|s| s.error.is_some()) {
             tracing::warn!(
                 "fonte {} falhou: {}",
@@ -164,12 +276,16 @@ impl Session {
         let mut outcome = Engine::select(&search.candidates, &selection);
         if args.all {
             // `--all` também aceita `--candidate`/`--target` para somar itens de risco alto.
-            let extra = Engine::select(
-                &search.candidates,
-                &Selection::Candidates(args.candidate.clone()),
-            );
-            outcome.selected.extend(extra.selected);
-            outcome.unknown.extend(extra.unknown);
+            for extra in [
+                Selection::Candidates(args.candidate.clone()),
+                Selection::Targets(args.target.clone()),
+            ] {
+                let extra = Engine::select(&search.candidates, &extra);
+                outcome.selected.extend(extra.selected);
+                outcome.unknown.extend(extra.unknown);
+            }
+            let mut seen = std::collections::BTreeSet::new();
+            outcome.selected.retain(|c| seen.insert(c.id.clone()));
             outcome
                 .excluded_high_risk
                 .retain(|c| !outcome.selected.iter().any(|s| s.id == c.id));
@@ -183,29 +299,139 @@ impl Session {
         }
         if outcome.selected.is_empty() {
             if self.json {
-                return Self::print_json(
+                Self::print_json(
                     &json!({ "preview": null, "excluded_high_risk": outcome.excluded_high_risk }),
-                );
+                )?;
+            } else {
+                println!("Nada a atualizar.");
+                if !outcome.excluded_high_risk.is_empty() {
+                    println!(
+                        "Há atualizações de risco alto fora de --all; veja `calango updates`."
+                    );
+                }
             }
-            println!("Nada a atualizar.");
-            if !outcome.excluded_high_risk.is_empty() {
-                println!("Há atualizações de risco alto fora de --all; veja `calango updates`.");
-            }
-            return Ok(());
+            return Ok(Outcome::Success);
         }
 
         let plan = engine.plan_update(&report, &outcome.selected)?;
-        let preview = engine.preview(&plan, &self.ctx).await?;
-        self.show_preview(&preview, Some(&outcome))
+        let preview = engine.preview_update(&plan, &self.ctx).await?;
+        self.run_update(
+            &engine,
+            &report,
+            &plan,
+            &preview,
+            Some(&outcome),
+            &args.apply,
+        )
+        .await
     }
 
-    pub async fn backup(&self, args: &BackupArgs) -> Result<()> {
-        require_dry_run(args.dry_run, "backup")?;
+    /// Mostra o plano e, sem `--dry-run`, confirma e aplica: worker (uma elevação) e depois
+    /// os aplicativos sem elevação.
+    async fn run_update(
+        &self,
+        engine: &Engine,
+        report: &ScanReport,
+        plan: &UpdatePlan,
+        preview: &UpdatePreview,
+        selection: Option<&SelectionOutcome>,
+        apply: &ApplyArgs,
+    ) -> Result<Outcome> {
+        let excluded = selection.map(|s| &s.excluded_high_risk);
+        if apply.dry_run {
+            if self.json {
+                Self::print_json(&json!({ "preview": preview, "excluded_high_risk": excluded }))?;
+            } else {
+                render::preview(preview, selection, true);
+                println!("\nNada foi alterado (--dry-run).");
+            }
+            return Ok(Outcome::Success);
+        }
+        if !self.json {
+            render::preview(preview, selection, false);
+        }
+        if !self.confirm(apply)? {
+            println!("Nada foi alterado.");
+            return Ok(Outcome::Success);
+        }
+
+        let mut result = UpdateOutcome {
+            elevated: None,
+            user: None,
+        };
+        if let Some(elevated) = &plan.elevated {
+            let elevator = self.elevator(report)?;
+            if !self.json {
+                match elevator.method() {
+                    calango_core::exec::ElevationMethod::AlreadyElevated => {
+                        eprintln!("\nIniciando o worker (já elevado)…");
+                    }
+                    method => eprintln!("\nPedindo elevação ({method})…"),
+                }
+            }
+            let executed = engine
+                .apply(elevated, &*elevator, &self.ctx)
+                .await
+                .context("a parte elevada não foi aplicada")?;
+            let stop = executed.outcome != PlanOutcome::Completed
+                && executed.outcome != PlanOutcome::PartiallyCompleted;
+            result.elevated = Some(executed);
+            if stop && plan.user.is_some() && !self.json {
+                println!(
+                    "Os aplicativos não foram atualizados porque a parte elevada não terminou."
+                );
+            }
+            if stop {
+                return self.finish(preview, &result, excluded);
+            }
+        }
+        if let Some(user) = &plan.user {
+            let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
+            let runner = self.real_runner(&locator);
+            result.user = Some(
+                engine
+                    .apply_user(user, &*runner, Some(&self.data_dir()), &self.ctx)
+                    .await?,
+            );
+        }
+        self.finish(preview, &result, excluded)
+    }
+
+    fn finish(
+        &self,
+        preview: &UpdatePreview,
+        result: &UpdateOutcome,
+        excluded: Option<&Vec<calango_core::model::UpdateCandidate>>,
+    ) -> Result<Outcome> {
+        if self.json {
+            Self::print_json(&json!({
+                "preview": preview,
+                "result": result,
+                "excluded_high_risk": excluded,
+            }))?;
+        } else {
+            if let (Some(report), Some(p)) = (&result.elevated, &preview.elevated) {
+                render::report("Sistema (worker elevado)", report, &summaries(p));
+            }
+            if let (Some(report), Some(p)) = (&result.user, &preview.user) {
+                let list: Vec<(u32, String)> = p
+                    .actions
+                    .iter()
+                    .map(|a| (a.id, a.summary.clone()))
+                    .collect();
+                render::report("Aplicativos", report, &list);
+            }
+        }
+        let reports: Vec<&ExecutionReport> = [&result.elevated, &result.user]
+            .into_iter()
+            .flatten()
+            .collect();
+        Ok(Outcome::of(&reports))
+    }
+
+    pub async fn backup(&self, args: &BackupArgs) -> Result<Outcome> {
         let engine = self.engine(None, false)?;
-        let report = engine
-            .scan(&ScanOptions::default(), &self.ctx)
-            .await
-            .context("falha no scan")?;
+        let report = self.scan_for_plan(&engine).await?;
         let targets = if args.all {
             all_backup_targets(&report)
         } else {
@@ -215,35 +441,83 @@ impl Session {
             println!(
                 "Nada para fazer backup (nenhum driver de terceiro ou pacote de driver encontrado)."
             );
-            return Ok(());
+            return Ok(Outcome::Success);
         }
         let plan = engine.plan_backup(&report, &targets)?;
         let preview = engine.preview(&plan, &self.ctx).await?;
-        self.show_preview(&preview, None)
+        self.run_elevated(&engine, &report, &preview, &args.apply)
+            .await
     }
 
-    fn show_preview(
+    /// Plano só elevado (backup, rollback).
+    async fn run_elevated(
         &self,
+        engine: &Engine,
+        report: &ScanReport,
         preview: &PlanPreview,
-        selection: Option<&calango_core::engine::SelectionOutcome>,
-    ) -> Result<()> {
-        if self.json {
-            return Self::print_json(&json!({
-                "preview": preview,
-                "excluded_high_risk": selection.map(|s| &s.excluded_high_risk),
-            }));
-        }
-        render::preview(preview, selection);
-        println!("A aplicação real chega na Etapa 3 (worker elevado); nada foi alterado.");
-        Ok(())
+        apply: &ApplyArgs,
+    ) -> Result<Outcome> {
+        let wrapped = UpdatePreview {
+            elevated: Some(preview.clone()),
+            user: None,
+        };
+        let plan = UpdatePlan {
+            elevated: Some(preview.plan.clone()),
+            user: None,
+        };
+        self.run_update(engine, report, &plan, &wrapped, None, apply)
+            .await
     }
 
-    pub async fn doctor(&self) -> Result<()> {
+    pub fn backups(&self, args: &BackupsArgs) -> Result<Outcome> {
+        let paths = SystemPaths::native();
+        let store = FsBackupStore::new(&paths.backups);
+        if let Some(id) = &args.verify {
+            let id = parse_backup_id(id)?;
+            let verified = store
+                .verify(&id)
+                .with_context(|| format!("o backup {id} não passou na conferência"))?;
+            if self.json {
+                return Self::print_json(&json!({ "backup": id, "evidence": verified.evidence() }))
+                    .map(|()| Outcome::Success);
+            }
+            println!(
+                "Backup {id}: íntegro ({} arquivo(s) conferidos por SHA-256).",
+                verified.get().file_count()
+            );
+            return Ok(Outcome::Success);
+        }
+        let list = store.list()?;
+        if self.json {
+            Self::print_json(&list)?;
+        } else {
+            render::backups(&list, &paths.backups);
+        }
+        Ok(Outcome::Success)
+    }
+
+    pub async fn rollback(&self, args: &RollbackArgs) -> Result<Outcome> {
+        let id = parse_backup_id(&args.backup)?;
+        let store = FsBackupStore::new(&SystemPaths::native().backups);
+        let verified = store
+            .verify(&id)
+            .with_context(|| format!("o backup {id} não passou na conferência de SHA-256"))?;
+        let engine = self.engine(None, false)?;
+        let report = self.scan_for_plan(&engine).await?;
+        let plan = engine
+            .plan_rollback(&report, &verified)
+            .with_context(|| format!("não foi possível planejar o rollback para {id}"))?;
+        let preview = engine.preview(&plan, &self.ctx).await?;
+        self.run_elevated(&engine, &report, &preview, &args.apply)
+            .await
+    }
+
+    pub async fn doctor(&self) -> Result<Outcome> {
         let engine = self.engine(None, false)?;
         let probe = engine.probe(&self.ctx).await?;
         let system_paths = SystemPaths::native();
         if self.json {
-            return Self::print_json(&json!({
+            Self::print_json(&json!({
                 "system": probe.system,
                 "capabilities": probe.capabilities,
                 "warnings": probe.warnings,
@@ -251,7 +525,8 @@ impl Session {
                     "data": p.data, "config": p.config, "cache": p.cache, "logs": p.logs, "audit": p.audit,
                 })),
                 "system_paths": { "backups": system_paths.backups, "audit": system_paths.audit },
-            }));
+            }))?;
+            return Ok(Outcome::Success);
         }
         render::doctor(&probe.system, &probe.capabilities, &probe.warnings);
         println!();
@@ -264,19 +539,32 @@ impl Session {
             "Backups:    {} (só administrador/root escreve)",
             system_paths.backups
         );
-        Ok(())
+        println!("Auditoria do worker: {}", system_paths.audit);
+        Ok(Outcome::Success)
     }
 }
 
-fn require_dry_run(dry_run: bool, command: &str) -> Result<()> {
-    if dry_run {
-        Ok(())
-    } else {
-        Err(UsageError(format!(
-            "nesta versão `calango {command}` só simula: use --dry-run (a aplicação real chega na Etapa 3)"
-        ))
-        .into())
+impl Session {
+    pub async fn self_update(&self, _args: &crate::args::SelfUpdateArgs) -> Result<Outcome> {
+        Err(UsageError("autoatualização ainda não disponível neste build".into()).into())
     }
+}
+
+fn summaries(preview: &PlanPreview) -> Vec<(u32, String)> {
+    preview
+        .actions
+        .iter()
+        .map(|a| (a.id, a.summary.clone()))
+        .collect()
+}
+
+fn parse_backup_id(text: &str) -> Result<BackupId> {
+    BackupSlotName::from_str(text).map(BackupId).map_err(|_| {
+        UsageError(format!(
+            "id de backup inválido: {text} (veja `calango backups`)"
+        ))
+        .into()
+    })
 }
 
 /// Windows: dispositivos com driver de terceiro. Linux: pacotes de driver + firmware atualizável.
@@ -325,8 +613,15 @@ fn resolve_targets(report: &ScanReport, wanted: &[String]) -> Result<Vec<UpdateT
             targets.push(UpdateTarget::Firmware {
                 device_id: item.clone(),
             });
-        } else if inventory.driver_packages.iter().any(|p| &p.name == item) {
+        } else if inventory
+            .driver_packages
+            .iter()
+            .chain(&inventory.system_packages)
+            .any(|p| &p.name == item)
+        {
             targets.push(UpdateTarget::Package { name: item.clone() });
+        } else if let Some(app) = inventory.applications.iter().find(|a| &a.id == item) {
+            targets.push(UpdateTarget::App { id: app.id.clone() });
         } else {
             unknown.push(item.as_str());
         }

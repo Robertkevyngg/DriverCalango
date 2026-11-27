@@ -1,0 +1,2 @@
+app/org.gimp.GIMP/x86_64/stable	2.10.36	aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+runtime/org.gnome.Platform/x86_64/46		bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb

@@ -1,12 +1,16 @@
 //! `calango` — CLI do DriverCalango.
 //!
-//! Exit codes: 0 sucesso · 1 erro · 2 uso inválido · 4 cancelado (Ctrl+C).
-//! (3 = sucesso parcial e elevação negada entram com a aplicação real, na Etapa 3.)
+//! Exit codes: 0 sucesso · 1 erro · 2 uso inválido · 3 sucesso parcial (alguma ação falhou)
+//! · 4 cancelado · 5 elevação negada.
+//!
+//! `calango __worker …` (oculto) é o worker elevado, iniciado pelo próprio DriverCalango via
+//! UAC/pkexec/sudo; ele não aceita nenhum outro argumento.
 
 mod args;
 mod commands;
 mod render;
 
+use std::ffi::OsString;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -16,26 +20,48 @@ use calango_core::CoreError;
 use calango_core::exec::ExecError;
 use calango_core::logging::{self, LoggingConfig};
 use calango_core::paths::UserPaths;
-use calango_core::progress::{OpContext, ProgressEvent, ProgressSink};
+use calango_core::plan::ActionStatus;
+use calango_core::progress::{OpContext, ProgressEvent, ProgressSink, Stream};
+use calango_core::worker;
 
 use args::{Cli, Command};
-use commands::{Session, UsageError};
+use commands::{Outcome, Session, UsageError};
 
 /// Progresso no stderr (o stdout fica limpo para `--json`).
 #[derive(Debug)]
-struct StderrProgress;
+struct StderrProgress {
+    verbose: bool,
+}
 
 impl ProgressSink for StderrProgress {
     fn emit(&self, event: ProgressEvent) {
         match event {
             ProgressEvent::ScanPhase { name } => eprintln!("· {name}…"),
             ProgressEvent::Warning { message } => eprintln!("aviso: {message}"),
-            _ => {}
+            ProgressEvent::ActionStarted {
+                action_id,
+                description,
+            } => eprintln!("▶ {:>3}  {description}", action_id + 1),
+            ProgressEvent::Output { stream, line, .. } => {
+                if self.verbose || stream == Stream::Stderr {
+                    eprintln!("       │ {line}");
+                }
+            }
+            ProgressEvent::ActionFinished { action_id, status } => {
+                let mark = match status {
+                    ActionStatus::Succeeded | ActionStatus::SucceededRebootRequired => "✔",
+                    ActionStatus::SucceededWithWarning => "⚠",
+                    ActionStatus::Failed => "✖",
+                    _ => "·",
+                };
+                eprintln!("{mark} {:>3}", action_id + 1);
+            }
         }
     }
 }
 
-/// Ctrl+C cancela as operações em andamento (comandos canceláveis são encerrados).
+/// Ctrl+C cancela as operações em andamento (comandos canceláveis são encerrados; o worker
+/// termina a ação atual e para).
 fn cancel_on_ctrl_c(ctx: &OpContext) {
     let token = ctx.cancel.clone();
     tokio::spawn(async move {
@@ -50,9 +76,18 @@ fn exit_code(err: &anyhow::Error) -> ExitCode {
     if err.downcast_ref::<UsageError>().is_some() {
         return ExitCode::from(2);
     }
+    fn core<'a>(cause: &'a (dyn std::error::Error + 'static)) -> Option<&'a CoreError> {
+        cause.downcast_ref::<CoreError>()
+    }
+    if err
+        .chain()
+        .any(|c| matches!(core(c), Some(CoreError::ElevationDenied)))
+    {
+        return ExitCode::from(5);
+    }
     let cancelled = err.chain().any(|cause| {
         matches!(
-            cause.downcast_ref::<CoreError>(),
+            core(cause),
             Some(CoreError::Cancelled | CoreError::Exec(ExecError::Cancelled))
         ) || matches!(
             cause.downcast_ref::<ExecError>(),
@@ -66,9 +101,25 @@ fn exit_code(err: &anyhow::Error) -> ExitCode {
     }
 }
 
-#[tokio::main]
-async fn main() -> ExitCode {
+fn main() -> ExitCode {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    if args.get(1).is_some_and(|a| a == worker::WORKER_ARG) {
+        return worker::main(&args[2..]);
+    }
     let cli = Cli::parse();
+    match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime.block_on(run(cli)),
+        Err(err) => {
+            eprintln!("erro: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> ExitCode {
     let user_paths = UserPaths::discover();
     let stderr_filter = match (cli.quiet, cli.verbose) {
         (true, _) => "error",
@@ -84,7 +135,12 @@ async fn main() -> ExitCode {
     let ctx = if cli.quiet {
         OpContext::detached()
     } else {
-        OpContext::new(Default::default(), Arc::new(StderrProgress))
+        OpContext::new(
+            Default::default(),
+            Arc::new(StderrProgress {
+                verbose: cli.verbose > 0,
+            }),
+        )
     };
     cancel_on_ctrl_c(&ctx);
 
@@ -98,10 +154,15 @@ async fn main() -> ExitCode {
         Command::Updates(args) => session.updates(args).await,
         Command::Update(args) => session.update(args).await,
         Command::Backup(args) => session.backup(args).await,
+        Command::Backups(args) => session.backups(args),
+        Command::Rollback(args) => session.rollback(args).await,
         Command::Doctor => session.doctor().await,
+        Command::SelfUpdate(args) => session.self_update(args).await,
     };
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(Outcome::Success) => ExitCode::SUCCESS,
+        Ok(Outcome::Partial) => ExitCode::from(3),
+        Ok(Outcome::Cancelled) => ExitCode::from(4),
         Err(err) => {
             eprintln!("erro: {err:#}");
             exit_code(&err)

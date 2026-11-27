@@ -14,7 +14,10 @@
 //! | [`plan`]       | Plano de execução: ações privilegiadas tipadas → passos concretos     |
 //! | [`validate`]   | Newtypes validados que atravessam a fronteira de privilégio           |
 //! | [`integrity`]  | `Verified<T>`: prova, no sistema de tipos, de que algo foi verificado  |
-//! | [`backup`]     | Manifesto versionado e [`BackupStore`]                                |
+//! | [`backup`]     | Manifesto versionado e [`BackupStore`] em disco                       |
+//! | [`worker`]     | Worker elevado: valida e executa o plano, grava o backup              |
+//! | [`inf`]        | Leitura de arquivos `.inf` (UTF-16/UTF-8) sem executar nada           |
+//! | [`fsutil`]     | Arquivos sem seguir links, com limites (uso no worker elevado)        |
 //! | [`audit`]      | Trilha de auditoria (JSON Lines)                                      |
 //! | [`progress`]   | Eventos de progresso e cancelamento ([`OpContext`])                   |
 //! | [`paths`]      | Pastas do usuário e pastas protegidas                                 |
@@ -32,6 +35,8 @@ pub mod backup;
 pub mod engine;
 pub mod error;
 pub mod exec;
+pub mod fsutil;
+pub mod inf;
 pub mod integrity;
 pub mod logging;
 pub mod model;
@@ -40,6 +45,7 @@ pub mod plan;
 pub mod platform;
 pub mod progress;
 pub mod validate;
+pub mod worker;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

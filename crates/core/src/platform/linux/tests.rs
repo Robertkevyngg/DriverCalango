@@ -28,6 +28,12 @@ const DPKG: &str = include_str!("../../../tests/fixtures/linux/dpkg_query_laptop
 const APT_SIM: &str = include_str!("../../../tests/fixtures/linux/apt_simulation_laptop.txt");
 const UBUNTU_DRIVERS: &str =
     include_str!("../../../tests/fixtures/linux/ubuntu_drivers_devices.txt");
+const APT_UPGRADE_ALL: &str = include_str!("../../../tests/fixtures/linux/apt_upgrade_all.txt");
+const SNAP_LIST: &str = include_str!("../../../tests/fixtures/linux/snap_list.txt");
+const SNAP_REFRESH: &str = include_str!("../../../tests/fixtures/linux/snap_refresh_list.txt");
+const FLATPAK_LIST: &str = include_str!("../../../tests/fixtures/linux/flatpak_list_system.txt");
+const FLATPAK_UPDATES: &str =
+    include_str!("../../../tests/fixtures/linux/flatpak_updates_system.txt");
 
 pub(crate) fn laptop_runner() -> FakeRunner {
     FakeRunner::new()
@@ -49,6 +55,26 @@ pub(crate) fn laptop_runner() -> FakeRunner {
         .on(packages::CHECK_KEY, FakeResponse::ok(APT_SIM))
         .on(packages::SIMULATE_KEY, FakeResponse::ok(APT_SIM))
         .on(ubuntu_drivers::KEY, FakeResponse::ok(UBUNTU_DRIVERS))
+        .on(packages::CHECK_ALL_KEY, FakeResponse::ok(APT_UPGRADE_ALL))
+        .on(snap::LIST_KEY, FakeResponse::ok(SNAP_LIST))
+        .on(snap::REFRESH_LIST_KEY, FakeResponse::ok(SNAP_REFRESH))
+        .on_args(
+            flatpak::LIST_KEY,
+            &["list", "--system", "--columns=ref,version,active:f"],
+            FakeResponse::ok(FLATPAK_LIST),
+        )
+        .on(flatpak::LIST_KEY, FakeResponse::ok(""))
+        .on_args(
+            flatpak::UPDATES_KEY,
+            &[
+                "remote-ls",
+                "--updates",
+                "--system",
+                "--columns=ref,version,commit:f",
+            ],
+            FakeResponse::ok(FLATPAK_UPDATES),
+        )
+        .on(flatpak::UPDATES_KEY, FakeResponse::ok(""))
 }
 
 pub(crate) fn laptop_backend(
@@ -60,6 +86,7 @@ pub(crate) fn laptop_backend(
         locator: Arc::new(locator),
         system_paths: SystemPaths::linux(),
         windows_update: crate::platform::windows::WindowsUpdateOptions::default(),
+        sources: crate::platform::SourceOptions::default(),
     };
     LinuxBackend::with_fs(env, Arc::new(FakeFs::from_json(FS).unwrap()))
 }
@@ -259,17 +286,17 @@ async fn backup_snapshots_every_driver_package_and_firmware() {
         device_id: "362301da643102b9f38477387e2193e57abaa590".into(),
     }];
     let actions = backend.plan_backup(&report, &targets, &slot).unwrap();
-    assert_eq!(actions.len(), 3);
+    assert_eq!(actions.len(), 2);
     let PrivilegedAction::Linux(LinuxAction::SnapshotState {
         packages, firmware, ..
-    }) = &actions[1]
+    }) = &actions[0]
     else {
-        panic!("esperado snapshot, veio {:?}", actions[1]);
+        panic!("esperado snapshot, veio {:?}", actions[0]);
     };
     assert_eq!(packages.len(), 6);
     assert!(*firmware);
     assert!(matches!(
-        actions[2],
+        actions[1],
         PrivilegedAction::Common(CommonAction::CommitBackup { .. })
     ));
     for action in &actions {

@@ -5,10 +5,15 @@
 //!                                                │
 //!                 ┌──────────────────────────────┴─────────────────────────────┐
 //!             --dry-run                                            aplicar (1 pedido de elevação)
-//!     compile() de cada ação e exibe                 worker elevado: desserializa (valida),
-//!     os comandos — nada é executado                 ExecutionPlan::validate(), recompila
+//!     compile() de cada ação e exibe                 worker elevado: prepara a pasta protegida
+//!     os comandos — nada é executado                 (passos fixos), desserializa (valida),
+//!                                                    ExecutionPlan::validate(), recompila
 //!                                                    com o MESMO compile() e executa
 //! ```
+//!
+//! Aplicativos que **não** precisam de elevação (winget, Flatpak do usuário) usam um
+//! [`UserPlan`] à parte, executado no próprio processo do usuário: nada de privilégio é
+//! concedido a eles, e o plano elevado continua só com ações de sistema.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -22,8 +27,9 @@ use crate::error::CoreError;
 use crate::exec::CommandSpec;
 use crate::model::{HostFingerprint, PackageManagerKind, Platform, SCHEMA_VERSION};
 use crate::validate::{
-    BackupSlotName, FirmwareVersion, FwupdDeviceId, KernelRelease, OemInf, PackageName,
-    PackageVersion, RestorePointLabel, SafePath, Sha256Digest, UbuntuDriverName,
+    BackupSlotName, DeviceInstanceId, FirmwareVersion, FlatpakCommit, FlatpakRef, FwupdDeviceId,
+    KernelRelease, OemInf, PackageName, PackageVersion, PacmanCacheFile, RestorePointLabel,
+    SafePath, Sha256Digest, SnapName, SnapRevision, UbuntuDriverName, WingetId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -126,9 +132,6 @@ pub enum PrivilegedAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum WindowsAction {
-    /// Cria `%ProgramData%\DriverCalango\` e redefine dono e ACL por SID:
-    /// Administradores e SYSTEM com controle total, Usuários só leitura.
-    PrepareSecureStore,
     /// `Checkpoint-Computer -RestorePointType DEVICE_DRIVER_INSTALL`. O Windows cria no
     /// máximo 1 ponto a cada 24 h; o resultado real vai para o manifesto do backup.
     CreateRestorePoint { label: RestorePointLabel },
@@ -136,14 +139,19 @@ pub enum WindowsAction {
     ExportDriver {
         published_name: OemInf,
         slot: BackupSlotName,
+        /// Dispositivo que usa o pacote (só registrado no manifesto, para o rollback).
+        device: DeviceInstanceId,
     },
-    /// SHA-256 do `.inf` + assinatura Authenticode do catálogo `.cat` que ele referencia.
+    /// Copia a pasta do pacote para `%ProgramData%\DriverCalango\runs\packages\` (só
+    /// administradores escrevem) e verifica **a cópia**: SHA-256 do `.inf` + assinatura
+    /// Authenticode do catálogo `.cat` que ele referencia. A instalação usa a mesma cópia —
+    /// trocar os arquivos na pasta original depois da verificação não tem efeito.
     VerifyDriverPackage {
         inf: SafePath,
         inf_sha256: Sha256Digest,
         policy: SignaturePolicy,
     },
-    /// `pnputil /add-driver <inf> /install` (3010 = sucesso com reinício pendente).
+    /// `pnputil /add-driver <cópia verificada> /install` (3010 = sucesso com reinício pendente).
     InstallDriverPackage {
         inf: SafePath,
         inf_sha256: Sha256Digest,
@@ -162,17 +170,20 @@ pub enum WindowsAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum LinuxAction {
-    /// Cria `/var/lib/drivercalango/` e `/var/log/drivercalango/` (root, 0700).
-    PrepareSecureStore,
     /// `apt-get update` / `dnf makecache`. (No Arch, a sincronização só acontece junto do
     /// `pacman -Syu`; o scan usa `checkupdates`, que não toca no banco do sistema.)
     RefreshPackageIndex { manager: PackageManagerKind },
-    /// Snapshot JSON das versões atuais dos pacotes e, se pedido, do firmware.
+    /// Snapshot (no manifesto do backup) das versões atuais dos pacotes, do firmware, dos
+    /// snaps (revisão) e dos Flatpaks do sistema (commit).
     SnapshotState {
         slot: BackupSlotName,
         manager: Option<PackageManagerKind>,
         packages: Vec<PackageName>,
         firmware: bool,
+        #[serde(default)]
+        snaps: Vec<SnapName>,
+        #[serde(default)]
+        flatpaks: Vec<FlatpakRef>,
     },
     /// apt: `apt-get install --only-upgrade pkg=versão…`; dnf: `dnf upgrade pkg-versão…`
     /// (versões fixadas: instala exatamente o que o dry-run mostrou). pacman: `pacman -Syu`,
@@ -187,10 +198,31 @@ pub enum LinuxAction {
         packages: Vec<PackageSpec>,
     },
     /// Rollback para versões exatas do snapshot (`apt-get install pkg=v --allow-downgrades`,
-    /// `dnf downgrade pkg-v`). No Arch o rollback usa os arquivos do cache local (Etapa 3).
+    /// `dnf downgrade pkg-v`). No Arch, veja [`LinuxAction::RestoreFromPacmanCache`].
     RestorePackages {
         manager: PackageManagerKind,
         packages: Vec<PackageSpec>,
+    },
+    /// Arch: `pacman -U --noconfirm <arquivos do cache>` (só `/var/cache/pacman/pkg/`, que
+    /// apenas o root escreve).
+    RestoreFromPacmanCache { files: Vec<PacmanCacheFile> },
+    /// `snap refresh <snaps…>`: canal acompanhado por cada snap (o snapd verifica as asserções).
+    SnapRefresh { snaps: Vec<SnapName> },
+    /// `snap revert <snap> --revision=<rev>` (o snapd guarda as revisões anteriores).
+    SnapRevert {
+        snap: SnapName,
+        revision: SnapRevision,
+    },
+    /// `flatpak update --system --noninteractive -y [--commit=<c>] <ref>` (o Flatpak verifica a
+    /// assinatura GPG do repositório).
+    FlatpakUpdate {
+        flatpak_ref: FlatpakRef,
+        commit: Option<FlatpakCommit>,
+    },
+    /// Igual, voltando ao commit registrado no backup (o repositório precisa ainda tê-lo).
+    FlatpakRollback {
+        flatpak_ref: FlatpakRef,
+        commit: FlatpakCommit,
     },
     /// `ubuntu-drivers install <driver>`.
     UbuntuDriversInstall { driver: UbuntuDriverName },
@@ -243,13 +275,75 @@ impl fmt::Display for SignaturePolicy {
     }
 }
 
+/// Ação executada **sem elevação**, no processo do usuário: aplicativos que o próprio
+/// gerenciador instala por usuário (o instalador pode pedir o UAC por conta própria).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum UserAction {
+    /// `winget upgrade --id <id> --exact [--version <v>] --source winget --silent …`.
+    WingetUpgrade {
+        id: WingetId,
+        version: Option<PackageVersion>,
+    },
+    /// `winget install --id <id> --exact --source winget --silent …` (ferramenta do fabricante).
+    WingetInstall { id: WingetId },
+    /// `flatpak update --user --noninteractive -y [--commit=<c>] <ref>`.
+    FlatpakUserUpdate {
+        flatpak_ref: FlatpakRef,
+        commit: Option<FlatpakCommit>,
+    },
+}
+
+impl UserAction {
+    pub fn describe(&self) -> String {
+        match self {
+            Self::WingetUpgrade { id, version } => match version {
+                Some(version) => format!("Atualizar {id} para {version} (winget)"),
+                None => format!("Atualizar {id} (winget)"),
+            },
+            Self::WingetInstall { id } => format!("Instalar {id} (winget)"),
+            Self::FlatpakUserUpdate { flatpak_ref, .. } => {
+                format!("Atualizar o Flatpak do usuário {flatpak_ref}")
+            }
+        }
+    }
+
+    pub const fn trust_note(&self) -> &'static str {
+        match self {
+            Self::WingetUpgrade { .. } | Self::WingetInstall { .. } => {
+                "hash do instalador conferido pelo winget contra o manifesto do repositório"
+            }
+            Self::FlatpakUserUpdate { .. } => {
+                "assinatura GPG do repositório verificada pelo Flatpak"
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserPlannedAction {
+    pub id: u32,
+    pub target: Option<u32>,
+    pub action: UserAction,
+}
+
+/// Plano de aplicativos sem elevação. Antes de executar, o DriverCalango grava as versões
+/// atuais (`app-snapshots/<plano>.json`, na pasta de dados do usuário).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserPlan {
+    pub schema_version: u32,
+    pub id: PlanId,
+    pub created_at: Timestamp,
+    pub actions: Vec<UserPlannedAction>,
+}
+
 impl PrivilegedAction {
     pub const fn phase(&self) -> Phase {
         match self {
             Self::Windows(action) => match action {
-                WindowsAction::PrepareSecureStore | WindowsAction::CreateRestorePoint { .. } => {
-                    Phase::Prepare
-                }
+                WindowsAction::CreateRestorePoint { .. } => Phase::Prepare,
                 WindowsAction::ExportDriver { .. } => Phase::Backup,
                 WindowsAction::VerifyDriverPackage { .. } => Phase::Verify,
                 WindowsAction::InstallDriverPackage { .. }
@@ -257,19 +351,32 @@ impl PrivilegedAction {
                 | WindowsAction::RestoreDriver { .. } => Phase::Apply,
             },
             Self::Linux(action) => match action {
-                LinuxAction::PrepareSecureStore | LinuxAction::RefreshPackageIndex { .. } => {
-                    Phase::Prepare
-                }
+                LinuxAction::RefreshPackageIndex { .. } => Phase::Prepare,
                 LinuxAction::SnapshotState { .. } => Phase::Backup,
                 LinuxAction::UpgradePackages { .. }
                 | LinuxAction::InstallPackages { .. }
                 | LinuxAction::RestorePackages { .. }
+                | LinuxAction::RestoreFromPacmanCache { .. }
                 | LinuxAction::UbuntuDriversInstall { .. }
                 | LinuxAction::DkmsAutoinstall { .. }
                 | LinuxAction::FwupdUpdate { .. }
-                | LinuxAction::FwupdDowngrade { .. } => Phase::Apply,
+                | LinuxAction::FwupdDowngrade { .. }
+                | LinuxAction::SnapRefresh { .. }
+                | LinuxAction::SnapRevert { .. }
+                | LinuxAction::FlatpakUpdate { .. }
+                | LinuxAction::FlatpakRollback { .. } => Phase::Apply,
             },
             Self::Common(CommonAction::CommitBackup { .. }) => Phase::Backup,
+        }
+    }
+
+    /// Backup ao qual a ação pertence (todas as ações da fase `Backup` têm um).
+    pub const fn backup_slot(&self) -> Option<&BackupSlotName> {
+        match self {
+            Self::Windows(WindowsAction::ExportDriver { slot, .. })
+            | Self::Linux(LinuxAction::SnapshotState { slot, .. })
+            | Self::Common(CommonAction::CommitBackup { slot }) => Some(slot),
+            _ => None,
         }
     }
 
@@ -286,19 +393,15 @@ impl PrivilegedAction {
     pub fn describe(&self) -> String {
         match self {
             Self::Windows(action) => match action {
-                WindowsAction::PrepareSecureStore => {
-                    "Preparar a pasta protegida do DriverCalango (só administradores escrevem)"
-                        .into()
-                }
                 WindowsAction::CreateRestorePoint { label } => {
                     format!("Criar ponto de restauração \"{label}\"")
                 }
                 WindowsAction::ExportDriver { published_name, .. } => {
                     format!("Exportar o driver atual ({published_name}) para o backup")
                 }
-                WindowsAction::VerifyDriverPackage { inf, policy, .. } => {
-                    format!("Verificar SHA-256 e assinatura ({policy}) de {inf}")
-                }
+                WindowsAction::VerifyDriverPackage { inf, policy, .. } => format!(
+                    "Copiar o pacote de {inf} para a pasta protegida e verificar SHA-256 e assinatura ({policy})"
+                ),
                 WindowsAction::InstallDriverPackage { inf, .. } => {
                     format!("Instalar o pacote de driver {inf}")
                 }
@@ -320,20 +423,27 @@ impl PrivilegedAction {
                 },
             },
             Self::Linux(action) => match action {
-                LinuxAction::PrepareSecureStore => {
-                    "Preparar /var/lib/drivercalango e /var/log/drivercalango (root, 0700)".into()
-                }
                 LinuxAction::RefreshPackageIndex { manager } => {
                     format!("Atualizar o índice de pacotes ({manager})")
                 }
                 LinuxAction::SnapshotState {
-                    packages, firmware, ..
+                    packages,
+                    firmware,
+                    snaps,
+                    flatpaks,
+                    ..
                 } => {
-                    let firmware = if *firmware { " e do firmware" } else { "" };
-                    format!(
-                        "Registrar as versões atuais de {} pacote(s){firmware}",
-                        packages.len()
-                    )
+                    let mut parts = vec![format!("{} pacote(s)", packages.len())];
+                    if !snaps.is_empty() {
+                        parts.push(format!("{} snap(s)", snaps.len()));
+                    }
+                    if !flatpaks.is_empty() {
+                        parts.push(format!("{} Flatpak(s)", flatpaks.len()));
+                    }
+                    if *firmware {
+                        parts.push("firmware".into());
+                    }
+                    format!("Registrar as versões atuais: {}", parts.join(", "))
                 }
                 LinuxAction::UpgradePackages { manager, packages } => format!(
                     "Atualizar {} pacote(s) com {manager}: {}",
@@ -349,6 +459,46 @@ impl PrivilegedAction {
                     "Voltar {} pacote(s) às versões do backup com {manager}: {}",
                     packages.len(),
                     list_packages(packages)
+                ),
+                LinuxAction::RestoreFromPacmanCache { files } => format!(
+                    "Reinstalar {} pacote(s) do cache local do pacman: {}",
+                    files.len(),
+                    files
+                        .iter()
+                        .map(|f| f
+                            .as_str()
+                            .trim_start_matches(crate::validate::PACMAN_CACHE_DIR))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                LinuxAction::SnapRefresh { snaps } => format!(
+                    "Atualizar {} snap(s): {}",
+                    snaps.len(),
+                    snaps
+                        .iter()
+                        .map(SnapName::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                LinuxAction::SnapRevert { snap, revision } => {
+                    format!("Voltar o snap {snap} para a revisão {revision}")
+                }
+                LinuxAction::FlatpakUpdate {
+                    flatpak_ref,
+                    commit,
+                } => match commit {
+                    Some(commit) => format!(
+                        "Atualizar o Flatpak {flatpak_ref} (commit {})",
+                        short_id(commit.as_str())
+                    ),
+                    None => format!("Atualizar o Flatpak {flatpak_ref}"),
+                },
+                LinuxAction::FlatpakRollback {
+                    flatpak_ref,
+                    commit,
+                } => format!(
+                    "Voltar o Flatpak {flatpak_ref} ao commit {}",
+                    short_id(commit.as_str())
                 ),
                 LinuxAction::UbuntuDriversInstall { driver } => {
                     format!("Instalar o driver {driver} com ubuntu-drivers")
@@ -392,6 +542,15 @@ impl PrivilegedAction {
                 PackageManagerKind::Dnf => "assinaturas GPG verificadas pelo dnf",
                 PackageManagerKind::Pacman => "assinaturas verificadas pelo pacman",
             }),
+            Self::Linux(LinuxAction::RestoreFromPacmanCache { .. }) => {
+                Some("pacotes do cache local do pacman (gravável só pelo root)")
+            }
+            Self::Linux(LinuxAction::SnapRefresh { .. } | LinuxAction::SnapRevert { .. }) => {
+                Some("asserções assinadas da Snap Store verificadas pelo snapd")
+            }
+            Self::Linux(
+                LinuxAction::FlatpakUpdate { .. } | LinuxAction::FlatpakRollback { .. },
+            ) => Some("assinatura GPG do repositório verificada pelo Flatpak"),
             Self::Linux(LinuxAction::UbuntuDriversInstall { .. }) => {
                 Some("pacotes assinados do repositório do Ubuntu (apt)")
             }
@@ -461,7 +620,14 @@ impl ExecutionPlan {
 
         let mut previous = Phase::Prepare;
         let mut commit_at = None;
+        let mut slot: Option<&BackupSlotName> = None;
         for (index, planned) in self.actions.iter().enumerate() {
+            if let Some(action_slot) = planned.action.backup_slot() {
+                if slot.is_some_and(|s| s != action_slot) {
+                    return reject("mais de um backup no mesmo plano");
+                }
+                slot = Some(action_slot);
+            }
             if usize::try_from(planned.id).ok() != Some(index) {
                 return reject("ids de ação fora de sequência");
             }
@@ -565,10 +731,17 @@ pub enum Verification {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "record", rename_all = "kebab-case")]
 pub enum RecordOp {
-    /// Cria o diretório (no Linux com modo 0700). No Windows, a ACL vem do passo seguinte.
-    CreateDir { path: SafePath },
+    /// Cria o diretório (recusa links). No Linux: 0700 se `private`, senão 0755 (o usuário
+    /// lista os backups sem root). No Windows, a ACL vem dos passos do `icacls`.
+    CreateDir { path: SafePath, private: bool },
+    /// Recusa seguir se houver link simbólico/junção em qualquer ponto da árvore (proteção
+    /// contra quem criou a pasta antes do DriverCalango para desviar o `icacls /T`).
+    EnsureNoLinks { path: SafePath },
     /// Snapshot de estado montado a partir das saídas dos comandos anteriores da ação.
     StateSnapshot { slot: BackupSlotName },
+    /// Copia a pasta do pacote de driver para a pasta protegida (sem seguir links, com limite
+    /// de tamanho). A verificação e a instalação usam a cópia.
+    StagePackage { inf: SafePath, dest: SafePath },
     /// Grava o manifesto e publica o backup (diretório temporário + rename atômico).
     CommitBackup { slot: BackupSlotName },
 }
@@ -688,6 +861,8 @@ mod tests {
             manager: Some(PackageManagerKind::Apt),
             packages: vec![PackageName::from_str("linux-firmware").unwrap()],
             firmware: false,
+            snaps: Vec::new(),
+            flatpaks: Vec::new(),
         })
     }
 
@@ -707,12 +882,7 @@ mod tests {
 
     #[test]
     fn well_formed_plan_is_accepted() {
-        let p = plan(vec![
-            PrivilegedAction::Linux(LinuxAction::PrepareSecureStore),
-            snapshot(),
-            commit(),
-            upgrade(),
-        ]);
+        let p = plan(vec![snapshot(), commit(), upgrade()]);
         p.validate(Platform::Linux, &host(), Timestamp::now())
             .unwrap();
     }
@@ -751,6 +921,18 @@ mod tests {
             .checked_add(SignedDuration::from_mins(30))
             .unwrap();
         assert!(p.validate(Platform::Linux, &host(), later).is_err());
+    }
+
+    #[test]
+    fn two_backups_in_one_plan_are_rejected() {
+        let other = PrivilegedAction::Common(CommonAction::CommitBackup {
+            slot: BackupSlotName::from_str("20261127T120000Z-ffffffff").unwrap(),
+        });
+        let p = plan(vec![snapshot(), other, upgrade()]);
+        assert!(
+            p.validate(Platform::Linux, &host(), Timestamp::now())
+                .is_err()
+        );
     }
 
     #[test]

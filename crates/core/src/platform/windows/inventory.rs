@@ -118,9 +118,13 @@ pub(super) fn build_inventory(data: &InventoryData, include_virtual: bool) -> In
         .filter(|e| e.present != Some(false))
         .filter_map(|entity| {
             let id = entity.id.clone()?;
+            // Entrada "fantasma" (sem nome, sem classe): ruído que o Windows às vezes lista.
+            if entity.name.is_none() && entity.pnp_class.is_none() && !include_virtual {
+                return None;
+            }
             let driver = drivers
                 .get(&id.to_ascii_uppercase())
-                .map(|d| driver_info(entity, d));
+                .and_then(|d| driver_info(entity, d));
             let bus = bus_of(&id);
             let is_oem = matches!(
                 driver,
@@ -175,18 +179,16 @@ pub(super) fn build_inventory(data: &InventoryData, include_virtual: bool) -> In
     }
 }
 
-fn driver_info(entity: &PnpEntity, driver: &SignedDriver) -> DriverInfo {
+/// `None` quando o registro não diz nada útil (sem serviço e sem `.inf`).
+fn driver_info(entity: &PnpEntity, driver: &SignedDriver) -> Option<DriverInfo> {
     let origin = match driver.inf_name.as_deref() {
         Some(inf) if OemInf::from_str(inf).is_ok() => DriverOrigin::WindowsOem,
         Some(_) => DriverOrigin::WindowsInbox,
         None => DriverOrigin::Unknown,
     };
-    DriverInfo {
-        name: entity
-            .service
-            .clone()
-            .or_else(|| driver.inf_name.clone())
-            .unwrap_or_else(|| "?".into()),
+    let name = entity.service.clone().or_else(|| driver.inf_name.clone())?;
+    Some(DriverInfo {
+        name,
         module: None,
         provider: driver.provider.clone(),
         version: driver.version.clone(),
@@ -195,7 +197,7 @@ fn driver_info(entity: &PnpEntity, driver: &SignedDriver) -> DriverInfo {
         signer: driver.signer.clone(),
         origin,
         package: None,
-    }
+    })
 }
 
 /// Barramento pelo prefixo do InstanceId.
@@ -239,8 +241,17 @@ fn class_of(pnp_class: Option<&str>, name: &str) -> DeviceClass {
         "printer" | "printqueue" => DeviceClass::Printer,
         "firmware" => DeviceClass::Firmware,
         "system" | "processor" | "computer" | "battery" | "securitydevices"
-        | "softwarecomponent" => DeviceClass::System,
-        "" => DeviceClass::Other("desconhecida".into()),
+        | "softwarecomponent" | "softwaredevice" | "extension" | "sensor" | "multifunction" => {
+            DeviceClass::System
+        }
+        "cdrom" | "floppydisk" | "sdhost" | "smrdisk" | "smrvolume" | "tapedrive" | "wpd" => {
+            DeviceClass::Storage
+        }
+        "modem" | "nettrans" | "netservice" | "netclient" => DeviceClass::Network,
+        "ucm" | "usbfunctioncontroller" => DeviceClass::UsbController,
+        "biometric" | "smartcardreader" => DeviceClass::Input,
+        "ports" => DeviceClass::Other("portas COM/LPT".into()),
+        "" | "unknown" => DeviceClass::Other("desconhecida".into()),
         other => DeviceClass::Other(other.to_owned()),
     }
 }

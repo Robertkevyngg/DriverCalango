@@ -327,6 +327,23 @@ pub struct Inventory {
     /// Linux: pacotes instalados de kernel, firmware, microcódigo e drivers (regras em
     /// `platform/linux/driver_packages.json`). Base do backup e da busca por atualizações.
     pub driver_packages: Vec<PackageRef>,
+    /// Linux: os demais pacotes instalados (aplicativos e bibliotecas), sem categoria.
+    #[serde(default)]
+    pub system_packages: Vec<PackageRef>,
+    /// Aplicativos fora do gerenciador da distro (snaps, Flatpaks).
+    #[serde(default)]
+    pub applications: Vec<InstalledApp>,
+}
+
+/// Aplicativo instalado por um gerenciador de apps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledApp {
+    /// Mesmo formato do alvo: `snap:<nome>`, `flatpak:system:<ref>`, `flatpak:user:<ref>`.
+    pub id: String,
+    pub name: String,
+    pub version: Option<String>,
+    /// Snap: revisão; Flatpak: commit implantado.
+    pub revision: Option<String>,
 }
 
 impl Inventory {
@@ -372,6 +389,26 @@ pub enum SourceKind {
     DistroPackages,
     /// `ubuntu-drivers` (drivers proprietários recomendados no Ubuntu).
     UbuntuDrivers,
+    /// Demais pacotes da distro (aplicativos e bibliotecas), pelo mesmo gerenciador.
+    SystemPackages,
+    /// Snaps (`snap refresh`).
+    Snap,
+    /// Flatpaks das instalações do sistema e do usuário.
+    Flatpak,
+    /// Aplicativos instalados, via winget (repositório `winget` da Microsoft).
+    Winget,
+    /// Ferramenta oficial de drivers do fabricante da GPU (NVIDIA/Intel), instalada pelo winget.
+    VendorTools,
+}
+
+impl SourceKind {
+    /// Fontes de aplicativos (o resto é driver, firmware ou pacote de sistema base).
+    pub const fn is_app_source(self) -> bool {
+        matches!(
+            self,
+            Self::SystemPackages | Self::Snap | Self::Flatpak | Self::Winget | Self::VendorTools
+        )
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -400,14 +437,23 @@ pub enum UpdateKind {
     Driver,
     Firmware,
     Package,
+    Application,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum UpdateTarget {
     Device(DeviceId),
-    Firmware { device_id: String },
-    Package { name: String },
+    Firmware {
+        device_id: String,
+    },
+    Package {
+        name: String,
+    },
+    /// Aplicativo fora do gerenciador da distro: `snap:firefox`, `flatpak:<ref>`, `winget:<id>`.
+    App {
+        id: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,6 +491,8 @@ pub enum SourceLocator {
     },
     LocalInfRepository {
         inf_path: PathBuf,
+        /// SHA-256 do `.inf` no momento da busca (conferido de novo no worker).
+        inf_sha256: String,
     },
     Fwupd {
         device_id: String,
@@ -459,6 +507,28 @@ pub enum SourceLocator {
     UbuntuDrivers {
         driver: String,
     },
+    /// Mesmo formato de `DistroPackages`, para os demais pacotes do sistema.
+    SystemPackages {
+        manager: PackageManagerKind,
+        name: String,
+        version: String,
+    },
+    Snap {
+        name: String,
+        revision: String,
+    },
+    Flatpak {
+        installation: FlatpakInstallation,
+        flatpak_ref: String,
+        commit: Option<String>,
+    },
+    Winget {
+        id: String,
+        version: Option<String>,
+    },
+    VendorTool {
+        winget_id: String,
+    },
 }
 
 impl SourceLocator {
@@ -469,6 +539,19 @@ impl SourceLocator {
             Self::Fwupd { .. } => SourceKind::Fwupd,
             Self::DistroPackages { .. } => SourceKind::DistroPackages,
             Self::UbuntuDrivers { .. } => SourceKind::UbuntuDrivers,
+            Self::SystemPackages { .. } => SourceKind::SystemPackages,
+            Self::Snap { .. } => SourceKind::Snap,
+            Self::Flatpak { .. } => SourceKind::Flatpak,
+            Self::Winget { .. } => SourceKind::Winget,
+            Self::VendorTool { .. } => SourceKind::VendorTools,
         }
     }
+}
+
+/// Instalação do Flatpak: a do sistema exige root (vai para o worker); a do usuário, não.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum FlatpakInstallation {
+    System,
+    User,
 }

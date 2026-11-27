@@ -592,6 +592,7 @@ dependencies = [
  "hex",
  "insta",
  "jiff",
+ "libc",
  "pretty_assertions",
  "serde",
  "serde_json",

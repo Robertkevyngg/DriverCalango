@@ -9,12 +9,85 @@ use crate::error::Result;
 use crate::exec::{CommandSpec, ExitMeaning, Tool};
 use crate::paths::SystemPaths;
 use crate::plan::{RecordOp, Step, Verification, WindowsAction};
-use crate::platform::safe_path;
+use crate::platform::{create_dir_step, safe_path};
+use crate::validate::{SafePath, Sha256Digest};
 
 /// SIDs bem conhecidos (nomes como "Administradores" são localizados).
 const ADMINISTRATORS: &str = "*S-1-5-32-544";
 const SYSTEM: &str = "*S-1-5-18";
 const USERS: &str = "*S-1-5-32-545";
+
+/// Pasta protegida, sempre antes de qualquer plano: cria, recusa junções/links plantados por
+/// quem criou a pasta antes (ProgramData aceita pastas de qualquer usuário) e redefine dono
+/// e ACL por SID — Administradores e SYSTEM escrevem, Usuários só leem.
+pub(super) fn bootstrap(paths: &SystemPaths) -> Result<Vec<Step>> {
+    let mut steps = vec![
+        create_dir_step(&paths.root, false)?,
+        Step::record(
+            format!("Recusar links e junções dentro de {}", paths.root),
+            RecordOp::EnsureNoLinks {
+                path: safe_path(paths.root.clone())?,
+            },
+        ),
+    ];
+    for dir in [&paths.backups, &paths.audit, &paths.runs] {
+        steps.push(create_dir_step(dir, false)?);
+    }
+    // Dono = Administradores: se um usuário comum tiver criado a pasta antes
+    // ("squatting" em ProgramData), ele perde o controle sobre ela.
+    steps.push(Step::run(
+        icacls("Tornar Administradores donos da pasta protegida").args([
+            paths.root.as_str(),
+            "/setowner",
+            ADMINISTRATORS,
+            "/T",
+            "/C",
+            "/Q",
+        ]),
+    ));
+    steps.push(Step::run(
+        icacls("Restringir a ACL: Administradores e SYSTEM escrevem, Usuários só leem").args([
+            paths.root.as_str(),
+            "/inheritance:r",
+            "/grant:r",
+            &format!("{ADMINISTRATORS}:(OI)(CI)F"),
+            &format!("{SYSTEM}:(OI)(CI)F"),
+            &format!("{USERS}:(OI)(CI)RX"),
+            "/T",
+            "/C",
+            "/Q",
+        ]),
+    ));
+    // Cópias de pacotes locais: nem leitura para Usuários (o worker copia de uma pasta do
+    // usuário; mesmo que alguém o engane para copiar um arquivo protegido, ninguém o lê ali).
+    let packages = paths.join(&paths.runs, &["packages"]);
+    steps.push(create_dir_step(&packages, true)?);
+    steps.push(Step::run(
+        icacls("Pacotes copiados: só Administradores e SYSTEM acessam").args([
+            packages.as_str(),
+            "/inheritance:r",
+            "/grant:r",
+            &format!("{ADMINISTRATORS}:(OI)(CI)F"),
+            &format!("{SYSTEM}:(OI)(CI)F"),
+            "/T",
+            "/C",
+            "/Q",
+        ]),
+    ));
+    Ok(steps)
+}
+
+/// Cópia de um pacote local dentro da pasta protegida: `runs\packages\<sha256[..16]>\`.
+fn staged(
+    paths: &SystemPaths,
+    inf: &SafePath,
+    digest: &Sha256Digest,
+) -> Result<(SafePath, SafePath)> {
+    let hex = digest.to_string();
+    let dir = paths.join(&paths.runs, &["packages", &hex[..16]]);
+    let staged_inf = paths.join(&dir, &[inf.file_name()]);
+    Ok((safe_path(dir)?, safe_path(staged_inf)?))
+}
 
 pub(super) fn compile(
     action: &WindowsAction,
@@ -22,44 +95,6 @@ pub(super) fn compile(
     wu: WindowsUpdateOptions,
 ) -> Result<Vec<Step>> {
     Ok(match action {
-        WindowsAction::PrepareSecureStore => {
-            let mut steps = Vec::new();
-            for dir in [&paths.root, &paths.backups, &paths.audit, &paths.runs] {
-                steps.push(Step::record(
-                    format!("Criar {dir}"),
-                    RecordOp::CreateDir {
-                        path: safe_path(dir.clone())?,
-                    },
-                ));
-            }
-            // Dono = Administradores: se um usuário comum tiver criado a pasta antes
-            // ("squatting" em ProgramData), ele perde o controle sobre ela.
-            steps.push(Step::run(
-                icacls("Tornar Administradores donos da pasta protegida").args([
-                    paths.root.as_str(),
-                    "/setowner",
-                    ADMINISTRATORS,
-                    "/T",
-                    "/C",
-                    "/Q",
-                ]),
-            ));
-            steps.push(Step::run(
-                icacls("Restringir a ACL: Administradores e SYSTEM escrevem, Usuários só leem")
-                    .args([
-                        paths.root.as_str(),
-                        "/inheritance:r",
-                        "/grant:r",
-                        &format!("{ADMINISTRATORS}:(OI)(CI)F"),
-                        &format!("{SYSTEM}:(OI)(CI)F"),
-                        &format!("{USERS}:(OI)(CI)RX"),
-                        "/T",
-                        "/C",
-                        "/Q",
-                    ]),
-            ));
-            steps
-        }
         WindowsAction::CreateRestorePoint { label } => vec![Step::run(
             privileged_script(
                 "win.restore-point",
@@ -72,6 +107,7 @@ pub(super) fn compile(
         WindowsAction::ExportDriver {
             published_name,
             slot,
+            ..
         } => {
             let dir = paths.join(
                 &paths.backup_staging(slot),
@@ -82,6 +118,7 @@ pub(super) fn compile(
                     format!("Criar {dir}"),
                     RecordOp::CreateDir {
                         path: safe_path(dir.clone())?,
+                        private: false,
                     },
                 ),
                 Step::run(
@@ -100,37 +137,57 @@ pub(super) fn compile(
             inf,
             inf_sha256,
             policy,
-        } => vec![
-            Step::verify(
-                format!("Conferir o SHA-256 de {inf}"),
-                Verification::Sha256 {
-                    path: inf.clone(),
-                    expected: *inf_sha256,
-                },
-            ),
-            Step::verify(
-                format!("Verificar a assinatura ({policy}) do catálogo referenciado por {inf}"),
-                Verification::DriverPackageSignature {
-                    inf: inf.clone(),
-                    policy: *policy,
-                },
-            ),
-        ],
-        WindowsAction::InstallDriverPackage { inf, inf_sha256 } => vec![
-            // Conferido de novo imediatamente antes de instalar (sem TOCTOU).
-            Step::verify(
-                format!("Conferir o SHA-256 de {inf} antes de instalar"),
-                Verification::Sha256 {
-                    path: inf.clone(),
-                    expected: *inf_sha256,
-                },
-            ),
-            Step::run(pnputil(format!("Instalar o pacote de driver {inf}")).args([
-                "/add-driver",
-                inf.as_str(),
-                "/install",
-            ])),
-        ],
+        } => {
+            let (dir, copy) = staged(paths, inf, inf_sha256)?;
+            let source = inf
+                .parent()
+                .map_or_else(|| inf.to_string(), |p| p.to_string());
+            vec![
+                Step::record(
+                    format!("Copiar o pacote de {source} para {dir} (só administradores escrevem)"),
+                    RecordOp::StagePackage {
+                        inf: inf.clone(),
+                        dest: dir,
+                    },
+                ),
+                Step::verify(
+                    format!("Conferir o SHA-256 de {copy}"),
+                    Verification::Sha256 {
+                        path: copy.clone(),
+                        expected: *inf_sha256,
+                    },
+                ),
+                Step::verify(
+                    format!(
+                        "Verificar a assinatura ({policy}) do catálogo referenciado por {copy}"
+                    ),
+                    Verification::DriverPackageSignature {
+                        inf: copy,
+                        policy: *policy,
+                    },
+                ),
+            ]
+        }
+        WindowsAction::InstallDriverPackage { inf, inf_sha256 } => {
+            // Instala a cópia verificada; o hash é conferido de novo logo antes.
+            let (_, copy) = staged(paths, inf, inf_sha256)?;
+            vec![
+                Step::verify(
+                    format!("Conferir o SHA-256 de {copy} antes de instalar"),
+                    Verification::Sha256 {
+                        path: copy.clone(),
+                        expected: *inf_sha256,
+                    },
+                ),
+                Step::run(
+                    pnputil(format!("Instalar o pacote de driver {copy}")).args([
+                        "/add-driver",
+                        copy.as_str(),
+                        "/install",
+                    ]),
+                ),
+            ]
+        }
         WindowsAction::InstallWindowsUpdate {
             update_id,
             revision,
@@ -215,7 +272,7 @@ mod tests {
     use crate::backup::BackupId;
     use crate::exec::{Privilege, display_args};
     use crate::plan::{SignaturePolicy, StepKind};
-    use crate::validate::{BackupSlotName, OemInf, RestorePointLabel, SafePath, Sha256Digest};
+    use crate::validate::{BackupSlotName, DeviceInstanceId, OemInf, RestorePointLabel};
 
     fn paths() -> SystemPaths {
         SystemPaths::windows(r"C:\ProgramData")
@@ -226,13 +283,16 @@ mod tests {
         let inf = SafePath::from_str(r"C:\Drivers\Intel\Netwtw10.inf").unwrap();
         let digest = Sha256Digest::of(b"inf");
         vec![
-            WindowsAction::PrepareSecureStore,
             WindowsAction::CreateRestorePoint {
                 label: RestorePointLabel::from_str("DriverCalango: antes de 1 alteração").unwrap(),
             },
             WindowsAction::ExportDriver {
                 published_name: OemInf::from_str("oem42.inf").unwrap(),
                 slot: slot.clone(),
+                device: DeviceInstanceId::from_str(
+                    r"PCI\VEN_10DE&DEV_2520&SUBSYS_0A1C1028\4&1A2B3C4D&0&0008",
+                )
+                .unwrap(),
             },
             WindowsAction::VerifyDriverPackage {
                 inf: inf.clone(),
@@ -270,7 +330,7 @@ mod tests {
     #[test]
     fn install_rechecks_the_hash_right_before_pnputil() {
         let steps = compile(
-            &sample_actions()[4],
+            &sample_actions()[3],
             &paths(),
             WindowsUpdateOptions::default(),
         )
@@ -280,6 +340,42 @@ mod tests {
             StepKind::Verify(Verification::Sha256 { .. })
         ));
         assert!(matches!(steps[1].kind, StepKind::Run(_)));
+    }
+
+    #[test]
+    fn local_packages_are_verified_and_installed_from_the_protected_copy() {
+        let actions = sample_actions();
+        let verify = compile(&actions[2], &paths(), WindowsUpdateOptions::default()).unwrap();
+        let install = compile(&actions[3], &paths(), WindowsUpdateOptions::default()).unwrap();
+        let StepKind::Record(RecordOp::StagePackage { dest, .. }) = &verify[0].kind else {
+            panic!("primeiro passo deve copiar o pacote");
+        };
+        assert!(
+            dest.as_str()
+                .starts_with(r"C:\ProgramData\DriverCalango\runs\packages\")
+        );
+        let StepKind::Run(pnputil) = &install[1].kind else {
+            panic!("esperado pnputil");
+        };
+        assert!(
+            pnputil.args[1].starts_with(dest.as_str()),
+            "{:?}",
+            pnputil.args
+        );
+    }
+
+    #[test]
+    fn bootstrap_refuses_links_before_changing_acls() {
+        let steps = bootstrap(&paths()).unwrap();
+        let no_links = steps
+            .iter()
+            .position(|s| matches!(s.kind, StepKind::Record(RecordOp::EnsureNoLinks { .. })))
+            .unwrap();
+        let first_icacls = steps
+            .iter()
+            .position(|s| matches!(&s.kind, StepKind::Run(spec) if spec.tool == Tool::Icacls))
+            .unwrap();
+        assert!(no_links < first_icacls);
     }
 
     #[test]
