@@ -15,6 +15,7 @@ mod dry_run;
 mod elevate;
 mod locate;
 mod process;
+mod recording;
 
 pub use auditing::AuditingRunner;
 pub use auditing::{command_line, display_args};
@@ -22,6 +23,7 @@ pub use dry_run::DryRunRunner;
 pub use elevate::{ElevatorOptions, UnixElevator, WindowsElevator, native_elevator};
 pub use locate::{SystemToolLocator, ToolLocator};
 pub use process::{DEFAULT_MAX_OUTPUT, ProcessRunner};
+pub use recording::{RecordingRunner, redacted_stdout};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;

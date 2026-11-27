@@ -304,11 +304,14 @@ mod tests {
         let store = FsBackupStore::new(tmp.path());
         let id = make(&store, 2, "a", b"x");
         let path = tmp.path().join(id.0.as_str()).join(MANIFEST_FILE);
-        let text = fs::read_to_string(&path)
-            .unwrap()
-            .replace("drivers/x.inf", "../../etc/passwd");
-        fs::write(&path, text).unwrap();
-        assert!(store.load(&id).is_err());
+        // Adultera pelo JSON (no Windows o caminho gravado usa `\`).
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        for evil in ["../../etc/passwd", "/etc/passwd"] {
+            manifest["entries"][0]["files"][0]["path"] = serde_json::json!(evil);
+            fs::write(&path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+            assert!(store.load(&id).is_err(), "{evil}");
+        }
         assert!(
             store.list().unwrap().is_empty(),
             "inválido fica fora da lista"

@@ -156,7 +156,10 @@ async fn run(cli: Cli) -> ExitCode {
         Command::Backup(args) => session.backup(args).await,
         Command::Backups(args) => session.backups(args),
         Command::Rollback(args) => session.rollback(args).await,
-        Command::Doctor => session.doctor().await,
+        Command::Doctor(args) if args.collect_fixtures.is_some() => {
+            session.collect_fixtures(args).await
+        }
+        Command::Doctor(_) => session.doctor().await,
         Command::SelfUpdate(args) => session.self_update(args).await,
     };
     match result {

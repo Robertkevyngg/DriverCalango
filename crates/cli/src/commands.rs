@@ -96,9 +96,22 @@ impl Session {
         sources: Option<&SourceArgs>,
         allow_without_restore_point: bool,
     ) -> Result<Engine> {
+        self.engine_recording(sources, allow_without_restore_point, None)
+    }
+
+    /// Igual a [`Self::engine`], gravando a saída de cada comando em `record` (se houver).
+    fn engine_recording(
+        &self,
+        sources: Option<&SourceArgs>,
+        allow_without_restore_point: bool,
+        record: Option<&std::path::Path>,
+    ) -> Result<Engine> {
         let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
-        let runner: Arc<dyn CommandRunner> =
-            Arc::new(DryRunRunner::new(self.real_runner(&locator)));
+        let mut real = self.real_runner(&locator);
+        if let Some(dir) = record {
+            real = Arc::new(calango_core::exec::RecordingRunner::new(real, dir));
+        }
+        let runner: Arc<dyn CommandRunner> = Arc::new(DryRunRunner::new(real));
         let backend = native_backend(BackendEnv {
             runner,
             locator,
@@ -510,6 +523,48 @@ impl Session {
         let preview = engine.preview(&plan, &self.ctx).await?;
         self.run_elevated(&engine, &report, &preview, &args.apply)
             .await
+    }
+
+    /// `doctor --collect-fixtures <pasta>`: scan + busca gravando as saídas reais.
+    pub async fn collect_fixtures(&self, args: &crate::args::DoctorArgs) -> Result<Outcome> {
+        let Some(dir) = &args.collect_fixtures else {
+            return self.doctor().await;
+        };
+        if dir.exists()
+            && std::fs::read_dir(dir)
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(true)
+        {
+            return Err(UsageError(format!(
+                "{} já existe e não está vazia; escolha uma pasta nova",
+                dir.display()
+            ))
+            .into());
+        }
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("não foi possível criar {}", dir.display()))?;
+        let engine = self.engine_recording(None, false, Some(dir))?;
+        let report = engine
+            .scan(&ScanOptions::default(), &self.ctx)
+            .await
+            .context("falha no scan")?;
+        let search = engine.find_updates(&report, &[], &self.ctx).await;
+        std::fs::write(dir.join("scan.json"), serde_json::to_vec_pretty(&report)?)?;
+        std::fs::write(
+            dir.join("updates.json"),
+            serde_json::to_vec_pretty(&search)?,
+        )?;
+        let files = std::fs::read_dir(dir).map(Iterator::count).unwrap_or(0);
+        if self.json {
+            Self::print_json(&json!({ "dir": dir, "files": files }))?;
+        } else {
+            println!("{files} arquivo(s) gravado(s) em {}.", dir.display());
+            println!(
+                "Revise antes de compartilhar: MachineGuid e números de série foram removidos das saídas JSON, \
+                 mas nomes de dispositivos e pacotes continuam lá."
+            );
+        }
+        Ok(Outcome::Success)
     }
 
     pub async fn doctor(&self) -> Result<Outcome> {

@@ -563,6 +563,7 @@ thread da UI (egui)                         runtime tokio (2 threads, criado no 
 | `calango backups [--verify <id>]` | Lista os backups (sem root) ou confere os SHA-256 de um |
 | `calango rollback <id> [--dry-run] [--yes]` | Volta ao backup, fazendo antes um backup do estado atual |
 | `calango doctor` | Ferramentas encontradas, privilégio, distro/gerenciador, Proteção do Sistema, WSUS, pastas |
+| `calango doctor --collect-fixtures <pasta>` | Scan + busca gravando a saída real de cada comando (sem MachineGuid/números de série), para anexar a um relato de problema — vira fixture de teste |
 | `calango self-update [--check] [--yes]` | Versão nova no GitHub; instala só com assinatura válida (Etapa 5) |
 | `calango __worker …` | Oculto: o worker elevado (iniciado pelo próprio DriverCalango) |
 
@@ -607,7 +608,6 @@ pasta local de `.inf` num Windows real.
 Pendências conhecidas (não prometidas como feitas):
 
 - APIs de download dos fabricantes de GPU: não implementadas de propósito (§6.3).
-- `doctor --collect-fixtures` (coletar saídas reais para relatório de bug).
 - Assinatura Authenticode dos `.exe`/`.msi` (evita o aviso do SmartScreen; exige certificado).
 - Secure Boot + DKMS: detectar (`mokutil --sb-state`) e avisar antes de instalar módulo.
 - zypper (openSUSE); i18n além do pt-BR.

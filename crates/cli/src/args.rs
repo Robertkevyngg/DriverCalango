@@ -50,7 +50,7 @@ pub enum Command {
     /// Volta ao estado de um backup (fazendo antes um backup do estado atual).
     Rollback(RollbackArgs),
     /// Ferramentas disponíveis, privilégios e pastas usadas.
-    Doctor,
+    Doctor(DoctorArgs),
     /// Procura uma versão nova do DriverCalango e a instala (assinatura conferida).
     SelfUpdate(SelfUpdateArgs),
 }
@@ -207,6 +207,15 @@ pub struct RollbackArgs {
 
     #[command(flatten)]
     pub apply: ApplyArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Grava nesta pasta (nova) a saída de cada comando de leitura — scan e busca de
+    /// atualizações — para anexar a um relato de problema. MachineGuid e números de série
+    /// são removidos; revise antes de compartilhar.
+    #[arg(long, value_name = "PASTA")]
+    pub collect_fixtures: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

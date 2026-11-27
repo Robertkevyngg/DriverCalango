@@ -39,6 +39,7 @@ calango backups                              # lista os backups (sem privilégio
 calango rollback <ID> --dry-run              # volta ao estado de um backup
 calango self-update --check                  # há versão nova do DriverCalango?
 calango doctor                               # ferramentas, privilégios e pastas
+calango doctor --collect-fixtures ./saidas   # saídas reais dos comandos, para relatar um problema
 ```
 
 Qualquer comando aceita `--json`; `--yes` confirma sem perguntar (obrigatório fora de um
