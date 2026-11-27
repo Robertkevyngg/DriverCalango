@@ -264,6 +264,9 @@ pub enum CommonAction {
     /// Calcula o SHA-256 de tudo o que foi coletado, grava o manifesto e publica o backup
     /// (diretório temporário + rename atômico). Fecha a fase `Backup`.
     CommitBackup { slot: BackupSlotName },
+    /// Remove um backup antigo da pasta protegida. Só é aceito em planos exclusivos de
+    /// remoção (nunca misturado com instalações ou rollback).
+    DeleteBackup { backup: BackupId },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -414,6 +417,7 @@ impl PrivilegedAction {
                 | LinuxAction::FlatpakRollback { .. } => Phase::Apply,
             },
             Self::Common(CommonAction::CommitBackup { .. }) => Phase::Backup,
+            Self::Common(CommonAction::DeleteBackup { .. }) => Phase::Apply,
         }
     }
 
@@ -582,6 +586,9 @@ impl PrivilegedAction {
             },
             Self::Common(CommonAction::CommitBackup { slot }) => {
                 format!("Conferir (SHA-256) e publicar o backup {slot}")
+            }
+            Self::Common(CommonAction::DeleteBackup { backup }) => {
+                format!("Apagar o backup antigo {backup}")
             }
         }
     }
@@ -772,7 +779,31 @@ impl ExecutionPlan {
             }
         }
 
-        let installs = self.actions.iter().any(|a| a.phase() == Phase::Apply);
+        let has_delete = self.actions.iter().any(|a| {
+            matches!(
+                a.action,
+                PrivilegedAction::Common(CommonAction::DeleteBackup { .. })
+            )
+        });
+        let has_other = self.actions.iter().any(|a| {
+            !matches!(
+                a.action,
+                PrivilegedAction::Common(CommonAction::DeleteBackup { .. })
+            )
+        });
+        if has_delete && has_other {
+            return reject(
+                "remoção de backups não pode ser misturada com outras ações no mesmo plano",
+            );
+        }
+
+        let installs = self.actions.iter().any(|a| {
+            a.phase() == Phase::Apply
+                && !matches!(
+                    a.action,
+                    PrivilegedAction::Common(CommonAction::DeleteBackup { .. })
+                )
+        });
         if installs && commit_at.is_none() {
             return reject("instalação sem backup (falta o CommitBackup)");
         }
@@ -859,6 +890,8 @@ pub enum RecordOp {
     StagePackage { inf: SafePath, dest: SafePath },
     /// Grava o manifesto e publica o backup (diretório temporário + rename atômico).
     CommitBackup { slot: BackupSlotName },
+    /// Remove um backup antigo da pasta protegida.
+    DeleteBackup { backup: BackupId },
 }
 
 /// Resultado devolvido pelo worker elevado.
@@ -1192,5 +1225,44 @@ mod tests {
         valid_win
             .validate(Platform::Windows, &host(), Timestamp::now())
             .unwrap();
+    }
+
+    #[test]
+    fn delete_backup_plan_must_be_isolated_from_installs() {
+        let now = Timestamp::now();
+        let make = |actions: Vec<(PrivilegedAction, OnFailure)>| ExecutionPlan {
+            schema_version: SCHEMA_VERSION,
+            id: PlanId(Uuid::now_v7()),
+            created_at: now,
+            expires_at: now.checked_add(ExecutionPlan::DEFAULT_TTL).unwrap(),
+            platform: Platform::Linux,
+            host: host(),
+            actions: actions
+                .into_iter()
+                .enumerate()
+                .map(|(i, (action, on_failure))| PlannedAction {
+                    id: u32::try_from(i).unwrap(),
+                    target: None,
+                    action,
+                    on_failure,
+                })
+                .collect(),
+        };
+        let del = PrivilegedAction::Common(CommonAction::DeleteBackup {
+            backup: BackupId(slot()),
+        });
+        // Remoção isolada de backups: válida sem precisar criar outro backup antes.
+        make(vec![(del.clone(), OnFailure::SkipTarget)])
+            .validate(Platform::Linux, &host(), Timestamp::now())
+            .unwrap();
+        // Misturada com CommitBackup ou instalação: rejeitada.
+        assert!(
+            make(vec![
+                (commit(), OnFailure::AbortPlan),
+                (del, OnFailure::SkipTarget),
+            ])
+            .validate(Platform::Linux, &host(), Timestamp::now())
+            .is_err()
+        );
     }
 }

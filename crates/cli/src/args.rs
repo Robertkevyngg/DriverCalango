@@ -210,8 +210,23 @@ pub struct BackupArgs {
 #[derive(Debug, Args)]
 pub struct BackupsArgs {
     /// Recalcula o SHA-256 de todos os arquivos deste backup.
-    #[arg(long, value_name = "ID")]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["delete", "delete_old"])]
     pub verify: Option<String>,
+
+    /// Apaga um ou mais backups específicos (pode repetir; roda no worker elevado).
+    #[arg(long, value_name = "ID", conflicts_with = "delete_old")]
+    pub delete: Vec<String>,
+
+    /// Apaga todos os backups antigos, mantendo os N mais recentes (padrão: 1).
+    #[arg(long)]
+    pub delete_old: bool,
+
+    /// Quantos backups mais recentes manter com `--delete-old` (mínimo 1).
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(usize), requires = "delete_old")]
+    pub keep: usize,
+
+    #[command(flatten)]
+    pub apply: ApplyArgs,
 }
 
 #[derive(Debug, Args)]

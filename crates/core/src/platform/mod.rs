@@ -104,6 +104,24 @@ pub struct ProbeOutcome {
     pub warnings: Vec<ScanWarning>,
 }
 
+impl ProbeOutcome {
+    /// Relatório mínimo (sem inventário de hardware) para planos que só precisam da
+    /// identidade da máquina e das ferramentas, como apagar backups antigos.
+    pub fn into_minimal_report(self) -> ScanReport {
+        let now = jiff::Timestamp::now();
+        ScanReport {
+            schema_version: crate::model::SCHEMA_VERSION,
+            id: uuid::Uuid::now_v7(),
+            started_at: now,
+            finished_at: now,
+            system: self.system,
+            capabilities: self.capabilities,
+            inventory: Inventory::default(),
+            warnings: self.warnings,
+        }
+    }
+}
+
 /// Resultado bruto do scan; o `Engine` acrescenta id e horários para formar o [`ScanReport`].
 #[derive(Debug, Clone)]
 pub struct ScanOutcome {
@@ -316,6 +334,12 @@ pub(crate) fn compile_common(action: &CommonAction) -> Vec<Step> {
                 "Gravar manifest.json (com o SHA-256 de cada arquivo) e publicar o backup {slot}"
             ),
             RecordOp::CommitBackup { slot: slot.clone() },
+        )],
+        CommonAction::DeleteBackup { backup } => vec![Step::record(
+            format!("Apagar o backup {backup} da pasta protegida"),
+            RecordOp::DeleteBackup {
+                backup: backup.clone(),
+            },
         )],
     }
 }

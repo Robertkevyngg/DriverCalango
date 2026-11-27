@@ -538,6 +538,9 @@ fn record(op: &RecordOp) -> String {
         RecordOp::CommitBackup { slot } => {
             format!("gravar manifest.json (SHA-256 de cada arquivo) e publicar o backup {slot}")
         }
+        RecordOp::DeleteBackup { backup } => {
+            format!("apagar permanentemente o backup {backup} da pasta protegida")
+        }
     }
 }
 

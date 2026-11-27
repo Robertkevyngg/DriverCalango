@@ -298,6 +298,9 @@ pub trait BackupStore: Send + Sync + fmt::Debug {
     /// Grava o manifesto e publica o backup atomicamente.
     fn commit(&self, slot: BackupSlot, manifest: &BackupManifest) -> Result<BackupId>;
 
+    /// Remove um backup específico pelo ID (só no worker elevado).
+    fn delete(&self, id: &BackupId) -> Result<()>;
+
     /// Remove backups antigos; nunca o mais recente de cada alvo.
     fn prune(&self, policy: &RetentionPolicy) -> Result<Vec<BackupId>>;
 }

@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::audit::{AuditEvent, AuditRecord, AuditSink};
-use crate::backup::BackupManifest;
+use crate::backup::{BackupId, BackupManifest};
 use crate::error::{CoreError, Result};
 use crate::exec::{CommandRunner, Elevator, ExecError, ExitMeaning, Privilege};
 use crate::integrity::Verified;
@@ -19,9 +19,9 @@ use crate::model::{
     RiskLevel, SCHEMA_VERSION, ScanReport, ScanWarning, SourceKind, UpdateCandidate, UpdateTarget,
 };
 use crate::plan::{
-    ActionResult, ActionStatus, ExecutionPlan, ExecutionReport, LinuxAction, OnFailure, Phase,
-    PlanId, PlanOutcome, PlannedAction, PrivilegedAction, Step, StepKind, UserPlan,
-    UserPlannedAction, WindowsAction,
+    ActionResult, ActionStatus, CommonAction, ExecutionPlan, ExecutionReport, LinuxAction,
+    OnFailure, Phase, PlanId, PlanOutcome, PlannedAction, PrivilegedAction, Step, StepKind,
+    UserPlan, UserPlannedAction, WindowsAction,
 };
 use crate::platform::{
     Availability, PlanAction, PlatformBackend, ProbeOutcome, ScanOptions, Simulation, TrustModel,
@@ -378,6 +378,33 @@ impl Engine {
         let slot = slot_name(Timestamp::now(), id)?;
         let actions = self.backend.plan_backup(report, targets, &slot)?;
         self.build_plan(report, id, actions.into_iter().map(|a| (a, None)))
+    }
+
+    /// Plano exclusivo de remoção de backup(s) antigo(s) da pasta protegida.
+    pub fn plan_delete_backups(
+        &self,
+        report: &ScanReport,
+        backups: &[BackupId],
+    ) -> Result<ExecutionPlan> {
+        let mut seen = std::collections::BTreeSet::new();
+        let unique: Vec<BackupId> = backups
+            .iter()
+            .filter(|id| seen.insert((*id).clone()))
+            .cloned()
+            .collect();
+        if unique.is_empty() {
+            return Err(CoreError::Policy(
+                "nenhum backup selecionado para apagar".into(),
+            ));
+        }
+        let id = PlanId(Uuid::now_v7());
+        let actions = unique.into_iter().map(|backup| {
+            (
+                PrivilegedAction::Common(CommonAction::DeleteBackup { backup }),
+                None,
+            )
+        });
+        self.build_plan(report, id, actions)
     }
 
     /// Rollback para um backup **verificado**. Antes de restaurar, faz backup do estado atual

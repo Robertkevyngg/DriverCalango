@@ -508,7 +508,7 @@ impl Session {
             .await
     }
 
-    pub fn backups(&self, args: &BackupsArgs) -> Result<Outcome> {
+    pub async fn backups(&self, args: &BackupsArgs) -> Result<Outcome> {
         let paths = SystemPaths::native();
         let store = FsBackupStore::new(&paths.backups);
         if let Some(id) = &args.verify {
@@ -527,6 +527,40 @@ impl Session {
             return Ok(Outcome::Success);
         }
         let list = store.list()?;
+        if !args.delete.is_empty() || args.delete_old {
+            let to_delete: Vec<BackupId> = if args.delete_old {
+                let keep = args.keep.max(1);
+                list.iter().skip(keep).map(|b| b.id.clone()).collect()
+            } else {
+                let mut ids = Vec::with_capacity(args.delete.len());
+                for raw in &args.delete {
+                    let id = parse_backup_id(raw)?;
+                    if !list.iter().any(|b| b.id == id) {
+                        return Err(UsageError(format!(
+                            "backup não encontrado: {id} (veja `calango backups`)"
+                        ))
+                        .into());
+                    }
+                    ids.push(id);
+                }
+                ids
+            };
+            if to_delete.is_empty() {
+                if self.json {
+                    Self::print_json(&json!({ "deleted": [], "kept": list.len() }))?;
+                } else {
+                    println!("Nenhum backup antigo para apagar.");
+                }
+                return Ok(Outcome::Success);
+            }
+            let engine = self.engine(None, false)?;
+            let report = engine.probe(&self.ctx).await?.into_minimal_report();
+            let plan = engine.plan_delete_backups(&report, &to_delete)?;
+            let preview = engine.preview(&plan, &self.ctx).await?;
+            return self
+                .run_elevated(&engine, &report, &preview, &args.apply)
+                .await;
+        }
         if self.json {
             Self::print_json(&list)?;
         } else {

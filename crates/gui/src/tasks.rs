@@ -41,6 +41,7 @@ pub enum PlanKind {
     Update,
     Backup,
     Rollback(BackupId),
+    DeleteBackups(Vec<BackupId>),
 }
 
 #[derive(Debug)]
@@ -336,6 +337,33 @@ pub async fn plan_rollback(services: Services, id: BackupId, ctx: OpContext) -> 
         let preview = engine.preview(&plan, &ctx).await?;
         anyhow::Ok(Planned {
             kind: PlanKind::Rollback(id),
+            plan: UpdatePlan {
+                elevated: Some(plan),
+                user: None,
+            },
+            preview: UpdatePreview {
+                elevated: Some(preview),
+                user: None,
+            },
+            report,
+        })
+    }
+    .await;
+    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
+}
+
+pub async fn plan_delete_backups(
+    services: Services,
+    backups: Vec<BackupId>,
+    ctx: OpContext,
+) -> Msg {
+    let result = async {
+        let engine = services.engine()?;
+        let report = engine.probe(&ctx).await?.into_minimal_report();
+        let plan = engine.plan_delete_backups(&report, &backups)?;
+        let preview = engine.preview(&plan, &ctx).await?;
+        anyhow::Ok(Planned {
+            kind: PlanKind::DeleteBackups(backups),
             plan: UpdatePlan {
                 elevated: Some(plan),
                 user: None,

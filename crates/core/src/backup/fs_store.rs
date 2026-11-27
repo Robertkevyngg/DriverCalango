@@ -179,6 +179,26 @@ impl BackupStore for FsBackupStore {
         Ok(id)
     }
 
+    fn delete(&self, id: &BackupId) -> Result<()> {
+        let dir = self.dir(id);
+        let meta = match fs::symlink_metadata(&dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Err(CoreError::Policy(format!("backup {id} não encontrado")));
+            }
+            Err(err) => return Err(io_error(&dir)(err)),
+        };
+        if fsutil::is_link(&meta) {
+            return Err(CoreError::Policy(format!(
+                "link simbólico recusado em {}",
+                dir.display()
+            )));
+        }
+        fsutil::remove_tree(&dir)?;
+        fsutil::sync_dir(&self.root);
+        Ok(())
+    }
+
     fn prune(&self, policy: &RetentionPolicy) -> Result<Vec<BackupId>> {
         let summaries = self.list()?; // do mais novo para o mais antigo
         // Protegidos: o mais novo de todos e o mais novo que contém cada alvo.
@@ -334,5 +354,21 @@ mod tests {
         assert_eq!(removed, [old_b]);
         let left: Vec<BackupId> = store.list().unwrap().into_iter().map(|s| s.id).collect();
         assert_eq!(left, [new_b, only_a]);
+    }
+
+    #[test]
+    fn delete_removes_only_target_backup_and_rejects_missing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsBackupStore::new(tmp.path());
+        let old = make(&store, 1, "a", b"1");
+        let newer = make(&store, 2, "a", b"2");
+
+        store.delete(&old).unwrap();
+        let left: Vec<BackupId> = store.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(left, [newer]);
+        assert!(
+            store.delete(&old).is_err(),
+            "backup já removido deve falhar"
+        );
     }
 }

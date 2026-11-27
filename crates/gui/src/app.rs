@@ -252,8 +252,12 @@ fn step_text(platform: Platform, step: &Step) -> String {
                 RecordOp::StateSnapshot { slot } => format!("registrar versões no backup {slot}"),
                 RecordOp::StagePackage { inf, dest } =>
                     format!("copiar o pacote de {inf} para {dest}"),
-                RecordOp::CommitBackup { slot } =>
-                    format!("publicar o backup {slot} (SHA-256 de cada arquivo)"),
+                RecordOp::CommitBackup { slot } => {
+                    format!("publicar o backup {slot} (SHA-256 de cada arquivo)")
+                }
+                RecordOp::DeleteBackup { backup } => {
+                    format!("apagar permanentemente o backup {backup}")
+                }
             }
         ),
     }
@@ -1264,10 +1268,13 @@ impl App {
 
     fn backups_tab(&mut self, ui: &mut Ui) {
         let vice = self.is_vice();
+        let old_backups: Vec<BackupId> =
+            self.backups.iter().skip(1).map(|b| b.id.clone()).collect();
+        let mut delete_old_clicked = false;
         theme::card_frame(vice)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if theme::gradient_button(ui, "Fazer backup agora…", self.busy.is_none(), vice)
                         .clicked()
                     {
@@ -1275,6 +1282,20 @@ impl App {
                     }
                     if theme::cyan_button(ui, "Recarregar", vice).clicked() {
                         self.tasks.spawn_blocking(tasks::list_backups);
+                    }
+                    let can_prune = !old_backups.is_empty() && self.busy.is_none();
+                    let prune_label = if old_backups.is_empty() {
+                        "Apagar antigos".to_owned()
+                    } else {
+                        format!("Apagar antigos ({})…", old_backups.len())
+                    };
+                    if theme::danger_button(ui, &prune_label, can_prune, vice)
+                        .on_hover_text(
+                            "Apaga todos os backups antigos mantendo o mais recente (abre a revisão antes)",
+                        )
+                        .clicked()
+                    {
+                        delete_old_clicked = true;
                     }
                     ui.add_space(8.0);
                     ui.label(
@@ -1291,6 +1312,12 @@ impl App {
                     );
                 });
             });
+        if delete_old_clicked {
+            self.start(
+                "Montando o plano de remoção de backups antigos…",
+                move |services, ctx| tasks::plan_delete_backups(services, old_backups, ctx),
+            );
+        }
         ui.add_space(10.0);
 
         if self.backups.is_empty() {
@@ -1308,18 +1335,24 @@ impl App {
             });
             return;
         }
-        let mut action: Option<(bool, BackupId)> = None;
+        enum RowAction {
+            Verify(BackupId),
+            Restore(BackupId),
+            Delete(BackupId),
+        }
+        let mut action: Option<RowAction> = None;
+        let can_mutate = self.busy.is_none();
         theme::card_frame(vice)
             .inner_margin(Margin::same(10))
             .show(ui, |ui| {
                 TableBuilder::new(ui)
                     .striped(true)
                     .resizable(true)
-                    .column(Column::initial(240.0))
+                    .column(Column::initial(260.0))
                     .column(Column::initial(125.0))
-                    .column(Column::initial(280.0).clip(true))
+                    .column(Column::initial(250.0).clip(true))
                     .column(Column::initial(75.0))
-                    .column(Column::initial(150.0).clip(true))
+                    .column(Column::initial(135.0).clip(true))
                     .column(Column::remainder())
                     .header(24.0, |mut header| {
                         for title in [
@@ -1328,7 +1361,7 @@ impl App {
                             "Itens",
                             "Tamanho",
                             "Ponto de restauração",
-                            "",
+                            "Ações",
                         ] {
                             header.col(|ui| {
                                 ui.label(RichText::new(title).strong().color(if vice {
@@ -1340,10 +1373,21 @@ impl App {
                         }
                     })
                     .body(|mut body| {
-                        for backup in &self.backups {
-                            body.row(26.0, |mut row| {
+                        for (index, backup) in self.backups.iter().enumerate() {
+                            body.row(28.0, |mut row| {
                                 row.col(|ui| {
-                                    ui.monospace(backup.id.to_string());
+                                    ui.horizontal(|ui| {
+                                        ui.monospace(backup.id.to_string());
+                                        if index == 0 && vice {
+                                            theme::pill(
+                                                ui,
+                                                "NOVO",
+                                                theme::PALM_MINT,
+                                                theme::PALM_MINT.gamma_multiply(0.16),
+                                                theme::PALM_MINT.gamma_multiply(0.65),
+                                            );
+                                        }
+                                    });
                                 });
                                 row.col(|ui| {
                                     ui.label(
@@ -1362,10 +1406,29 @@ impl App {
                                 row.col(|ui| {
                                     ui.horizontal(|ui| {
                                         if ui.small_button("Verificar").clicked() {
-                                            action = Some((false, backup.id.clone()));
+                                            action = Some(RowAction::Verify(backup.id.clone()));
                                         }
-                                        if ui.small_button("Restaurar…").clicked() {
-                                            action = Some((true, backup.id.clone()));
+                                        if ui
+                                            .add_enabled(
+                                                can_mutate,
+                                                egui::Button::new("Restaurar…").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            action = Some(RowAction::Restore(backup.id.clone()));
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                can_mutate,
+                                                egui::Button::new(
+                                                    RichText::new("Apagar…").color(theme::HEAT_RED),
+                                                )
+                                                .small(),
+                                            )
+                                            .on_hover_text("Apagar permanentemente este backup")
+                                            .clicked()
+                                        {
+                                            action = Some(RowAction::Delete(backup.id.clone()));
                                         }
                                     });
                                 });
@@ -1374,10 +1437,16 @@ impl App {
                     });
             });
         match action {
-            Some((false, id)) => self.tasks.spawn_blocking(move || tasks::verify_backup(id)),
-            Some((true, id)) => self.start(
+            Some(RowAction::Verify(id)) => {
+                self.tasks.spawn_blocking(move || tasks::verify_backup(id));
+            }
+            Some(RowAction::Restore(id)) => self.start(
                 "Conferindo o backup e montando o rollback…",
                 move |services, ctx| tasks::plan_rollback(services, id, ctx),
+            ),
+            Some(RowAction::Delete(id)) => self.start(
+                "Montando o plano de remoção do backup…",
+                move |services, ctx| tasks::plan_delete_backups(services, vec![id], ctx),
             ),
             None => {}
         }
@@ -1532,10 +1601,18 @@ impl App {
             return;
         };
         let mut decision: Option<bool> = None;
+        let is_delete = matches!(planned.kind, PlanKind::DeleteBackups(_));
         let title = match &planned.kind {
             PlanKind::Update => "Revisar a atualização".to_owned(),
             PlanKind::Backup => "Revisar o backup".to_owned(),
             PlanKind::Rollback(id) => format!("Revisar a restauração do backup {id}"),
+            PlanKind::DeleteBackups(ids) => {
+                if ids.len() == 1 {
+                    format!("Apagar backup {}", ids[0])
+                } else {
+                    format!("Apagar {} backups antigos", ids.len())
+                }
+            }
         };
         let response = egui::Modal::new(egui::Id::unique("drivercalango-review")).show(ctx, |ui| {
             ui.set_width(ctx.content_rect().width().min(920.0) - 80.0);
@@ -1606,6 +1683,13 @@ impl App {
                             action_section(ui, platform, action, vice);
                         }
                     }
+                    if is_delete {
+                        ui.add_space(6.0);
+                        ui.colored_label(
+                            theme::HEAT_RED,
+                            "⚠ Atenção: esta ação apaga o(s) backup(s) permanentemente; não será mais possível restaurar esse estado.",
+                        );
+                    }
                 });
             ui.add_space(8.0);
             ui.separator();
@@ -1632,7 +1716,12 @@ impl App {
             }
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if theme::gradient_button(ui, "Aplicar agora", true, vice).clicked() {
+                let confirm_clicked = if is_delete {
+                    theme::danger_button(ui, "Apagar permanentemente", true, vice).clicked()
+                } else {
+                    theme::gradient_button(ui, "Aplicar agora", true, vice).clicked()
+                };
+                if confirm_clicked {
                     decision = Some(true);
                 }
                 if ui.button("Cancelar").clicked() {
@@ -1646,8 +1735,13 @@ impl App {
         match decision {
             Some(true) => {
                 if let Some(planned) = self.planned.take() {
+                    let busy_label = if matches!(planned.kind, PlanKind::DeleteBackups(_)) {
+                        "Apagando backup(s)…"
+                    } else {
+                        "Aplicando (backup primeiro)…"
+                    };
                     self.tab = Tab::Log;
-                    self.start("Aplicando (backup primeiro)…", move |services, ctx| {
+                    self.start(busy_label, move |services, ctx| {
                         tasks::apply(services, planned, ctx)
                     });
                 }

@@ -112,6 +112,9 @@ pub enum AuditEvent {
         files: usize,
         bytes: u64,
     },
+    BackupDeleted {
+        backup: BackupId,
+    },
     PlanFinished {
         outcome: PlanOutcome,
     },

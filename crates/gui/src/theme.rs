@@ -574,6 +574,66 @@ pub fn cyan_button(ui: &mut Ui, label: &str, vice: bool) -> Response {
     response
 }
 
+/// Botão de ação destrutiva (ex.: apagar backups antigos) com contorno vermelho-neon.
+pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool, vice: bool) -> Response {
+    if !vice {
+        return ui.add_enabled(
+            enabled,
+            egui::Button::new(RichText::new(label).color(HEAT_RED)),
+        );
+    }
+    let font = FontId::proportional(13.0);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), HEAT_RED);
+    let desired = Vec2::new(
+        (galley.size().x + 24.0).max(96.0),
+        (galley.size().y + 14.0).max(32.0),
+    );
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(desired, sense);
+    if ui.is_rect_visible(rect) {
+        let hovered = enabled && response.hovered();
+        let fill = if !enabled {
+            Color32::from_rgb(35, 24, 56)
+        } else if response.is_pointer_button_down_on() {
+            HEAT_RED.gamma_multiply(0.28)
+        } else if hovered {
+            HEAT_RED.gamma_multiply(0.18)
+        } else {
+            BG_CARD
+        };
+        let stroke = if !enabled {
+            Stroke::new(1.0, BORDER_SUBTLE)
+        } else {
+            Stroke::new(
+                if hovered { 1.4 } else { 1.0 },
+                if hovered {
+                    HEAT_RED
+                } else {
+                    HEAT_RED.gamma_multiply(0.65)
+                },
+            )
+        };
+        let fg = if !enabled {
+            TEXT_DIM
+        } else if hovered {
+            Color32::WHITE
+        } else {
+            HEAT_RED
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(8), fill);
+        painter.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
+        painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
+    }
+    response
+}
+
 /// Botão de aba na barra lateral, com faixa neon vertical ativa e badge numérico opcional.
 pub fn sidebar_tab(
     ui: &mut Ui,

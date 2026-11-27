@@ -38,6 +38,7 @@ calango update --all --dry-run               # o plano completo, comando a coman
 calango update --all                         # aplica: backup + atualização (pede a senha uma vez)
 calango update --candidate pkg:linux-firmware
 calango backups                              # lista os backups (sem privilégios)
+calango backups --delete-old --dry-run       # apaga backups antigos (mantém o mais recente)
 calango rollback <ID> --dry-run              # volta ao estado de um backup
 calango self-update --check                  # há versão nova do DriverCalango?
 calango doctor                               # ferramentas, privilégios e pastas

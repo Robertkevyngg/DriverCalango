@@ -460,6 +460,16 @@ impl Executor<'_> {
                 }
                 return Ok(StepEffect::Committed(id));
             }
+            RecordOp::DeleteBackup { backup } => {
+                self.store.delete(backup)?;
+                self.audit(
+                    AuditEvent::BackupDeleted {
+                        backup: backup.clone(),
+                    },
+                    state.plan_id,
+                    action_id,
+                );
+            }
         }
         Ok(StepEffect::None)
     }
@@ -813,5 +823,68 @@ mod tests {
             !runner.calls().iter().any(|c| c.key.0 == "win.pnputil"),
             "pnputil nunca deve rodar se a verificação falhou"
         );
+    }
+
+    #[tokio::test]
+    async fn delete_backup_removes_directory_and_records_audit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let slot = BackupSlotName::from_str("20261127T120000Z-0193a3f2").unwrap();
+        let runner = Arc::new(laptop_runner().on(
+            "pkg.snapshot",
+            FakeResponse::ok("linux-firmware\t1.0\tamd64\tinstall ok installed\n"),
+        ));
+        let backend = laptop_backend(runner.clone(), FixedToolLocator::all());
+        let store = FsBackupStore::new(tmp.path().join("backups"));
+        let mut paths = SystemPaths::linux();
+        paths.root = tmp.path().to_string_lossy().into_owned();
+        paths.backups = tmp.path().join("backups").to_string_lossy().into_owned();
+        let system = crate::platform::linux::tests::laptop_report(&backend)
+            .await
+            .system;
+        let audit = MemoryAuditSink::default();
+        let executor = Executor {
+            backend: &backend,
+            runner: &*runner,
+            store: &store,
+            paths: &paths,
+            system: &system,
+            audit: Some(&audit),
+        };
+        // Cria um backup real primeiro.
+        let create = plan(vec![
+            (
+                PrivilegedAction::Linux(LinuxAction::SnapshotState {
+                    slot: slot.clone(),
+                    manager: Some(PackageManagerKind::Apt),
+                    packages: vec![PackageName::from_str("linux-firmware").unwrap()],
+                    firmware: false,
+                    snaps: Vec::new(),
+                    flatpaks: Vec::new(),
+                }),
+                None,
+                OnFailure::AbortPlan,
+            ),
+            (
+                PrivilegedAction::Common(CommonAction::CommitBackup { slot }),
+                None,
+                OnFailure::AbortPlan,
+            ),
+        ]);
+        let created = executor.run(&create, &OpContext::detached()).await;
+        let id = created.backup.expect("backup criado");
+        assert_eq!(store.list().unwrap().len(), 1);
+
+        // Agora apaga o backup via CommonAction::DeleteBackup.
+        let delete = plan(vec![(
+            PrivilegedAction::Common(CommonAction::DeleteBackup { backup: id.clone() }),
+            None,
+            OnFailure::SkipTarget,
+        )]);
+        let deleted = executor.run(&delete, &OpContext::detached()).await;
+        assert_eq!(deleted.outcome, PlanOutcome::Completed);
+        assert!(store.list().unwrap().is_empty());
+        assert!(audit.records().iter().any(|r| {
+            matches!(&r.event, AuditEvent::BackupDeleted { backup } if backup == &id)
+        }));
     }
 }
