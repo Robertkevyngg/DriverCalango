@@ -1,0 +1,23 @@
+[package]
+name = "calango-gui"
+description = "Interface gráfica do DriverCalango (egui/eframe), sempre sem privilégios; varreduras e instalações rodam em background."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "calango-gui"
+path = "src/main.rs"
+
+[dependencies]
+calango-core.workspace = true
+eframe.workspace = true
+egui_extras.workspace = true
+anyhow.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+tracing.workspace = true
+
+[lints]
+workspace = true
