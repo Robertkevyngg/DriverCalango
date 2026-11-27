@@ -20,9 +20,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy, rustfmt
+      # Instala a toolchain fixada em rust-toolchain.toml (com rustfmt e clippy).
+      - name: toolchain
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
 
       - name: rustfmt

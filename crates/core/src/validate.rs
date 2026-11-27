@@ -103,14 +103,14 @@ validated_string!(
     /// Nome de pacote (interseção segura das regras de Debian, RPM e Arch).
     PackageName,
     "nome de pacote",
-    |s| check_token(s, 128, |c| c.is_ascii_alphanumeric() || "+-._@".contains(c))
+    |s| check_token(s, 128, package_name_char)
 );
 
 validated_string!(
     /// Versão exata de pacote (`1:2.3-4ubuntu1`, `550.90.07-1.fc40`, `20241210.b00a7f7e-1`).
     PackageVersion,
     "versão de pacote",
-    |s| check_token(s, 128, |c| c.is_ascii_alphanumeric() || "+-._:~^".contains(c))
+    |s| check_token(s, 128, package_version_char)
 );
 
 validated_string!(
@@ -130,28 +130,28 @@ validated_string!(
     /// Versão de firmware anunciada pelo fwupd (`1.2.3`, `0x0000001a`, `2.11`).
     FirmwareVersion,
     "versão de firmware",
-    |s| check_token(s, 64, |c| c.is_ascii_alphanumeric() || ".-_".contains(c))
+    |s| check_token(s, 64, firmware_version_char)
 );
 
 validated_string!(
     /// Driver do `ubuntu-drivers` (`nvidia:550`, `nvidia-driver-550-server`).
     UbuntuDriverName,
     "driver do ubuntu-drivers",
-    |s| check_token(s, 64, |c| c.is_ascii_lowercase() || c.is_ascii_digit() || ":-._".contains(c))
+    |s| check_token(s, 64, ubuntu_driver_char)
 );
 
 validated_string!(
     /// Release do kernel (`6.8.0-45-generic`, `6.11.5-300.fc41.x86_64`).
     KernelRelease,
     "release do kernel",
-    |s| check_token(s, 64, |c| c.is_ascii_alphanumeric() || "+-._".contains(c))
+    |s| check_token(s, 64, kernel_release_char)
 );
 
 validated_string!(
     /// Nome de diretório de backup — impede *path traversal* dentro da pasta de backups.
     BackupSlotName,
     "nome de backup",
-    |s| check_token(s, 64, |c| c.is_ascii_alphanumeric() || "-_".contains(c))
+    |s| check_token(s, 64, slot_name_char)
 );
 
 validated_string!(
@@ -243,6 +243,32 @@ impl fmt::Debug for Sha256Digest {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "Sha256Digest({self})")
     }
+}
+
+// Alfabetos permitidos (funções nomeadas: o rustfmt formata macros de forma diferente
+// entre versões, e closures longas dentro de `validated_string!` quebravam o `--check`).
+fn package_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "+-._@".contains(c)
+}
+
+fn package_version_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "+-._:~^".contains(c)
+}
+
+fn firmware_version_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || ".-_".contains(c)
+}
+
+fn ubuntu_driver_char(c: char) -> bool {
+    c.is_ascii_lowercase() || c.is_ascii_digit() || ":-._".contains(c)
+}
+
+fn kernel_release_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "+-._".contains(c)
+}
+
+fn slot_name_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || "-_".contains(c)
 }
 
 /// Token de 1..=`max` bytes ASCII, iniciado por letra ou dígito (nunca `-`, que viraria opção).

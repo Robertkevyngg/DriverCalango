@@ -1,0 +1,6 @@
+# Toolchain fixa para desenvolvimento e CI: rustfmt/clippy idênticos em qualquer máquina
+# (um lint novo do `stable` não quebra o build de surpresa). Atualize de propósito.
+# O MSRV declarado no Cargo.toml continua 1.95.
+[toolchain]
+channel = "1.97.0"
+components = ["rustfmt", "clippy"]
