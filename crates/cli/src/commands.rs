@@ -355,13 +355,13 @@ impl Session {
             if self.json {
                 Self::print_json(&json!({ "preview": preview, "excluded_high_risk": excluded }))?;
             } else {
-                render::preview(preview, selection, true);
+                render::preview(preview, selection, true, report.system.elevated);
                 println!("\nNada foi alterado (--dry-run).");
             }
             return Ok(Outcome::Success);
         }
         if !self.json {
-            render::preview(preview, selection, false);
+            render::preview(preview, selection, false, report.system.elevated);
         }
         if !self.confirm(apply)? {
             println!("Nada foi alterado.");

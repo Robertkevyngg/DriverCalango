@@ -302,7 +302,8 @@ fn action_lines(platform: Platform, action: &ActionPreview) {
 }
 
 /// Plano elevado: preparação fixa do worker + ações.
-pub fn plan_preview(preview: &PlanPreview, dry_run: bool) {
+/// `already_elevated`: o processo já é administrador/root (nenhum pedido de senha).
+pub fn plan_preview(preview: &PlanPreview, dry_run: bool, already_elevated: bool) {
     let platform = preview.plan.platform;
     let mode = if dry_run {
         "SIMULAÇÃO — nada será alterado"
@@ -311,13 +312,17 @@ pub fn plan_preview(preview: &PlanPreview, dry_run: bool) {
     };
     println!("Plano {}   {mode}", preview.plan.id);
     if preview.elevation_required {
-        println!(
-            "Um único pedido de elevação ({}) cobre o plano inteiro.",
-            match platform {
-                Platform::Windows => "UAC",
-                Platform::Linux => "pkexec ou sudo",
-            }
-        );
+        if already_elevated {
+            println!("Executando como administrador/root: o worker roda sem pedir senha.");
+        } else {
+            println!(
+                "Um único pedido de elevação ({}) cobre o plano inteiro.",
+                match platform {
+                    Platform::Windows => "UAC",
+                    Platform::Linux => "sudo, ou pkexec na interface gráfica",
+                }
+            );
+        }
     }
     println!();
     println!("  0  preparar  Pasta protegida do DriverCalango (sempre, antes de qualquer plano)");
@@ -332,9 +337,14 @@ pub fn plan_preview(preview: &PlanPreview, dry_run: bool) {
     );
 }
 
-pub fn preview(preview: &UpdatePreview, selection: Option<&SelectionOutcome>, dry_run: bool) {
+pub fn preview(
+    preview: &UpdatePreview,
+    selection: Option<&SelectionOutcome>,
+    dry_run: bool,
+    already_elevated: bool,
+) {
     if let Some(elevated) = &preview.elevated {
-        plan_preview(elevated, dry_run);
+        plan_preview(elevated, dry_run, already_elevated);
     }
     if let Some(user) = &preview.user {
         println!();
