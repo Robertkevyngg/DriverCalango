@@ -1,0 +1,54 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+
+      - name: rustfmt
+        if: runner.os == 'Linux'
+        run: cargo fmt --all -- --check
+      - name: clippy (workspace inteiro, GUI incluída)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: testes
+        run: cargo test --workspace
+
+      # Detecção real, somente leitura: valida os scripts PowerShell num Windows de verdade
+      # e o sysfs/lspci num Linux de verdade. Nada é alterado (a CLI só simula nesta etapa).
+      - name: smoke test — doctor
+        run: cargo run -q -p calango-cli -- doctor
+      - name: smoke test — scan
+        run: cargo run -q -p calango-cli -- scan
+      - name: smoke test — scan --json
+        shell: bash
+        run: cargo run -q -p calango-cli -- -q --json scan > scan-${{ runner.os }}.json
+      - name: smoke test — updates (fontes podem estar indisponíveis no runner)
+        continue-on-error: true
+        timeout-minutes: 10
+        run: cargo run -q -p calango-cli -- updates
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scan-${{ runner.os }}
+          path: scan-${{ runner.os }}.json
+          if-no-files-found: ignore

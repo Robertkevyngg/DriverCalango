@@ -28,6 +28,12 @@ pub const MANIFEST_FILE: &str = "manifest.json";
 #[serde(transparent)]
 pub struct BackupId(pub BackupSlotName);
 
+impl fmt::Display for BackupId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BackupManifest {
@@ -71,7 +77,7 @@ pub enum BackupContent {
     /// Windows: pacote exportado com `pnputil /export-driver`.
     ExportedDriver {
         published_name: OemInf,
-        driver: DriverInfo,
+        driver: Box<DriverInfo>,
     },
     /// Linux: versões exatas, para reinstalar pelo gerenciador da distro.
     PackageVersions {

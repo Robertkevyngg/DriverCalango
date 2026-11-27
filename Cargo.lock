@@ -576,6 +576,7 @@ dependencies = [
  "calango-core",
  "clap",
  "comfy-table",
+ "serde",
  "serde_json",
  "tokio",
  "tracing",

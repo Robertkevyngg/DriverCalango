@@ -11,7 +11,9 @@ edition = "2024"
 # Piso imposto pelo eframe/egui 0.37 (core e cli sozinhos aceitariam 1.89).
 rust-version = "1.95"
 repository = "https://github.com/robertkevyngg/DriverCalango"
-# license = "?"  -> decisão pendente (docs/ARCHITECTURE.md, seção 13)
+# Permissiva e reversível: código MIT/Apache pode entrar numa versão futura sob GPL,
+# o contrário exigiria o consentimento de todos os contribuidores.
+license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.dependencies]

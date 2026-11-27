@@ -1,0 +1,14 @@
+== /sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0 ==
+modalias : pci:v000010DEd00002520sv000017AAsd00003A5Abc03sc00i00
+vendor   : NVIDIA Corporation
+model    : GA106M [GeForce RTX 3060 Mobile / Max-Q]
+driver   : nvidia-driver-560 - distro non-free recommended
+driver   : nvidia-driver-550 - distro non-free
+driver   : nvidia-driver-535-server - distro non-free
+driver   : xserver-xorg-video-nouveau - distro free builtin
+
+== /sys/devices/pci0000:00/0000:00:14.3 ==
+modalias : pci:v00008086d0000A0F0sv00008086sd00000074bc02sc80i00
+vendor   : Intel Corporation
+model    : Wi-Fi 6 AX201
+driver   : backport-iwlwifi-dkms - distro free

@@ -1,20 +1,27 @@
 //! Trilha de auditoria: um registro JSON por evento (JSON Lines).
 //!
 //! Separada dos logs de diagnóstico (`tracing`): o log ajuda a depurar; a auditoria responde
-//! "o que foi alterado nesta máquina, quando e com qual comando".
-//! - Processo normal: pasta de dados do usuário (crate `directories`).
-//! - Worker elevado: pasta protegida (`%ProgramData%\DriverCalango\audit\`,
+//! "o que foi executado nesta máquina, quando, com qual comando e com que resultado".
+//! - Processo normal: pasta de estado do usuário (`UserPaths::audit`).
+//! - Worker elevado (Etapa 3): pasta protegida (`%ProgramData%\DriverCalango\audit\`,
 //!   `/var/log/drivercalango/`), com `fsync` após cada registro.
 
 use std::fmt;
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, PoisonError};
 
 use jiff::Timestamp;
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::backup::BackupId;
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::exec::{ElevationMethod, ExitMeaning, Tool};
+use crate::model::SCHEMA_VERSION;
 use crate::plan::{PlanId, PlanOutcome};
 use crate::validate::Sha256Digest;
 
@@ -30,6 +37,25 @@ pub struct AuditRecord {
     pub action_id: Option<u32>,
     pub elevated: bool,
     pub event: AuditEvent,
+}
+
+impl AuditRecord {
+    pub fn now(event: AuditEvent) -> Self {
+        Self {
+            schema_version: SCHEMA_VERSION,
+            ts: Timestamp::now(),
+            plan_id: None,
+            action_id: None,
+            elevated: false,
+            event,
+        }
+    }
+
+    #[must_use]
+    pub const fn for_plan(mut self, plan: PlanId) -> Self {
+        self.plan_id = Some(plan);
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,10 +89,15 @@ pub enum AuditEvent {
         exit_code: Option<i32>,
         meaning: ExitMeaning,
         duration_ms: u64,
-        /// Saídas truncadas (ex.: 16 KiB) + hash da saída completa.
+        /// Saídas truncadas (16 KiB) + hash da saída completa.
         stdout_excerpt: String,
         stderr_excerpt: String,
         stdout_sha256: Sha256Digest,
+    },
+    /// O comando não rodou até o fim (ausente, timeout, cancelado, bloqueado pelo dry-run).
+    CommandFailed {
+        key: String,
+        error: String,
     },
     VerificationPassed {
         subject: String,
@@ -84,4 +115,107 @@ pub enum AuditEvent {
     PlanFinished {
         outcome: PlanOutcome,
     },
+}
+
+/// Um arquivo por dia (`audit-AAAA-MM-DD.jsonl`), só acrescentando linhas.
+#[derive(Debug)]
+pub struct JsonlAuditSink {
+    dir: PathBuf,
+    fsync: bool,
+    current: Mutex<Option<(Date, File)>>,
+}
+
+impl JsonlAuditSink {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            dir: dir.into(),
+            fsync: false,
+            current: Mutex::new(None),
+        }
+    }
+
+    /// `fsync` após cada registro (worker elevado).
+    #[must_use]
+    pub const fn with_fsync(mut self) -> Self {
+        self.fsync = true;
+        self
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn open(&self, date: Date) -> Result<File> {
+        let io = |path: &Path| {
+            let path = path.to_path_buf();
+            move |source| CoreError::Io { path, source }
+        };
+        std::fs::create_dir_all(&self.dir).map_err(io(&self.dir))?;
+        let path = self.dir.join(format!("audit-{date}.jsonl"));
+        OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .map_err(io(&path))
+    }
+}
+
+impl AuditSink for JsonlAuditSink {
+    fn record(&self, record: &AuditRecord) -> Result<()> {
+        let mut line = serde_json::to_string(record).map_err(|source| CoreError::Json {
+            context: "registro de auditoria".into(),
+            source,
+        })?;
+        line.push('\n');
+        let date = record.ts.to_zoned_datetime(TimeZone::UTC).date();
+
+        let mut current = self.current.lock().unwrap_or_else(PoisonError::into_inner);
+        if current.as_ref().is_none_or(|(day, _)| *day != date) {
+            *current = Some((date, self.open(date)?));
+        }
+        let path = self.dir.join(format!("audit-{date}.jsonl"));
+        let io = |source| CoreError::Io {
+            path: path.clone(),
+            source,
+        };
+        if let Some((_, file)) = current.as_mut() {
+            file.write_all(line.as_bytes()).map_err(io)?;
+            if self.fsync {
+                file.sync_data().map_err(io)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn appends_one_json_object_per_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = JsonlAuditSink::new(dir.path());
+        for actions in [1, 2] {
+            sink.record(&AuditRecord::now(AuditEvent::PlanCreated {
+                actions,
+                dry_run: true,
+            }))
+            .unwrap();
+        }
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let text = std::fs::read_to_string(file).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2);
+        let parsed: AuditRecord = serde_json::from_str(lines[1]).unwrap();
+        assert!(matches!(
+            parsed.event,
+            AuditEvent::PlanCreated { actions: 2, .. }
+        ));
+    }
 }

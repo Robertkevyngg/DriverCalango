@@ -26,7 +26,10 @@ pub struct Verified<T> {
 }
 
 impl<T> Verified<T> {
-    #[expect(dead_code, reason = "usado pelos verificadores na Etapa 3")]
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "usado pelos verificadores na Etapa 3")
+    )]
     pub(crate) const fn new(value: T, evidence: Evidence) -> Self {
         Self { value, evidence }
     }

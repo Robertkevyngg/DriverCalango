@@ -197,6 +197,13 @@ impl Sha256Digest {
         Self(bytes)
     }
 
+    pub fn of(data: &[u8]) -> Self {
+        use sha2::{Digest, Sha256};
+        let mut bytes = [0_u8; 32];
+        bytes.copy_from_slice(&Sha256::digest(data));
+        Self(bytes)
+    }
+
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }

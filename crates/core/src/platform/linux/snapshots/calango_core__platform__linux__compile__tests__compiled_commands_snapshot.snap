@@ -1,0 +1,332 @@
+---
+source: crates/core/src/platform/linux/compile.rs
+expression: rendered
+---
+[
+  {
+    "action": {
+      "op": "prepare-secure-store"
+    },
+    "steps": [
+      {
+        "kind": "record",
+        "spec": {
+          "path": "/var/lib/drivercalango",
+          "record": "create-dir"
+        }
+      },
+      {
+        "kind": "record",
+        "spec": {
+          "path": "/var/lib/drivercalango/backups",
+          "record": "create-dir"
+        }
+      },
+      {
+        "kind": "record",
+        "spec": {
+          "path": "/var/log/drivercalango",
+          "record": "create-dir"
+        }
+      }
+    ]
+  },
+  {
+    "action": {
+      "firmware": true,
+      "manager": "apt",
+      "op": "snapshot-state",
+      "packages": [
+        "linux-firmware"
+      ],
+      "slot": "20261127T120000Z-0193a3f2"
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "dpkg-query -W -f=${Package}\\t${Version}\\t${Architecture}\\t${Status}\\n linux-firmware"
+      },
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "fwupdmgr get-devices --json --no-unreported-check"
+      },
+      {
+        "kind": "record",
+        "spec": {
+          "record": "state-snapshot",
+          "slot": "20261127T120000Z-0193a3f2"
+        }
+      }
+    ]
+  },
+  {
+    "action": {
+      "driver": "nvidia:560",
+      "op": "ubuntu-drivers-install"
+    },
+    "steps": [
+      {
+        "env": {
+          "DEBIAN_FRONTEND": "noninteractive",
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "ubuntu-drivers install nvidia:560"
+      }
+    ]
+  },
+  {
+    "action": {
+      "kernel": "6.8.0-47-generic",
+      "op": "dkms-autoinstall"
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "dkms autoinstall -k 6.8.0-47-generic"
+      }
+    ]
+  },
+  {
+    "action": {
+      "device_id": "362301da643102b9f38477387e2193e57abaa590",
+      "op": "fwupd-update",
+      "version": "RQR12.11_B0032"
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "fwupdmgr install 362301da643102b9f38477387e2193e57abaa590 RQR12.11_B0032 --assume-yes --no-reboot-check"
+      }
+    ]
+  },
+  {
+    "action": {
+      "device_id": "362301da643102b9f38477387e2193e57abaa590",
+      "op": "fwupd-downgrade",
+      "version": "RQR12.10_B0032"
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "fwupdmgr install 362301da643102b9f38477387e2193e57abaa590 RQR12.10_B0032 --assume-yes --no-reboot-check --allow-older"
+      }
+    ]
+  },
+  {
+    "action": {
+      "manager": "apt",
+      "op": "upgrade-packages",
+      "packages": [
+        {
+          "name": "linux-firmware",
+          "version": "20241110-1"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "env": {
+          "DEBIAN_FRONTEND": "noninteractive",
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold --only-upgrade linux-firmware=20241110-1"
+      }
+    ]
+  },
+  {
+    "action": {
+      "manager": "apt",
+      "op": "install-packages",
+      "packages": [
+        {
+          "name": "nvidia-driver-560",
+          "version": null
+        }
+      ]
+    },
+    "steps": [
+      {
+        "env": {
+          "DEBIAN_FRONTEND": "noninteractive",
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold nvidia-driver-560"
+      }
+    ]
+  },
+  {
+    "action": {
+      "manager": "apt",
+      "op": "refresh-package-index"
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "apt-get update"
+      }
+    ]
+  },
+  {
+    "action": {
+      "manager": "apt",
+      "op": "restore-packages",
+      "packages": [
+        {
+          "name": "linux-firmware",
+          "version": "20241110-1"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "env": {
+          "DEBIAN_FRONTEND": "noninteractive",
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold --allow-downgrades linux-firmware=20241110-1"
+      }
+    ]
+  },
+  {
+    "action": {
+      "manager": "dnf",
+      "op": "upgrade-packages",
+      "packages": [
+        {
+          "name": "linux-firmware",
+          "version": "20241110-1"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "dnf upgrade -y linux-firmware-20241110-1"
+      }
+    ]
+  },
+  {
+    "action": {
+      "manager": "dnf",
+      "op": "install-packages",
+      "packages": [
+        {
+          "name": "nvidia-driver-560",
+          "version": null
+        }
+      ]
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "dnf install -y nvidia-driver-560"
+      }
+    ]
+  },
+  {
+    "action": {
+      "manager": "dnf",
+      "op": "refresh-package-index"
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "dnf makecache"
+      }
+    ]
+  },
+  {
+    "action": {
+      "manager": "dnf",
+      "op": "restore-packages",
+      "packages": [
+        {
+          "name": "linux-firmware",
+          "version": "20241110-1"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "dnf downgrade -y linux-firmware-20241110-1"
+      }
+    ]
+  },
+  {
+    "action": {
+      "manager": "pacman",
+      "op": "upgrade-packages",
+      "packages": [
+        {
+          "name": "linux-firmware",
+          "version": "20241110-1"
+        }
+      ]
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "pacman -Syu --noconfirm"
+      }
+    ]
+  },
+  {
+    "action": {
+      "manager": "pacman",
+      "op": "install-packages",
+      "packages": [
+        {
+          "name": "nvidia-driver-560",
+          "version": null
+        }
+      ]
+    },
+    "steps": [
+      {
+        "env": {
+          "LANGUAGE": "",
+          "LC_ALL": "C"
+        },
+        "run": "pacman -S --needed --noconfirm nvidia-driver-560"
+      }
+    ]
+  }
+]

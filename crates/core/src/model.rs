@@ -5,6 +5,7 @@
 //! ação privilegiada, cada valor é convertido para um newtype validado ([`crate::validate`]).
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::PathBuf;
 
 use jiff::Timestamp;
@@ -24,6 +25,28 @@ pub enum Platform {
     Linux,
 }
 
+impl Platform {
+    /// Plataforma deste binário, se suportada.
+    pub const fn current() -> Option<Self> {
+        if cfg!(target_os = "windows") {
+            Some(Self::Windows)
+        } else if cfg!(target_os = "linux") {
+            Some(Self::Linux)
+        } else {
+            None
+        }
+    }
+}
+
+impl fmt::Display for Platform {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+        })
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // Sistema
 // ---------------------------------------------------------------------------------------
@@ -41,6 +64,33 @@ pub struct SystemInfo {
     pub distro: Option<DistroInfo>,
     /// Este processo roda como administrador/root?
     pub elevated: bool,
+    pub host: HostFingerprint,
+}
+
+/// Identifica a máquina e o boot **só por hashes** — o `machine-id`/`MachineGuid` cru nunca
+/// é gravado em relatório, plano ou log. Planos só valem para a máquina e o boot de origem.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostFingerprint {
+    pub machine: String,
+    pub boot: String,
+}
+
+impl HostFingerprint {
+    /// Windows: `MachineGuid` + horário do último boot.
+    /// Linux: `/etc/machine-id` + `/proc/sys/kernel/random/boot_id`.
+    pub fn from_raw(machine_id: &str, boot_id: &str) -> Self {
+        let hash = |domain: &str, value: &str| {
+            let digest = crate::validate::Sha256Digest::of(
+                format!("drivercalango:{domain}:{}", value.trim()).as_bytes(),
+            );
+            digest.to_string()[..32].to_owned()
+        };
+        Self {
+            machine: hash("machine", machine_id),
+            boot: hash("boot", boot_id),
+        }
+    }
 }
 
 /// Linux: lido de `/etc/os-release`.
@@ -63,14 +113,32 @@ pub enum PackageManagerKind {
     Pacman,
 }
 
+impl fmt::Display for PackageManagerKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Apt => "apt",
+            Self::Dnf => "dnf",
+            Self::Pacman => "pacman",
+        })
+    }
+}
+
 /// O que existe nesta máquina. O scan degrada graciosamente: ferramenta ausente vira aviso.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Capabilities {
     pub tools: BTreeMap<Tool, ToolStatus>,
     /// Windows: Proteção do Sistema ativa no volume do sistema?
     pub system_restore_enabled: Option<bool>,
+    /// Windows: atualizações gerenciadas por WSUS/política corporativa?
+    pub windows_update_managed: Option<bool>,
     /// Linux: daemon do fwupd acessível?
     pub fwupd_daemon: Option<bool>,
+}
+
+impl Capabilities {
+    pub fn has(&self, tool: Tool) -> bool {
+        matches!(self.tools.get(&tool), Some(ToolStatus::Available { .. }))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -167,8 +235,11 @@ pub enum DeviceStatus {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DriverInfo {
-    /// Windows: nome do serviço do driver. Linux: módulo do kernel (`iwlwifi`).
+    /// Windows: nome do serviço do driver. Linux: driver vinculado no sysfs (`xhci_hcd`).
     pub name: String,
+    /// Linux: módulo que fornece o driver (`xhci_pci`); `None` se compilado no kernel.
+    #[serde(default)]
+    pub module: Option<String>,
     pub provider: Option<String>,
     /// Texto original (`31.0.15.5222`; no Linux muitas vezes ausente em módulos da árvore).
     pub version: Option<String>,
@@ -205,6 +276,20 @@ pub struct PackageRef {
     pub name: String,
     pub version: String,
     pub arch: Option<String>,
+    #[serde(default)]
+    pub category: Option<PackageCategory>,
+}
+
+/// Por que um pacote interessa ao DriverCalango (define risco e necessidade de reinício).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PackageCategory {
+    Kernel,
+    Firmware,
+    Microcode,
+    GpuDriver,
+    /// Módulo fora da árvore (DKMS/akmods).
+    KernelModule,
 }
 
 /// Linux: `/proc/modules` + `/sys/module/<nome>/` + `modinfo` (só para módulos vinculados).
@@ -239,6 +324,15 @@ pub struct Inventory {
     pub devices: Vec<Device>,
     pub kernel_modules: Vec<KernelModule>,
     pub firmware: Vec<FirmwareDevice>,
+    /// Linux: pacotes instalados de kernel, firmware, microcódigo e drivers (regras em
+    /// `platform/linux/driver_packages.json`). Base do backup e da busca por atualizações.
+    pub driver_packages: Vec<PackageRef>,
+}
+
+impl Inventory {
+    pub fn device(&self, id: &DeviceId) -> Option<&Device> {
+        self.devices.iter().find(|d| &d.id == id)
+    }
 }
 
 /// Falha parcial do scan (ex.: "`lsusb` não instalado", "daemon do fwupd não responde").

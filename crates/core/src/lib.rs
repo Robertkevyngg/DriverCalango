@@ -3,40 +3,45 @@
 //! Núcleo do DriverCalango. Este crate **não** reimplementa Win32/COM nem formatos
 //! binários: ele orquestra, de forma tipada, as ferramentas oficiais de cada sistema
 //! (PowerShell/CIM, `pnputil`, Windows Update, `fwupdmgr`, `apt`/`dnf`/`pacman`).
-//!
-//! Etapa 1: só contratos (tipos e traits). Implementações chegam nas Etapas 2 e 3.
 //! Visão geral em `docs/ARCHITECTURE.md`.
 //!
-//! | Módulo         | Responsabilidade                                                    |
-//! |----------------|----------------------------------------------------------------------|
-//! | [`model`]      | Inventário, drivers, firmware e candidatos a atualização (serde)     |
-//! | [`platform`]   | [`PlatformBackend`] e [`UpdateSource`] — o que muda entre SOs        |
-//! | [`exec`]       | [`CommandSpec`] tipado, [`CommandRunner`] e [`Elevator`]             |
-//! | [`plan`]       | Plano de execução: ações privilegiadas tipadas → passos concretos    |
-//! | [`validate`]   | Newtypes validados que atravessam a fronteira de privilégio          |
-//! | [`integrity`]  | `Verified<T>`: prova, no sistema de tipos, de que algo foi verificado |
-//! | [`backup`]     | Manifesto versionado e [`BackupStore`]                               |
-//! | [`audit`]      | Trilha de auditoria (JSON Lines)                                     |
-//! | [`progress`]   | Eventos de progresso e cancelamento ([`OpContext`])                  |
+//! | Módulo         | Responsabilidade                                                     |
+//! |----------------|-----------------------------------------------------------------------|
+//! | [`engine`]     | Fachada usada por CLI e GUI: scan, busca, planos, preview do dry-run  |
+//! | [`model`]      | Inventário, drivers, firmware e candidatos a atualização (serde)      |
+//! | [`platform`]   | [`PlatformBackend`] e [`UpdateSource`]; backends Windows e Linux      |
+//! | [`exec`]       | [`CommandSpec`] tipado, runners (real, dry-run, auditoria), elevação  |
+//! | [`plan`]       | Plano de execução: ações privilegiadas tipadas → passos concretos     |
+//! | [`validate`]   | Newtypes validados que atravessam a fronteira de privilégio           |
+//! | [`integrity`]  | `Verified<T>`: prova, no sistema de tipos, de que algo foi verificado  |
+//! | [`backup`]     | Manifesto versionado e [`BackupStore`]                                |
+//! | [`audit`]      | Trilha de auditoria (JSON Lines)                                      |
+//! | [`progress`]   | Eventos de progresso e cancelamento ([`OpContext`])                   |
+//! | [`paths`]      | Pastas do usuário e pastas protegidas                                 |
+//! | [`logging`]    | Inicialização do `tracing`                                            |
 //!
 //! [`PlatformBackend`]: platform::PlatformBackend
 //! [`UpdateSource`]: platform::UpdateSource
 //! [`CommandSpec`]: exec::CommandSpec
-//! [`CommandRunner`]: exec::CommandRunner
-//! [`Elevator`]: exec::Elevator
 //! [`BackupStore`]: backup::BackupStore
 //! [`OpContext`]: progress::OpContext
 #![forbid(unsafe_code)]
 
 pub mod audit;
 pub mod backup;
+pub mod engine;
 pub mod error;
 pub mod exec;
 pub mod integrity;
+pub mod logging;
 pub mod model;
+pub mod paths;
 pub mod plan;
 pub mod platform;
 pub mod progress;
 pub mod validate;
+
+#[cfg(any(test, feature = "testing"))]
+pub mod testing;
 
 pub use error::{CoreError, Result};

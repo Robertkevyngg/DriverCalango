@@ -1,0 +1,19 @@
+filename:       /lib/modules/6.8.0-45-generic/updates/dkms/nvidia.ko.zst
+firmware:       nvidia/550.120/gsp_tu10x.bin
+alias:          char-major-195-*
+version:        550.120
+supported:      external
+license:        NVIDIA
+srcversion:     6A1D2C9F0E5B4A3D2C1B0A9
+alias:          pci:v000010DEd*sv*sd*bc03sc02i00*
+depends:        
+retpoline:      Y
+name:           nvidia
+vermagic:       6.8.0-45-generic SMP preempt mod_unload modversions 
+sig_id:         PKCS#7
+signer:         DKMS module signing key
+sig_key:        5A:6B:7C:8D:9E:0F:1A:2B
+sig_hashalgo:   sha512
+signature:      30:65:02:31:00:AB:CD:EF:01:23:45:67:89
+		AB:CD:EF:01:23:45:67:89:AB:CD:EF:01
+parm:           NvSwitchRegDwords:NvSwitch regkey (charp)

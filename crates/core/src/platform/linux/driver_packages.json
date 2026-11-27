@@ -1,0 +1,45 @@
+{
+  "_comment": "Pacotes que o DriverCalango acompanha, por gerenciador. A primeira regra que casar vale. Categorias: kernel, firmware, microcode, gpu-driver, kernel-module.",
+  "apt": [
+    { "match": "exact", "value": "linux-firmware", "category": "firmware" },
+    { "match": "prefix", "value": "firmware-", "category": "firmware" },
+    { "match": "exact", "value": "intel-microcode", "category": "microcode" },
+    { "match": "exact", "value": "amd64-microcode", "category": "microcode" },
+    { "match": "exact", "value": "linux-generic", "category": "kernel" },
+    { "match": "prefix", "value": "linux-generic-hwe-", "category": "kernel" },
+    { "match": "exact", "value": "linux-image-generic", "category": "kernel" },
+    { "match": "prefix", "value": "linux-image-generic-hwe-", "category": "kernel" },
+    { "match": "exact", "value": "linux-image-amd64", "category": "kernel" },
+    { "match": "exact", "value": "linux-image-arm64", "category": "kernel" },
+    { "match": "prefix", "value": "nvidia-driver-", "category": "gpu-driver" },
+    { "match": "prefix", "value": "nvidia-dkms-", "category": "gpu-driver" },
+    { "match": "prefix", "value": "linux-modules-nvidia-", "category": "gpu-driver" },
+    { "match": "exact", "value": "nvidia-kernel-dkms", "category": "gpu-driver" },
+    { "match": "suffix", "value": "-dkms", "category": "kernel-module" }
+  ],
+  "dnf": [
+    { "match": "exact", "value": "linux-firmware", "category": "firmware" },
+    { "match": "suffix", "value": "-firmware", "category": "firmware" },
+    { "match": "exact", "value": "microcode_ctl", "category": "microcode" },
+    { "match": "exact", "value": "kernel", "category": "kernel" },
+    { "match": "exact", "value": "kernel-core", "category": "kernel" },
+    { "match": "exact", "value": "kernel-modules", "category": "kernel" },
+    { "match": "exact", "value": "kernel-modules-extra", "category": "kernel" },
+    { "match": "prefix", "value": "akmod-nvidia", "category": "gpu-driver" },
+    { "match": "prefix", "value": "xorg-x11-drv-nvidia", "category": "gpu-driver" },
+    { "match": "prefix", "value": "akmod-", "category": "kernel-module" },
+    { "match": "prefix", "value": "kmod-", "category": "kernel-module" }
+  ],
+  "pacman": [
+    { "match": "exact", "value": "linux-firmware", "category": "firmware" },
+    { "match": "prefix", "value": "linux-firmware-", "category": "firmware" },
+    { "match": "exact", "value": "intel-ucode", "category": "microcode" },
+    { "match": "exact", "value": "amd-ucode", "category": "microcode" },
+    { "match": "exact", "value": "linux", "category": "kernel" },
+    { "match": "exact", "value": "linux-lts", "category": "kernel" },
+    { "match": "exact", "value": "linux-zen", "category": "kernel" },
+    { "match": "exact", "value": "linux-hardened", "category": "kernel" },
+    { "match": "prefix", "value": "nvidia", "category": "gpu-driver" },
+    { "match": "suffix", "value": "-dkms", "category": "kernel-module" }
+  ]
+}

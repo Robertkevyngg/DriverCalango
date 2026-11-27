@@ -1,0 +1,65 @@
+{
+  "Devices" : [
+    {
+      "Name" : "System Firmware",
+      "DeviceId" : "a45df35ac0e948ee180fe216a5f703f32dda163f",
+      "Guid" : [
+        "230c8b18-8d9b-53ec-838b-6cfc0383493a"
+      ],
+      "Summary" : "UEFI ESRT device",
+      "Plugin" : "uefi_capsule",
+      "Protocol" : "org.uefi.capsule",
+      "Flags" : [
+        "internal",
+        "updatable",
+        "require-ac",
+        "supported",
+        "registered",
+        "needs-reboot",
+        "usable-during-update"
+      ],
+      "Vendor" : "LENOVO",
+      "VendorId" : "DMI:LENOVO",
+      "Version" : "0.1.31",
+      "VersionFormat" : "triplet",
+      "VersionLowest" : "0.1.1",
+      "Icons" : [
+        "computer"
+      ],
+      "Created" : 1732700000
+    },
+    {
+      "Name" : "Samsung SSD 980 PRO 1TB",
+      "DeviceId" : "71b677ca0f1bc2c5b804fa1d59e52064ce589293",
+      "Guid" : [
+        "13c8b3cd-ed22-5a9d-b5c8-1d2d9a16ba73"
+      ],
+      "Plugin" : "nvme",
+      "Protocol" : "org.nvmexpress",
+      "Flags" : [
+        "internal",
+        "updatable",
+        "require-ac",
+        "registered",
+        "needs-reboot"
+      ],
+      "Vendor" : "Samsung",
+      "Version" : "5B2QGXA7"
+    },
+    {
+      "Name" : "Unifying Receiver",
+      "DeviceId" : "362301da643102b9f38477387e2193e57abaa590",
+      "Guid" : "9d131a0c-a606-580f-8eda-80587250b8d6",
+      "Plugin" : "logitech_hidpp",
+      "Protocol" : "com.logitech.unifyingsigned",
+      "Flags" : [
+        "updatable",
+        "unsigned-payload",
+        "registered",
+        "can-verify-image"
+      ],
+      "Vendor" : "Logitech",
+      "Version" : "RQR12.10_B0032"
+    }
+  ]
+}

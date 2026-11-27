@@ -1,0 +1,3 @@
+nvidia/550.120, 6.8.0-45-generic, x86_64: installed
+nvidia/550.120, 6.8.0-40-generic, x86_64: installed
+v4l2loopback/0.12.7, 6.8.0-45-generic, x86_64: built

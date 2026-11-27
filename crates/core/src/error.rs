@@ -25,6 +25,13 @@ pub enum CoreError {
         message: String,
     },
 
+    /// A ferramenta rodou e relatou falha de forma estruturada (ex.: envelope do PowerShell).
+    #[error("{origin} falhou: {message}")]
+    Tool {
+        origin: &'static str,
+        message: String,
+    },
+
     #[error("JSON inválido em {context}: {source}")]
     Json {
         context: String,

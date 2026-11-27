@@ -1,0 +1,98 @@
+Slot:	0000:00:00.0
+Class:	Host bridge [0600]
+Vendor:	Intel Corporation [8086]
+Device:	11th Gen Core Processor Host Bridge/DRAM Registers [9a14]
+SVendor:	Lenovo [17aa]
+SDevice:	Device [22d8]
+Rev:	01
+ProgIf:	00
+
+Slot:	0000:00:02.0
+Class:	VGA compatible controller [0300]
+Vendor:	Intel Corporation [8086]
+Device:	TigerLake-LP GT2 [Iris Xe Graphics] [9a49]
+SVendor:	Lenovo [17aa]
+SDevice:	Device [22d8]
+Rev:	01
+ProgIf:	00
+Driver:	i915
+Module:	i915
+
+Slot:	0000:00:14.0
+Class:	USB controller [0c03]
+Vendor:	Intel Corporation [8086]
+Device:	Tiger Lake-LP USB 3.2 Gen 2x1 xHCI Host Controller [a0ed]
+SVendor:	Lenovo [17aa]
+SDevice:	Device [22d8]
+Rev:	01
+ProgIf:	00
+Driver:	xhci_hcd
+Module:	xhci_pci
+
+Slot:	0000:00:14.3
+Class:	Network controller [0280]
+Vendor:	Intel Corporation [8086]
+Device:	Wi-Fi 6 AX201 [a0f0]
+SVendor:	Lenovo [17aa]
+SDevice:	Device [22d8]
+Rev:	01
+ProgIf:	00
+Driver:	iwlwifi
+Module:	iwlwifi
+
+Slot:	0000:00:15.0
+Class:	Serial bus controller [0c80]
+Vendor:	Intel Corporation [8086]
+Device:	Tiger Lake-LP Serial IO I2C Controller #0 [a0e8]
+SVendor:	Lenovo [17aa]
+SDevice:	Device [22d8]
+Rev:	01
+ProgIf:	00
+
+Slot:	0000:00:16.0
+Class:	Communication controller [0780]
+Vendor:	Intel Corporation [8086]
+Device:	Tiger Lake-LP Management Engine Interface [a0e0]
+SVendor:	Lenovo [17aa]
+SDevice:	Device [22d8]
+Rev:	01
+ProgIf:	00
+Driver:	mei_me
+Module:	mei_me
+
+Slot:	0000:00:1f.3
+Class:	Audio device [0403]
+Vendor:	Intel Corporation [8086]
+Device:	Tiger Lake-LP Smart Sound Technology Audio Controller [a0c8]
+SVendor:	Lenovo [17aa]
+SDevice:	Device [22d8]
+Rev:	01
+ProgIf:	00
+Driver:	snd_hda_intel
+Module:	snd_hda_intel
+Module:	snd_sof_pci_intel_tgl
+
+Slot:	0000:01:00.0
+Class:	3D controller [0302]
+Vendor:	NVIDIA Corporation [10de]
+Device:	GA106M [GeForce RTX 3060 Mobile / Max-Q] [2520]
+SVendor:	Lenovo [17aa]
+SDevice:	Device [22d8]
+Rev:	01
+ProgIf:	00
+Driver:	nvidia
+Module:	nvidiafb
+Module:	nouveau
+Module:	nvidia_drm
+Module:	nvidia
+
+Slot:	0000:02:00.0
+Class:	Non-Volatile memory controller [0108]
+Vendor:	Samsung Electronics Co Ltd [144d]
+Device:	NVMe SSD Controller PM9A1/PM9A3/980PRO [a80a]
+SVendor:	Lenovo [17aa]
+SDevice:	Device [22d8]
+Rev:	01
+ProgIf:	00
+Driver:	nvme
+Module:	nvme

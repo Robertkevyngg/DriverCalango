@@ -2,12 +2,24 @@
 //!
 //! Regras garantidas por construção:
 //! 1. **Sem shell** (`sh -c`, `cmd /c`): o programa recebe um vetor de argumentos.
-//! 2. **Lista fechada de programas** ([`Tool`]), resolvidos para caminhos absolutos fixos.
+//! 2. **Lista fechada de programas** ([`Tool`]), resolvidos para caminhos absolutos fixos
+//!    ([`SystemToolLocator`]).
 //! 3. [`CommandSpec`] é `Serialize` (auditoria, dry-run) mas **não** `Deserialize`: nenhum
 //!    comando pode vir de fora do binário — nem de um arquivo de plano adulterado.
-//! 4. Todo comando declara [`Effect`] e [`Privilege`]; o runner de dry-run executa apenas
+//! 4. Todo comando declara [`Effect`] e [`Privilege`]; o [`DryRunRunner`] executa apenas
 //!    `ReadOnly` + `User` (defesa em profundidade: o bloqueio não depende de `if`s
 //!    espalhados pelo código).
+
+mod auditing;
+mod dry_run;
+mod locate;
+mod process;
+
+pub use auditing::AuditingRunner;
+pub use auditing::display_args;
+pub use dry_run::DryRunRunner;
+pub use locate::{SystemToolLocator, ToolLocator};
+pub use process::{DEFAULT_MAX_OUTPUT, ProcessRunner};
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -18,6 +30,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
+use crate::model::Platform;
 use crate::plan::{ExecutionPlan, ExecutionReport};
 use crate::progress::OpContext;
 
@@ -44,6 +57,8 @@ pub enum Tool {
     Dnf,
     Rpm,
     Pacman,
+    /// `checkupdates` (pacman-contrib): consulta atualizações sem tocar no banco do sistema.
+    Checkupdates,
     UbuntuDrivers,
     Dkms,
     Pkexec,
@@ -51,9 +66,27 @@ pub enum Tool {
 }
 
 impl Tool {
-    /// Nome do executável. A resolução para caminho absoluto é do runner: no Windows,
-    /// `%SystemRoot%\System32\…` (nunca `PATH`); no Linux, `/usr/bin`, `/usr/sbin`, `/bin`,
-    /// `/sbin` (nunca o `PATH` do usuário, que pode conter um `apt-get` falso em `~/bin`).
+    pub const ALL: [Self; 17] = [
+        Self::WindowsPowerShell,
+        Self::PnpUtil,
+        Self::Icacls,
+        Self::Lspci,
+        Self::Lsusb,
+        Self::Modinfo,
+        Self::Fwupdmgr,
+        Self::AptGet,
+        Self::DpkgQuery,
+        Self::Dnf,
+        Self::Rpm,
+        Self::Pacman,
+        Self::Checkupdates,
+        Self::UbuntuDrivers,
+        Self::Dkms,
+        Self::Pkexec,
+        Self::Sudo,
+    ];
+
+    /// Nome do executável. A resolução para caminho absoluto é do [`ToolLocator`].
     pub const fn executable(self) -> &'static str {
         match self {
             Self::WindowsPowerShell => "powershell.exe",
@@ -68,10 +101,18 @@ impl Tool {
             Self::Dnf => "dnf",
             Self::Rpm => "rpm",
             Self::Pacman => "pacman",
+            Self::Checkupdates => "checkupdates",
             Self::UbuntuDrivers => "ubuntu-drivers",
             Self::Dkms => "dkms",
             Self::Pkexec => "pkexec",
             Self::Sudo => "sudo",
+        }
+    }
+
+    pub const fn platform(self) -> Platform {
+        match self {
+            Self::WindowsPowerShell | Self::PnpUtil | Self::Icacls => Platform::Windows,
+            _ => Platform::Linux,
         }
     }
 }
@@ -135,6 +176,109 @@ pub struct CommandSpec {
     pub cancellable: bool,
     /// Descrição humana para dry-run, GUI e auditoria.
     pub purpose: Cow<'static, str>,
+    /// Script PowerShell embutido, quando há (`-EncodedCommand` é exibido pelo nome).
+    pub script: Option<&'static str>,
+}
+
+impl CommandSpec {
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
+    /// Prazo de instalações e gravações: longo, porque matar o processo no meio é pior.
+    pub const INSTALL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
+    /// Consulta somente-leitura, sem privilégio, cancelável, timeout de 60 s.
+    pub fn read_only(key: &'static str, tool: Tool, purpose: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            key: CommandKey(key),
+            tool,
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            effect: Effect::ReadOnly,
+            privilege: Privilege::User,
+            timeout: Self::DEFAULT_TIMEOUT,
+            exit_codes: vec![(0, ExitMeaning::Success)],
+            cancellable: true,
+            purpose: purpose.into(),
+            script: None,
+        }
+    }
+
+    /// Alteração do sistema: só no worker elevado, não cancelável, timeout de 1 h.
+    pub fn privileged(
+        key: &'static str,
+        tool: Tool,
+        purpose: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        Self {
+            effect: Effect::Mutating,
+            privilege: Privilege::Elevated,
+            timeout: Self::INSTALL_TIMEOUT,
+            cancellable: false,
+            ..Self::read_only(key, tool, purpose)
+        }
+    }
+
+    #[must_use]
+    pub fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(arg.into());
+        self
+    }
+
+    #[must_use]
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.args.extend(args.into_iter().map(Into::into));
+        self
+    }
+
+    #[must_use]
+    pub fn env(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.env.insert(key.into(), value.into());
+        self
+    }
+
+    /// Saída em inglês e sem traduções (`LC_ALL=C`; `LANGUAGE` vazio) para os parsers.
+    #[must_use]
+    pub fn c_locale(self) -> Self {
+        self.env("LC_ALL", "C").env("LANGUAGE", "")
+    }
+
+    #[must_use]
+    pub const fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    #[must_use]
+    pub fn exit_code(mut self, code: i32, meaning: ExitMeaning) -> Self {
+        self.exit_codes.retain(|(c, _)| *c != code);
+        self.exit_codes.push((code, meaning));
+        self
+    }
+
+    #[must_use]
+    pub const fn cancellable(mut self, cancellable: bool) -> Self {
+        self.cancellable = cancellable;
+        self
+    }
+
+    #[must_use]
+    pub const fn script(mut self, name: &'static str) -> Self {
+        self.script = Some(name);
+        self
+    }
+
+    pub fn meaning_of(&self, code: Option<i32>) -> ExitMeaning {
+        code.and_then(|code| {
+            self.exit_codes
+                .iter()
+                .find(|(known, _)| *known == code)
+                .map(|(_, meaning)| *meaning)
+        })
+        .unwrap_or(ExitMeaning::Failure)
+    }
 }
 
 /// Saída bruta. Os parsers decidem a decodificação (o PowerShell é forçado a UTF-8).
@@ -145,6 +289,42 @@ pub struct CommandOutput {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub duration: Duration,
+}
+
+impl CommandOutput {
+    /// stdout como texto (UTF-8 com substituição; BOM removido).
+    pub fn stdout_text(&self) -> Cow<'_, str> {
+        decode(&self.stdout)
+    }
+
+    pub fn stderr_text(&self) -> Cow<'_, str> {
+        decode(&self.stderr)
+    }
+
+    /// `Success` ou `SuccessRebootRequired`.
+    pub const fn succeeded(&self) -> bool {
+        matches!(
+            self.meaning,
+            ExitMeaning::Success | ExitMeaning::SuccessRebootRequired
+        )
+    }
+
+    /// Primeira linha não vazia do stderr (para mensagens de erro curtas).
+    pub fn stderr_summary(&self) -> String {
+        self.stderr_text()
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("")
+            .chars()
+            .take(300)
+            .collect()
+    }
+}
+
+fn decode(bytes: &[u8]) -> Cow<'_, str> {
+    let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    String::from_utf8_lossy(bytes)
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -174,11 +354,28 @@ pub enum ExecError {
     Cancelled,
 }
 
-/// Executor de comandos. Implementações previstas:
-/// - `ProcessRunner` — real: `tokio::process`, `kill_on_drop`, timeout, limite de saída,
+impl ExecError {
+    /// A ferramenta não existe nesta máquina (vira aviso no scan, não erro fatal).
+    pub fn is_missing_tool(&self) -> bool {
+        matches!(self, Self::Spawn { source, .. } if source.kind() == std::io::ErrorKind::NotFound)
+    }
+
+    /// Converte uma saída com código de falha em erro, com o resumo do stderr.
+    pub fn failed(spec: &CommandSpec, output: &CommandOutput) -> Self {
+        Self::Failed {
+            tool: spec.tool,
+            code: output.exit_code,
+            stderr_excerpt: output.stderr_summary(),
+        }
+    }
+}
+
+/// Executor de comandos. Implementações:
+/// - [`ProcessRunner`] — real: `tokio::process`, `kill_on_drop`, timeout, limite de saída,
 ///   `CREATE_NO_WINDOW` no Windows (sem isso a GUI piscaria um console a cada PowerShell);
-/// - `DryRunRunner` — envolve outro runner e só deixa passar `ReadOnly` + `User`;
-/// - `FakeRunner` (testes) — responde por [`CommandKey`] com fixtures e grava as chamadas,
+/// - [`DryRunRunner`] — envolve outro runner e só deixa passar `ReadOnly` + `User`;
+/// - [`AuditingRunner`] — registra cada comando e sua saída na trilha de auditoria;
+/// - `testing::FakeRunner` — responde por [`CommandKey`] com fixtures e grava as chamadas,
 ///   permitindo testar a lógica do Windows no Linux e vice-versa.
 #[async_trait]
 pub trait CommandRunner: Send + Sync + fmt::Debug {
@@ -224,4 +421,39 @@ pub trait Elevator: Send + Sync + fmt::Debug {
 
     /// Recusa no UAC (erro 1223) ou no polkit → [`CoreError::ElevationDenied`](crate::CoreError::ElevationDenied).
     async fn run_worker(&self, plan: &ExecutionPlan, ctx: &OpContext) -> Result<ExecutionReport>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_exit_codes_are_failures() {
+        let spec = CommandSpec::read_only("t", Tool::Fwupdmgr, "teste")
+            .exit_code(2, ExitMeaning::NothingToDo);
+        assert_eq!(spec.meaning_of(Some(0)), ExitMeaning::Success);
+        assert_eq!(spec.meaning_of(Some(2)), ExitMeaning::NothingToDo);
+        assert_eq!(spec.meaning_of(Some(1)), ExitMeaning::Failure);
+        assert_eq!(spec.meaning_of(None), ExitMeaning::Failure);
+    }
+
+    #[test]
+    fn privileged_commands_are_mutating_and_not_cancellable() {
+        let spec = CommandSpec::privileged("t", Tool::PnpUtil, "teste");
+        assert_eq!(spec.effect, Effect::Mutating);
+        assert_eq!(spec.privilege, Privilege::Elevated);
+        assert!(!spec.cancellable);
+    }
+
+    #[test]
+    fn stdout_text_strips_bom() {
+        let out = CommandOutput {
+            exit_code: Some(0),
+            meaning: ExitMeaning::Success,
+            stdout: b"\xEF\xBB\xBF{}".to_vec(),
+            stderr: Vec::new(),
+            duration: Duration::ZERO,
+        };
+        assert_eq!(out.stdout_text(), "{}");
+    }
 }

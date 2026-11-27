@@ -17,10 +17,33 @@ pub struct OpContext {
     pub progress: Arc<dyn ProgressSink>,
 }
 
+impl OpContext {
+    pub fn new(cancel: CancellationToken, progress: Arc<dyn ProgressSink>) -> Self {
+        Self { cancel, progress }
+    }
+
+    /// Sem progresso e com um token de cancelamento próprio (testes, chamadas internas).
+    pub fn detached() -> Self {
+        Self::new(CancellationToken::new(), Arc::new(NullProgress))
+    }
+
+    pub fn emit(&self, event: ProgressEvent) {
+        self.progress.emit(event);
+    }
+}
+
 /// Destino dos eventos. **Não pode bloquear**: a GUI usa um canal sem limite + `request_repaint`;
 /// o worker elevado grava JSON Lines; a CLI desenha na tela.
 pub trait ProgressSink: Send + Sync + fmt::Debug {
     fn emit(&self, event: ProgressEvent);
+}
+
+/// Descarta os eventos.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NullProgress;
+
+impl ProgressSink for NullProgress {
+    fn emit(&self, _event: ProgressEvent) {}
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
