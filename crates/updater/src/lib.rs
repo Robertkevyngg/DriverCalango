@@ -24,6 +24,11 @@ pub const REPOSITORY: &str = "robertkevyngg/DriverCalango";
 const LATEST_URL: &str = "https://api.github.com/repos/robertkevyngg/DriverCalango/releases/latest";
 /// Chave pública minisign (base64, a segunda linha do `.pub`), embutida no build.
 const PUBLIC_KEY: Option<&str> = option_env!("CALANGO_UPDATE_PUBKEY");
+
+/// Ignora string vazia (ex.: `${{ vars.MINISIGN_PUBLIC_KEY }}` não definida no GitHub Actions).
+fn configured_public_key(raw: Option<&str>) -> Option<&str> {
+    raw.map(str::trim).filter(|k| !k.is_empty())
+}
 const SUMS: &str = "SHA256SUMS";
 const SUMS_SIGNATURE: &str = "SHA256SUMS.minisig";
 const MAX_SMALL: u64 = 1024 * 1024;
@@ -93,9 +98,14 @@ impl Installation {
     fn classify(exe: PathBuf, program_files: Option<PathBuf>) -> Self {
         if cfg!(windows) {
             let under_program_files = program_files.is_some_and(|pf| {
-                exe.to_string_lossy()
-                    .to_ascii_lowercase()
-                    .starts_with(&pf.to_string_lossy().to_ascii_lowercase())
+                let exe_l = exe.to_string_lossy().to_ascii_lowercase();
+                let pf_l = pf
+                    .to_string_lossy()
+                    .trim_end_matches(['\\', '/'])
+                    .to_ascii_lowercase();
+                exe_l == pf_l
+                    || exe_l.starts_with(&format!("{pf_l}\\"))
+                    || exe_l.starts_with(&format!("{pf_l}/"))
             });
             if under_program_files {
                 return Self::Msi { exe };
@@ -271,7 +281,7 @@ impl Updater {
 
     /// Ainda pode instalar sozinho? (`Err` explica por que não.)
     pub fn can_install(&self, release: &Release) -> Result<()> {
-        if PUBLIC_KEY.is_none() {
+        if configured_public_key(PUBLIC_KEY).is_none() {
             return Err(UpdateError::NoSigningKey(release.page.clone()));
         }
         if let Installation::Package { exe } = &self.installation {
@@ -343,8 +353,8 @@ impl Updater {
     /// Baixa, verifica (minisign + SHA-256) e instala. `progress(baixado, total)`.
     pub fn install(&self, release: &Release, progress: &dyn Fn(u64, u64)) -> Result<Installed> {
         self.can_install(release)?;
-        let public_key =
-            PUBLIC_KEY.ok_or_else(|| UpdateError::NoSigningKey(release.page.clone()))?;
+        let public_key = configured_public_key(PUBLIC_KEY)
+            .ok_or_else(|| UpdateError::NoSigningKey(release.page.clone()))?;
         let name = asset_name(&release.version, &self.installation)
             .ok_or_else(|| UpdateError::MissingAsset("pacote para esta plataforma".into()))?;
 
@@ -362,7 +372,10 @@ impl Updater {
         let asset = Self::asset(release, &name)?;
         let dir = tempfile_dir()?;
         let path = dir.join(&name);
-        self.download(asset, &path, &expected, progress)?;
+        if let Err(err) = self.download(asset, &path, &expected, progress) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(err);
+        }
 
         match &self.installation {
             Installation::Msi { .. } => {
@@ -377,14 +390,18 @@ impl Updater {
             }
             Installation::Portable { exe } => {
                 let extracted = dir.join("extracted");
-                std::fs::create_dir_all(&extracted)?;
-                extract(&path, &extracted)?;
-                replace_binaries(exe, &extracted)?;
+                let result = std::fs::create_dir_all(&extracted)
+                    .map_err(UpdateError::from)
+                    .and_then(|()| extract(&path, &extracted))
+                    .and_then(|()| replace_binaries(exe, &extracted));
+                let _ = std::fs::remove_dir_all(&dir);
+                result?;
                 Ok(Installed::Replaced {
                     version: release.version.clone(),
                 })
             }
             Installation::Package { .. } => {
+                let _ = std::fs::remove_dir_all(&dir);
                 Err(UpdateError::ManagedInstall("instalado por pacote".into()))
             }
         }
@@ -608,6 +625,14 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn blank_signing_key_is_treated_as_absent() {
+        assert_eq!(configured_public_key(None), None);
+        assert_eq!(configured_public_key(Some("")), None);
+        assert_eq!(configured_public_key(Some("   \n")), None);
+        assert_eq!(configured_public_key(Some(" RWabc ")), Some("RWabc"));
     }
 
     #[test]
