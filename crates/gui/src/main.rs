@@ -68,6 +68,7 @@ fn main() -> ExitCode {
             .with_title("DriverCalango — Vice Edition")
             .with_app_id("drivercalango")
             .with_icon(icon)
+            .with_drag_and_drop(true)
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([820.0, 520.0]),
         ..Default::default()
