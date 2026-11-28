@@ -49,6 +49,8 @@ pub enum Command {
     Backups(BackupsArgs),
     /// Volta ao estado de um backup (fazendo antes um backup do estado atual).
     Rollback(RollbackArgs),
+    /// Encontra links oficiais de download e diagnóstico para dispositivos sem driver (ou um ID específico).
+    FindDriver(FindDriverArgs),
     /// Ferramentas disponíveis, privilégios e pastas usadas.
     Doctor(DoctorArgs),
     /// Procura uma versão nova do DriverCalango e a instala (assinatura conferida).
@@ -205,6 +207,13 @@ pub struct BackupArgs {
     /// Windows: seguir mesmo se o Windows não criar um ponto de restauração novo.
     #[arg(long)]
     pub allow_without_restore_point: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct FindDriverArgs {
+    /// ID de um dispositivo do `calango scan` (opcional: sem informar, mostra todos sem driver ou com erro).
+    #[arg(value_name = "DISPOSITIVO")]
+    pub device: Option<String>,
 }
 
 #[derive(Debug, Args)]

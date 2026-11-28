@@ -596,3 +596,43 @@ pub fn doctor(system: &SystemInfo, capabilities: &Capabilities, warnings_list: &
     println!("{tools}");
     warnings(warnings_list);
 }
+
+pub fn driver_lookups(lookups: &[calango_core::driver_lookup::DriverLookup]) {
+    if lookups.is_empty() {
+        println!("Nenhum dispositivo sem driver ou com erro encontrado.");
+        return;
+    }
+    for (idx, item) in lookups.iter().enumerate() {
+        if idx > 0 {
+            println!();
+        }
+        let tag = if item.likely_optional {
+            "opcional neste sistema"
+        } else {
+            "sem driver / atenção"
+        };
+        println!("{}  [{}]", item.device_name, tag);
+        println!("  Dispositivo: {}", item.device_id.0);
+        if let Some(hw) = &item.primary_hardware_id {
+            match &item.vid_pid {
+                Some(vp) => println!("  Hardware ID: {hw}  ({vp})"),
+                None => println!("  Hardware ID: {hw}"),
+            }
+        }
+        if item.vendor_name.is_some() || item.oem_name.is_some() {
+            let parts: Vec<&str> = [item.vendor_name.as_deref(), item.oem_name.as_deref()]
+                .into_iter()
+                .flatten()
+                .collect();
+            println!("  Fabricante:  {}", parts.join(" · OEM: "));
+        }
+        println!("  Diagnóstico: {}", item.advice);
+        if !item.links.is_empty() {
+            println!("  Links oficiais:");
+            for link in &item.links {
+                println!("    • {} — {}", link.label, link.url);
+                println!("      {}", link.note);
+            }
+        }
+    }
+}

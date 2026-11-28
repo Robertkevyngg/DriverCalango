@@ -569,6 +569,58 @@ impl Session {
         Ok(Outcome::Success)
     }
 
+    pub async fn find_driver(&self, args: &crate::args::FindDriverArgs) -> Result<Outcome> {
+        let engine = self.engine(None, false)?;
+        let report = engine
+            .scan(&ScanOptions::default(), &self.ctx)
+            .await
+            .context("falha ao ler o sistema")?;
+        let devices: Vec<&calango_core::model::Device> = match &args.device {
+            Some(wanted) => {
+                let found: Vec<_> = report
+                    .inventory
+                    .devices
+                    .iter()
+                    .filter(|d| {
+                        d.id.0.eq_ignore_ascii_case(wanted)
+                            || d.name
+                                .to_ascii_lowercase()
+                                .contains(&wanted.to_ascii_lowercase())
+                    })
+                    .collect();
+                if found.is_empty() {
+                    return Err(UsageError(format!(
+                        "dispositivo não encontrado: {wanted} (veja `calango scan`)"
+                    ))
+                    .into());
+                }
+                found
+            }
+            None => report
+                .inventory
+                .devices
+                .iter()
+                .filter(|d| {
+                    matches!(
+                        d.status,
+                        calango_core::model::DeviceStatus::NoDriver
+                            | calango_core::model::DeviceStatus::Error { .. }
+                    )
+                })
+                .collect(),
+        };
+        let lookups: Vec<_> = devices
+            .into_iter()
+            .map(|d| calango_core::driver_lookup::lookup(report.system.platform, d))
+            .collect();
+        if self.json {
+            Self::print_json(&lookups)?;
+        } else {
+            render::driver_lookups(&lookups);
+        }
+        Ok(Outcome::Success)
+    }
+
     pub async fn rollback(&self, args: &RollbackArgs) -> Result<Outcome> {
         let id = parse_backup_id(&args.backup)?;
         let store = FsBackupStore::new(&SystemPaths::native().backups);

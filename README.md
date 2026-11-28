@@ -32,6 +32,7 @@ administrador — uma única vez. Em **Backups**, cada backup pode ser conferido
 
 ```bash
 calango scan                                 # dispositivos, drivers, firmware (sem privilégios)
+calango find-driver                          # links oficiais de download para dispositivos sem driver
 calango updates                              # drivers/firmware e aplicativos com atualização
 calango updates --apps-only                  # só aplicativos (distro, Snap, Flatpak, Brew, winget, Choco)
 calango update --all --dry-run               # o plano completo, comando a comando, sem alterar nada

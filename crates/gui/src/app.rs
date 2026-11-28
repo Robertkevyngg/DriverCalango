@@ -9,6 +9,7 @@ use egui_extras::{Column, TableBuilder};
 use tokio_util::sync::CancellationToken;
 
 use calango_core::backup::{BackupId, BackupSummary, RestorePointStatus};
+use calango_core::driver_lookup::{self, DriverLookup};
 use calango_core::engine::{ActionPreview, PlanPreview, UpdateOutcome, UpdateSearch};
 use calango_core::exec::command_line;
 use calango_core::model::{
@@ -61,6 +62,8 @@ pub struct App {
     updates_filter: String,
     devices_filter: String,
     devices_only_problems: bool,
+    lookup_modal: Option<DriverLookup>,
+    lookup_copied: bool,
     planned: Option<Planned>,
     outcome: Option<UpdateOutcome>,
     backups: Vec<BackupSummary>,
@@ -283,6 +286,8 @@ impl App {
             updates_filter: String::new(),
             devices_filter: String::new(),
             devices_only_problems: false,
+            lookup_modal: None,
+            lookup_copied: false,
             planned: None,
             outcome: None,
             backups: Vec::new(),
@@ -587,6 +592,7 @@ impl App {
             (self.search.is_none() && self.busy.is_none()).then_some("Buscar atualizações agora");
 
         let mut trigger_search = false;
+        let mut jump_to_problems = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
             if theme::paint_hero_banner(ui, vice, &headline, &subtitle, &badges, cta) {
                 trigger_search = true;
@@ -720,6 +726,18 @@ impl App {
                         ));
                         ui.end_row();
                     });
+                if problems > 0 {
+                    ui.add_space(10.0);
+                    if theme::cyan_button(
+                        ui,
+                        &format!("Ver {problems} dispositivo(s) sem driver / encontrar download →"),
+                        vice,
+                    )
+                    .clicked()
+                    {
+                        jump_to_problems = true;
+                    }
+                }
             });
 
             if !report.warnings.is_empty() {
@@ -750,6 +768,10 @@ impl App {
                 "Buscando atualizações nas fontes oficiais…",
                 tasks::find_updates,
             );
+        }
+        if jump_to_problems {
+            self.devices_only_problems = true;
+            self.tab = Tab::Devices;
         }
     }
 
@@ -786,7 +808,9 @@ impl App {
         ui.add_space(10.0);
 
         let needle = filter.trim().to_ascii_lowercase();
+        let mut open_lookup: Option<DriverLookup> = None;
         if let Some(report) = &self.report {
+            let platform = report.system.platform;
             let filtered: Vec<_> = report
                 .inventory
                 .devices
@@ -813,8 +837,9 @@ impl App {
                         .striped(true)
                         .resizable(true)
                         .column(Column::auto())
-                        .column(Column::initial(280.0).clip(true))
-                        .column(Column::initial(150.0).clip(true))
+                        .column(Column::initial(250.0).clip(true))
+                        .column(Column::initial(130.0).clip(true))
+                        .column(Column::auto())
                         .column(Column::auto())
                         .column(Column::auto())
                         .column(Column::auto())
@@ -828,6 +853,7 @@ impl App {
                                 "Versão",
                                 "Data",
                                 "Status",
+                                "Download / Ajuda",
                             ] {
                                 header.col(|ui| {
                                     ui.label(RichText::new(title).strong().color(if vice {
@@ -841,7 +867,11 @@ impl App {
                         .body(|mut body| {
                             for device in filtered {
                                 let driver = device.driver.as_ref();
-                                body.row(24.0, |mut row| {
+                                let needs_attention = matches!(
+                                    device.status,
+                                    DeviceStatus::NoDriver | DeviceStatus::Error { .. }
+                                );
+                                body.row(28.0, |mut row| {
                                     row.col(|ui| {
                                         ui.label(RichText::new(class_name(&device.class)).color(
                                             if vice {
@@ -888,12 +918,38 @@ impl App {
                                     row.col(|ui| {
                                         status_badge(ui, &device.status, vice);
                                     });
+                                    row.col(|ui| {
+                                        let btn_text = if needs_attention {
+                                            RichText::new("Encontrar driver ↗")
+                                                .strong()
+                                                .color(theme::VICE_PINK)
+                                        } else {
+                                            RichText::new("Links ↗").color(if vice {
+                                                theme::TEXT_MUTED
+                                            } else {
+                                                Color32::LIGHT_GRAY
+                                            })
+                                        };
+                                        if ui
+                                            .add(egui::Button::new(btn_text).small())
+                                            .on_hover_text(
+                                                "Abre diagnóstico e links oficiais de download por Hardware ID",
+                                            )
+                                            .clicked()
+                                        {
+                                            open_lookup = Some(driver_lookup::lookup(platform, device));
+                                        }
+                                    });
                                 });
                             }
                         });
                 });
         }
 
+        if let Some(found) = open_lookup {
+            self.lookup_modal = Some(found);
+            self.lookup_copied = false;
+        }
         self.devices_filter = filter;
         self.devices_only_problems = only_problems;
     }
@@ -1751,6 +1807,222 @@ impl App {
         }
     }
 
+    /// Modal de busca oficial de driver para um dispositivo (links oficiais por Hardware ID).
+    fn driver_lookup_modal(&mut self, ctx: &egui::Context) {
+        let vice = self.is_vice();
+        let Some(item) = self.lookup_modal.clone() else {
+            return;
+        };
+        let mut close = false;
+        let mut run_official_search = false;
+        let response =
+            egui::Modal::new(egui::Id::unique("drivercalango-driver-lookup")).show(ctx, |ui| {
+                ui.set_width(ctx.content_rect().width().min(760.0) - 60.0);
+                if vice {
+                    let (stripe, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 3.0),
+                        egui::Sense::hover(),
+                    );
+                    theme::paint_sunset_stripe(ui.painter(), stripe);
+                    ui.add_space(6.0);
+                }
+                ui.heading(
+                    RichText::new(format!("Encontrar driver — {}", item.device_name))
+                        .strong()
+                        .color(if vice {
+                            theme::SUNSET_GOLD
+                        } else {
+                            Color32::WHITE
+                        }),
+                );
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    if item.likely_optional {
+                        theme::pill(
+                            ui,
+                            "OPCIONAL NESTE SISTEMA",
+                            theme::VICE_CYAN,
+                            theme::VICE_CYAN.gamma_multiply(0.16),
+                            theme::VICE_CYAN.gamma_multiply(0.65),
+                        );
+                    } else {
+                        theme::pill(
+                            ui,
+                            "BUSCA OFICIAL POR HARDWARE ID",
+                            theme::VICE_PINK,
+                            theme::VICE_PINK.gamma_multiply(0.16),
+                            theme::VICE_PINK.gamma_multiply(0.65),
+                        );
+                    }
+                    if let Some(vendor) = &item.vendor_name {
+                        theme::pill(
+                            ui,
+                            vendor,
+                            theme::TEXT_MAIN,
+                            theme::BG_CARD_ALT,
+                            theme::BORDER_SUBTLE,
+                        );
+                    }
+                    if let Some(oem) = &item.oem_name {
+                        theme::pill(
+                            ui,
+                            &format!("OEM: {oem}"),
+                            theme::SUNSET_GOLD,
+                            theme::SUNSET_GOLD.gamma_multiply(0.14),
+                            theme::SUNSET_GOLD.gamma_multiply(0.55),
+                        );
+                    }
+                });
+
+                ui.add_space(8.0);
+                if let Some(hw_id) = &item.primary_hardware_id {
+                    theme::card_frame(vice)
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new("Hardware ID:").color(if vice {
+                                    theme::TEXT_MUTED
+                                } else {
+                                    Color32::GRAY
+                                }));
+                                ui.monospace(RichText::new(hw_id).strong().color(if vice {
+                                    theme::VICE_CYAN
+                                } else {
+                                    Color32::WHITE
+                                }));
+                                if let Some(vp) = &item.vid_pid {
+                                    ui.label(
+                                        RichText::new(format!("({vp})"))
+                                            .small()
+                                            .color(theme::TEXT_DIM),
+                                    );
+                                }
+                                if ui.small_button("Copiar ID").clicked() {
+                                    ui.ctx().copy_text(hw_id.clone());
+                                    self.lookup_copied = true;
+                                }
+                                if self.lookup_copied {
+                                    ui.label(
+                                        RichText::new("Copiado ✓").small().color(theme::PALM_MINT),
+                                    );
+                                }
+                            });
+                        });
+                    ui.add_space(8.0);
+                }
+
+                // Diagnóstico e instruções.
+                let advice_accent = if item.likely_optional {
+                    theme::VICE_CYAN
+                } else {
+                    theme::SUNSET_GOLD
+                };
+                Frame::new()
+                    .fill(advice_accent.gamma_multiply(0.09))
+                    .stroke(Stroke::new(1.0, advice_accent.gamma_multiply(0.45)))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::same(12))
+                    .show(ui, |ui| {
+                        ui.label(RichText::new(&item.advice).color(if vice {
+                            theme::TEXT_MAIN
+                        } else {
+                            Color32::WHITE
+                        }));
+                    });
+
+                ui.add_space(10.0);
+                theme::section_heading(
+                    ui,
+                    "Links oficiais de download e diagnóstico",
+                    theme::VICE_PINK,
+                    vice,
+                );
+                ui.add_space(6.0);
+
+                egui::ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() * 0.42)
+                    .show(ui, |ui| {
+                        if item.links.is_empty() {
+                            ui.label("Nenhum link oficial disponível para este identificador.");
+                        }
+                        for link in &item.links {
+                            theme::card_frame(vice)
+                                .inner_margin(Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.label(RichText::new(&link.label).strong().color(
+                                                if vice {
+                                                    theme::TEXT_MAIN
+                                                } else {
+                                                    Color32::WHITE
+                                                },
+                                            ));
+                                            ui.label(RichText::new(&link.note).small().color(
+                                                if vice {
+                                                    theme::TEXT_MUTED
+                                                } else {
+                                                    Color32::GRAY
+                                                },
+                                            ));
+                                            ui.label(
+                                                RichText::new(&link.url).small().monospace().color(
+                                                    if vice {
+                                                        theme::TEXT_DIM
+                                                    } else {
+                                                        Color32::GRAY
+                                                    },
+                                                ),
+                                            );
+                                        });
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if theme::cyan_button(ui, "Abrir ↗", vice).clicked()
+                                                {
+                                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                        &link.url,
+                                                    ));
+                                                }
+                                            },
+                                        );
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    });
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if theme::gradient_button(
+                        ui,
+                        "Buscar nos canais oficiais",
+                        self.busy.is_none(),
+                        vice,
+                    )
+                    .clicked()
+                    {
+                        run_official_search = true;
+                        close = true;
+                    }
+                    if ui.button("Fechar").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if response.should_close() || close {
+            self.lookup_modal = None;
+            self.lookup_copied = false;
+        }
+        if run_official_search {
+            self.start(
+                "Buscando atualizações nas fontes oficiais…",
+                tasks::find_updates,
+            );
+        }
+    }
+
     fn tab_badge(&self, tab: Tab) -> Option<(String, Color32)> {
         match tab {
             Tab::Devices => {
@@ -2008,6 +2280,7 @@ impl eframe::App for App {
             });
 
         self.review(&ctx);
+        self.driver_lookup_modal(&ctx);
         if self.busy.is_some() {
             // Mantém o spinner animado enquanto algo roda em background.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

@@ -184,6 +184,7 @@ fn usb_class(code: u8) -> DeviceClass {
         0x07 => DeviceClass::Printer,
         0x08 => DeviceClass::Storage,
         0x09 => DeviceClass::System,
+        0x11 => DeviceClass::Other("USB-C Billboard".into()),
         0xe0 => DeviceClass::Bluetooth,
         other => DeviceClass::Other(format!("usb-{other:02x}")),
     }
