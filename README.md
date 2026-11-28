@@ -2,9 +2,9 @@
 
 Detecção, backup e atualização de **drivers, firmware e aplicativos** para **Windows 10/11 e
 Linux**, em Rust. Open-source, sem bloatware, sem telemetria: só canais oficiais (Windows
-Update, LVFS/fwupd, repositórios da distro, Snap, Flatpak, Homebrew, winget/Microsoft Store e
-Chocolatey), **backup obrigatório antes de qualquer mudança**, rollback e `--dry-run` que
-mostra exatamente os comandos que rodariam.
+Update, LVFS/fwupd, repositórios da distro — APT, DNF, Pacman e Zypper —, Snap, Flatpak,
+Homebrew, winget/Microsoft Store, Chocolatey e Scoop), **backup obrigatório antes de qualquer
+mudança**, rollback e `--dry-run` que mostra exatamente os comandos que rodariam.
 
 Arquitetura em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · releases e assinatura em
 [docs/RELEASES.md](docs/RELEASES.md).
@@ -13,7 +13,9 @@ Arquitetura em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · releases e assina
 
 Na página de [Releases](https://github.com/robertkevyngg/DriverCalango/releases):
 
-- **Windows:** `drivercalango-<versão>-x86_64-pc-windows-msvc.msi` (ou o `.zip` portátil).
+- **Windows:** `drivercalango-<versão>-x86_64-pc-windows-msvc.msi` (instalador),
+  `drivercalango-<versão>-x86_64-pc-windows-msvc-gui.exe` (executável avulso só da janela, sem
+  instalar) ou o `.zip` portátil (GUI + CLI).
 - **Ubuntu/Debian:** `drivercalango_<versão>_amd64.deb` · **Fedora/openSUSE:** o `.rpm` ·
   outros: o `.tar.gz`.
 
@@ -24,19 +26,24 @@ próprio DriverCalango avisa quando sai versão nova e se atualiza com a assinat
 ## Interface gráfica
 
 Abra **DriverCalango** no menu (ou `calango-gui`). Ele lê os dispositivos sem pedir senha;
-em **Atualizações**, marque o que quer atualizar e clique em **Revisar e atualizar**: a
-janela mostra exatamente o que será feito (backup primeiro) e só então pede a senha de
-administrador — uma única vez. Em **Backups**, cada backup pode ser conferido e restaurado.
+em **Atualizações**, marque o que quer atualizar (com filtros, lista de ignorados e painel de
+detalhes) e clique em **Revisar e atualizar**: a janela mostra exatamente o que será feito
+(backup primeiro) e só então pede a senha de administrador — uma única vez. Em **Backups**,
+cada backup pode ser conferido, restaurado ou apagado. Em **Configurações**, você escolhe o
+tema (**Vice Sunset** ou **Clássico**), idioma (**Português / English**), política de retenção
+de backups e, no Linux, pode criar o atalho no menu do sistema com um clique.
 
 ## Linha de comando
 
 ```bash
 calango scan                                 # dispositivos, drivers, firmware (sem privilégios)
 calango find-driver                          # links oficiais de download para dispositivos sem driver
+calango refresh                              # atualiza índices de pacotes (apt/dnf/zypper) e fwupd/LVFS
 calango updates                              # drivers/firmware e aplicativos com atualização
-calango updates --apps-only                  # só aplicativos (distro, Snap, Flatpak, Brew, winget, Choco)
+calango updates --apps-only                  # só aplicativos (distro, Snap, Flatpak, Brew, winget, Choco, Scoop)
+calango check --notify                       # verificação rápida com notificação de desktop (ideal p/ cron/systemd)
 calango update --all --dry-run               # o plano completo, comando a comando, sem alterar nada
-calango update --all                         # aplica: backup + atualização (pede a senha uma vez)
+calango update --all --keep-backups 5        # aplica: backup + atualização + retenção personalizada
 calango update --candidate pkg:linux-firmware
 calango backups                              # lista os backups (sem privilégios)
 calango backups --delete-old --dry-run       # apaga backups antigos (mantém o mais recente)
@@ -47,9 +54,9 @@ calango doctor --collect-fixtures ./saidas   # saídas reais dos comandos, para 
 ```
 
 Qualquer comando aceita `--json`; `--yes` confirma sem perguntar (obrigatório fora de um
-terminal). Windows: `--inf-dir <pasta>` usa pacotes `.inf` baixados do site do fabricante (só
-com assinatura WHQL da Microsoft) e `--vendor-tools` oferece a ferramenta oficial de drivers da
-NVIDIA/Intel via winget.
+terminal). Windows: `--inf-dir <pasta>` aceita pacotes `.inf`, `.zip` ou `.cab` baixados do site
+do fabricante (extraídos com segurança e validados com `Test-FileCatalog` + assinatura WHQL da
+Microsoft) e `--vendor-tools` oferece a ferramenta oficial de drivers da NVIDIA/Intel via winget.
 
 Exit codes: `0` ok · `1` erro · `2` uso inválido · `3` sucesso parcial · `4` cancelado ·
 `5` elevação negada.

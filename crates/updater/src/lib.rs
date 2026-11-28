@@ -521,15 +521,29 @@ fn extract(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Escolhe qual binário extraído substitui o executável atual (suporta binário avulso renomeado,
+/// ex.: `drivercalango-0.1.0-x86_64-pc-windows-msvc-gui.exe` → `calango-gui.exe`).
+fn resolve_own_binary(own: &str) -> &str {
+    if BINARIES.contains(&own) {
+        return own;
+    }
+    if own.to_ascii_lowercase().contains("gui") {
+        BINARIES[1]
+    } else {
+        BINARIES[0]
+    }
+}
+
 /// Troca o binário em execução (`self-replace`) e o vizinho (CLI ↔ GUI), se existir.
 fn replace_binaries(exe: &Path, extracted: &Path) -> Result<()> {
     let own = exe
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| UpdateError::Parse("nome do executável".into()))?;
-    let new_own = extracted.join(own);
+    let canonical_own = resolve_own_binary(own);
+    let new_own = extracted.join(canonical_own);
     if !new_own.is_file() {
-        return Err(UpdateError::MissingAsset(own.to_owned()));
+        return Err(UpdateError::MissingAsset(canonical_own.to_owned()));
     }
     #[cfg(unix)]
     {
@@ -543,7 +557,7 @@ fn replace_binaries(exe: &Path, extracted: &Path) -> Result<()> {
     }
     self_replace::self_replace(&new_own)?;
     if let Some(dir) = exe.parent() {
-        for name in BINARIES.iter().filter(|n| **n != own) {
+        for name in BINARIES.iter().filter(|n| **n != canonical_own) {
             let (new, old) = (extracted.join(name), dir.join(name));
             if new.is_file() && old.is_file() {
                 // O vizinho pode estar aberto (ex.: GUI aberta enquanto a CLI atualiza).
@@ -633,6 +647,17 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
         assert_eq!(configured_public_key(Some("")), None);
         assert_eq!(configured_public_key(Some("   \n")), None);
         assert_eq!(configured_public_key(Some(" RWabc ")), Some("RWabc"));
+    }
+
+    #[test]
+    fn renamed_standalone_binary_maps_to_gui_or_cli() {
+        assert_eq!(
+            resolve_own_binary("drivercalango-0.1.0-x86_64-pc-windows-msvc-gui.exe"),
+            BINARIES[1]
+        );
+        assert_eq!(resolve_own_binary("DriverCalango.exe"), BINARIES[0]);
+        assert_eq!(resolve_own_binary(BINARIES[0]), BINARIES[0]);
+        assert_eq!(resolve_own_binary(BINARIES[1]), BINARIES[1]);
     }
 
     #[test]

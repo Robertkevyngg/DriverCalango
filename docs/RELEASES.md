@@ -5,7 +5,8 @@
 | Arquivo | Para quem |
 |---|---|
 | `drivercalango-<versão>-x86_64-pc-windows-msvc.msi` | Windows: instala em `Program Files`, atalho no Menu Iniciar, `calango` no PATH |
-| `drivercalango-<versão>-x86_64-pc-windows-msvc.zip` | Windows portátil (sem instalar) |
+| `drivercalango-<versão>-x86_64-pc-windows-msvc-gui.exe` | Windows: executável único da interface gráfica (clique duplo e use, sem instalar) |
+| `drivercalango-<versão>-x86_64-pc-windows-msvc.zip` | Windows portátil (GUI + CLI, sem instalar) |
 | `drivercalango_<versão>_amd64.deb` | Debian, Ubuntu, Mint, Pop!_OS… |
 | `drivercalango-<versão>-1.x86_64.rpm` | Fedora, RHEL, openSUSE… |
 | `drivercalango-<versão>-x86_64-unknown-linux-gnu.tar.gz` | Qualquer Linux (portátil) |

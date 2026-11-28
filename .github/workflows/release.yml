@@ -30,7 +30,7 @@ jobs:
     # 22.04: glibc mais antiga = binários que rodam em mais distros.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -62,7 +62,7 @@ jobs:
           sudo apt-get install -y ./dist/*.deb
           calango --version
           calango doctor
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: dist-linux
           path: dist/*
@@ -71,7 +71,7 @@ jobs:
   windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: toolchain
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
@@ -95,6 +95,7 @@ jobs:
           New-Item -ItemType Directory -Force dist, "stage\drivercalango-$env:VERSION" | Out-Null
           Copy-Item target\release\calango.exe, target\release\calango-gui.exe, README.md, LICENSE-MIT, LICENSE-APACHE "stage\drivercalango-$env:VERSION\"
           Compress-Archive -Path "stage\drivercalango-$env:VERSION\*" -DestinationPath "dist\drivercalango-$env:VERSION-$triple.zip"
+          Copy-Item target\release\calango-gui.exe "dist\drivercalango-$env:VERSION-$triple-gui.exe"
           wix build packaging\windows\drivercalango.wxs -arch x64 `
             -d "Version=$env:VERSION" -d "BinDir=$PWD\target\release" -d "DocDir=$PWD" `
             -o "dist\drivercalango-$env:VERSION-$triple.msi"
@@ -108,7 +109,7 @@ jobs:
           & "$env:ProgramFiles\DriverCalango\calango.exe" --version
           $p = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn" -Wait -PassThru
           exit $p.ExitCode
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: dist-windows
           path: dist/*
@@ -120,7 +121,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: dist
           merge-multiple: true
@@ -147,7 +148,7 @@ jobs:
           if [ -n "$MINISIGN_PUBLIC_KEY" ]; then
             minisign -V -P "$MINISIGN_PUBLIC_KEY" -m SHA256SUMS -x SHA256SUMS.minisig
           fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v6
         with:
           name: release
           path: dist/*
