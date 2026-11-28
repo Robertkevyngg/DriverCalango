@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
 PackageIdentifier: Robertkevyngg.DriverCalango
-PackageVersion: 0.1.1
+PackageVersion: 0.2.0
 PackageLocale: en-US
 Publisher: DriverCalango
 PublisherUrl: https://github.com/Robertkevyngg/DriverCalango
@@ -23,6 +23,6 @@ Tags:
   - rollback
   - cli
   - gui
-ReleaseNotesUrl: https://github.com/Robertkevyngg/DriverCalango/releases/tag/v0.1.1
+ReleaseNotesUrl: https://github.com/Robertkevyngg/DriverCalango/releases/tag/v0.2.0
 ManifestType: defaultLocale
 ManifestVersion: 1.9.0
