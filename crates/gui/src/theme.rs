@@ -874,23 +874,23 @@ pub fn paint_tab_icon(painter: &egui::Painter, c: Pos2, icon: TabIcon, color: Co
     let s = Stroke::new(1.5, color);
     match icon {
         TabIcon::Overview => {
-            for (dx, dy) in [(-4.0, -4.0), (2.0, -4.0), (-4.0, 2.0), (2.0, 2.0)] {
-                let r = Rect::from_min_size(Pos2::new(c.x + dx, c.y + dy), Vec2::splat(4.5));
+            for (dx, dy) in [(-5.0, -5.0), (1.0, -5.0), (-5.0, 1.0), (1.0, 1.0)] {
+                let r = Rect::from_min_size(Pos2::new(c.x + dx, c.y + dy), Vec2::splat(4.0));
                 painter.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Middle);
             }
         }
         TabIcon::Devices => {
-            let body = Rect::from_center_size(c, Vec2::splat(9.0));
+            let body = Rect::from_center_size(c, Vec2::splat(8.0));
             painter.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Middle);
             painter.rect_filled(
-                Rect::from_center_size(c, Vec2::splat(3.0)),
+                Rect::from_center_size(c, Vec2::splat(2.6)),
                 CornerRadius::same(1),
                 color,
             );
-            for offset in [-2.5_f32, 2.5] {
+            for offset in [-2.0_f32, 2.0] {
                 painter.line_segment(
                     [
-                        Pos2::new(c.x + offset, body.top() - 2.5),
+                        Pos2::new(c.x + offset, body.top() - 2.4),
                         Pos2::new(c.x + offset, body.top()),
                     ],
                     s,
@@ -898,13 +898,13 @@ pub fn paint_tab_icon(painter: &egui::Painter, c: Pos2, icon: TabIcon, color: Co
                 painter.line_segment(
                     [
                         Pos2::new(c.x + offset, body.bottom()),
-                        Pos2::new(c.x + offset, body.bottom() + 2.5),
+                        Pos2::new(c.x + offset, body.bottom() + 2.4),
                     ],
                     s,
                 );
                 painter.line_segment(
                     [
-                        Pos2::new(body.left() - 2.5, c.y + offset),
+                        Pos2::new(body.left() - 2.4, c.y + offset),
                         Pos2::new(body.left(), c.y + offset),
                     ],
                     s,
@@ -912,93 +912,93 @@ pub fn paint_tab_icon(painter: &egui::Painter, c: Pos2, icon: TabIcon, color: Co
                 painter.line_segment(
                     [
                         Pos2::new(body.right(), c.y + offset),
-                        Pos2::new(body.right() + 2.5, c.y + offset),
+                        Pos2::new(body.right() + 2.4, c.y + offset),
                     ],
                     s,
                 );
             }
         }
         TabIcon::Updates => {
-            // Seta circular / download para cima.
-            painter.line_segment([Pos2::new(c.x, c.y + 4.5), Pos2::new(c.x, c.y - 5.0)], s);
+            // Seta de atualização para cima com base.
+            painter.line_segment([Pos2::new(c.x, c.y + 3.5), Pos2::new(c.x, c.y - 5.0)], s);
             painter.line_segment(
-                [Pos2::new(c.x - 4.0, c.y - 1.0), Pos2::new(c.x, c.y - 5.0)],
+                [Pos2::new(c.x - 3.6, c.y - 1.2), Pos2::new(c.x, c.y - 5.0)],
                 s,
             );
             painter.line_segment(
-                [Pos2::new(c.x + 4.0, c.y - 1.0), Pos2::new(c.x, c.y - 5.0)],
+                [Pos2::new(c.x + 3.6, c.y - 1.2), Pos2::new(c.x, c.y - 5.0)],
                 s,
             );
             painter.line_segment(
                 [
-                    Pos2::new(c.x - 5.5, c.y + 6.0),
-                    Pos2::new(c.x + 5.5, c.y + 6.0),
+                    Pos2::new(c.x - 5.0, c.y + 5.5),
+                    Pos2::new(c.x + 5.0, c.y + 5.5),
                 ],
                 s,
             );
         }
         TabIcon::Backups => {
-            // Escudo.
+            // Escudo com check.
             let pts = vec![
-                Pos2::new(c.x, c.y - 6.5),
-                Pos2::new(c.x + 5.5, c.y - 4.0),
-                Pos2::new(c.x + 4.8, c.y + 1.5),
-                Pos2::new(c.x, c.y + 6.5),
-                Pos2::new(c.x - 4.8, c.y + 1.5),
-                Pos2::new(c.x - 5.5, c.y - 4.0),
-                Pos2::new(c.x, c.y - 6.5),
+                Pos2::new(c.x, c.y - 6.0),
+                Pos2::new(c.x + 5.0, c.y - 3.8),
+                Pos2::new(c.x + 4.4, c.y + 1.4),
+                Pos2::new(c.x, c.y + 6.0),
+                Pos2::new(c.x - 4.4, c.y + 1.4),
+                Pos2::new(c.x - 5.0, c.y - 3.8),
+                Pos2::new(c.x, c.y - 6.0),
             ];
             painter.add(Shape::line(pts, s));
             painter.line_segment(
                 [
-                    Pos2::new(c.x - 2.2, c.y + 0.2),
-                    Pos2::new(c.x - 0.4, c.y + 2.2),
+                    Pos2::new(c.x - 2.0, c.y + 0.2),
+                    Pos2::new(c.x - 0.3, c.y + 2.0),
                 ],
                 s,
             );
             painter.line_segment(
                 [
-                    Pos2::new(c.x - 0.4, c.y + 2.2),
-                    Pos2::new(c.x + 2.8, c.y - 1.8),
+                    Pos2::new(c.x - 0.3, c.y + 2.0),
+                    Pos2::new(c.x + 2.5, c.y - 1.6),
                 ],
                 s,
             );
         }
         TabIcon::History => {
-            painter.circle_stroke(c, 6.2, s);
-            painter.line_segment([c, Pos2::new(c.x, c.y - 3.6)], s);
-            painter.line_segment([c, Pos2::new(c.x + 2.8, c.y + 1.6)], s);
+            painter.circle_stroke(c, 5.8, s);
+            painter.line_segment([c, Pos2::new(c.x, c.y - 3.2)], s);
+            painter.line_segment([c, Pos2::new(c.x + 2.5, c.y + 1.4)], s);
         }
         TabIcon::Log => {
-            let box_r = Rect::from_center_size(c, Vec2::new(13.0, 11.0));
+            let box_r = Rect::from_center_size(c, Vec2::new(12.0, 10.0));
             painter.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Middle);
             painter.line_segment(
-                [Pos2::new(c.x - 3.8, c.y - 2.2), Pos2::new(c.x - 1.2, c.y)],
+                [Pos2::new(c.x - 3.4, c.y - 2.0), Pos2::new(c.x - 1.0, c.y)],
                 s,
             );
             painter.line_segment(
-                [Pos2::new(c.x - 3.8, c.y + 2.2), Pos2::new(c.x - 1.2, c.y)],
+                [Pos2::new(c.x - 3.4, c.y + 2.0), Pos2::new(c.x - 1.0, c.y)],
                 s,
             );
             painter.line_segment(
                 [
-                    Pos2::new(c.x + 0.6, c.y + 2.2),
-                    Pos2::new(c.x + 4.0, c.y + 2.2),
+                    Pos2::new(c.x + 0.6, c.y + 2.0),
+                    Pos2::new(c.x + 3.6, c.y + 2.0),
                 ],
                 s,
             );
         }
         TabIcon::Settings => {
             // Sliders horizontais (minimalista e nítido).
-            for (dy, knob_x) in [(-4.0_f32, -2.0_f32), (0.0, 2.5), (4.0, -1.0)] {
+            for (dy, knob_x) in [(-3.8_f32, -2.0_f32), (0.0, 2.2), (3.8, -1.0)] {
                 painter.line_segment(
                     [
-                        Pos2::new(c.x - 6.0, c.y + dy),
-                        Pos2::new(c.x + 6.0, c.y + dy),
+                        Pos2::new(c.x - 5.5, c.y + dy),
+                        Pos2::new(c.x + 5.5, c.y + dy),
                     ],
                     Stroke::new(1.3, color.gamma_multiply(0.75)),
                 );
-                painter.circle_filled(Pos2::new(c.x + knob_x, c.y + dy), 2.1, color);
+                painter.circle_filled(Pos2::new(c.x + knob_x, c.y + dy), 2.0, color);
             }
         }
     }
@@ -1185,7 +1185,7 @@ pub fn sidebar_tab(
         };
         return ui.selectable_label(selected, text);
     }
-    let desired = Vec2::new(ui.available_width(), 38.0);
+    let desired = Vec2::new(ui.available_width().max(196.0), 38.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
@@ -1293,13 +1293,15 @@ pub fn kpi_card(
     title: &str,
     value: &str,
     subtitle: &str,
+    min_width: f32,
     mode: ThemeMode,
 ) -> Response {
     let p = mode.palette();
     let stylized = mode.is_stylized();
     let frame = card_frame_mode(mode).inner_margin(Margin::same(14));
+    let inner_w = (min_width - 28.0).max(140.0);
     let inner = frame.show(ui, |ui| {
-        ui.set_min_width(168.0);
+        ui.set_width(inner_w);
         ui.set_min_height(84.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
@@ -1761,7 +1763,7 @@ pub fn paint_sidebar_footer(
         ui.label(RichText::new(format!("v{version}")).weak().small());
         return;
     }
-    let width = ui.available_width();
+    let width = ui.available_width().max(196.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);

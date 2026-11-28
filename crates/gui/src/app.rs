@@ -1109,14 +1109,17 @@ impl App {
                 )
             };
 
+            let kpi_gap = 12.0;
+            let kpi_w = ((ui.available_width() - kpi_gap * 3.0) / 4.0).max(168.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
+                ui.spacing_mut().item_spacing = egui::vec2(kpi_gap, kpi_gap);
                 if theme::kpi_card(
                     ui,
                     p.accent_secondary,
                     tr(lang, "Dispositivos", "Devices"),
                     &devices.len().to_string(),
                     &format!("{} firmware(s) LVFS", report.inventory.firmware.len()),
+                    kpi_w,
                     mode,
                 )
                 .on_hover_text(tr(lang, "Abrir lista de dispositivos", "Open devices list"))
@@ -1130,6 +1133,7 @@ impl App {
                     tr(lang, "Atenção", "Attention"),
                     &problems.to_string(),
                     &problem_sub,
+                    kpi_w,
                     mode,
                 )
                 .on_hover_text(tr(
@@ -1152,6 +1156,7 @@ impl App {
                         tr(lang, "pacotes", "packages"),
                         report.inventory.applications.len()
                     ),
+                    kpi_w,
                     mode,
                 )
                 .on_hover_text(tr(lang, "Ver aba de atualizações", "Open updates tab"))
@@ -1165,6 +1170,7 @@ impl App {
                     tr(lang, "Atualizações", "Updates"),
                     &updates_val,
                     &updates_sub,
+                    kpi_w,
                     mode,
                 )
                 .on_hover_text(tr(
@@ -1193,8 +1199,9 @@ impl App {
                     vice,
                 );
                 ui.add_space(8.0);
-                ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
+                egui::Sides::new().show(
+                    ui,
+                    |ui| {
                         egui::Grid::new("overview-details")
                             .num_columns(2)
                             .spacing([28.0, 6.0])
@@ -1286,9 +1293,9 @@ impl App {
                                 ));
                                 ui.end_row();
                             });
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(12.0);
+                    },
+                    |ui| {
+                        ui.add_space(16.0);
                         theme::paint_health_ring(
                             ui,
                             health_score,
@@ -1297,9 +1304,9 @@ impl App {
                             health_accent,
                             mode,
                         );
-                    });
-                });
-                ui.add_space(10.0);
+                    },
+                );
+                ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
                     if problems > 0
                         && theme::cyan_button(
@@ -4570,7 +4577,7 @@ impl eframe::App for App {
         };
         egui::Panel::left("tabs")
             .resizable(false)
-            .default_size(204.0)
+            .exact_size(220.0)
             .frame(side_frame)
             .show(ui, |ui| {
                 ui.vertical(|ui| {
