@@ -112,12 +112,12 @@ jobs:
             cp packaging/linux/drivercalango.desktop AppDir/usr/share/applications/drivercalango.desktop
             cp packaging/linux/drivercalango.svg AppDir/drivercalango.svg
             cp packaging/linux/drivercalango.svg AppDir/usr/share/icons/hicolor/scalable/apps/drivercalango.svg
-            cat > AppDir/AppRun <<'EOF'
-#!/bin/sh
-HERE="$(dirname "$(readlink -f "$0")")"
-export PATH="$HERE/usr/bin:$PATH"
-exec "$HERE/usr/bin/calango-gui" "$@"
-EOF
+            printf '%s\n' \
+              '#!/bin/sh' \
+              'HERE="$(dirname "$(readlink -f "$0")")"' \
+              'export PATH="$HERE/usr/bin:$PATH"' \
+              'exec "$HERE/usr/bin/calango-gui" "$@"' \
+              > AppDir/AppRun
             chmod +x AppDir/AppRun
             curl -fsSL -o /tmp/appimagetool \
               "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
