@@ -335,22 +335,18 @@ pub fn paint_palm_silhouette(
     }
 }
 
-/// Emblema compacto da marca no topo: mini sol Vice + silhueta + "DRIVER CALANGO" + badge `VI`.
-pub fn brand_logo(ui: &mut Ui, vice: bool) {
+/// Emblema compacto da marca no topo: ícone oficial de palmeira neon Vice + "DRIVER CALANGO".
+pub fn brand_logo(ui: &mut Ui, icon: &egui::TextureHandle, vice: bool) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
-        let (emblem_rect, _) = ui.allocate_exact_size(Vec2::new(34.0, 34.0), Sense::hover());
-        if vice {
-            let painter = ui.painter_at(emblem_rect);
-            paint_vice_sun(&painter, emblem_rect.center(), 14.5);
-            paint_palm_silhouette(
-                &painter,
-                Pos2::new(emblem_rect.left() + 9.0, emblem_rect.bottom() - 2.0),
-                20.0,
-                4.5,
-                BG_DEEP,
-            );
-        }
+        let (emblem_rect, _) = ui.allocate_exact_size(Vec2::new(36.0, 36.0), Sense::hover());
+        let painter = ui.painter_at(emblem_rect);
+        painter.image(
+            icon.id(),
+            emblem_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             ui.horizontal(|ui| {
@@ -814,7 +810,7 @@ pub fn paint_hero_banner(
                 );
             }
 
-            // Sol pôr-do-sol Vice + palmeiras na lateral direita (só se houver espaço).
+            // Sol pôr-do-sol Vice + palmeiras neon na lateral direita (só se houver espaço).
             if width > 460.0 {
                 let sun_center = Pos2::new(inner.right() - 108.0, inner.top() + 66.0);
                 paint_vice_sun(&clipped, sun_center, 44.0);
@@ -823,12 +819,26 @@ pub fn paint_hero_banner(
                     Pos2::new(inner.right() - 156.0, inner.bottom() + 4.0),
                     92.0,
                     20.0,
+                    VICE_CYAN.gamma_multiply(0.55),
+                );
+                paint_palm_silhouette(
+                    &clipped,
+                    Pos2::new(inner.right() - 157.5, inner.bottom() + 4.0),
+                    91.0,
+                    20.0,
                     Color32::from_rgb(16, 7, 30),
                 );
                 paint_palm_silhouette(
                     &clipped,
                     Pos2::new(inner.right() - 48.0, inner.bottom() + 4.0),
                     78.0,
+                    -18.0,
+                    VICE_PINK.gamma_multiply(0.45),
+                );
+                paint_palm_silhouette(
+                    &clipped,
+                    Pos2::new(inner.right() - 46.5, inner.bottom() + 4.0),
+                    77.0,
                     -18.0,
                     Color32::from_rgb(16, 7, 30),
                 );
@@ -907,7 +917,7 @@ pub fn paint_hero_banner(
 }
 
 /// Emblema decorativo discreto no rodapé da barra lateral.
-pub fn paint_sidebar_footer(ui: &mut Ui, version: &str, vice: bool) {
+pub fn paint_sidebar_footer(ui: &mut Ui, icon: &egui::TextureHandle, version: &str, vice: bool) {
     if !vice {
         ui.label(RichText::new(format!("v{version}")).weak().small());
         return;
@@ -923,14 +933,15 @@ pub fn paint_sidebar_footer(ui: &mut Ui, version: &str, vice: bool) {
             Stroke::new(1.0, BORDER_SUBTLE),
             StrokeKind::Inside,
         );
-        let sun_center = Pos2::new(rect.left() + 28.0, rect.center().y);
-        paint_vice_sun(&painter, sun_center, 16.0);
-        paint_palm_silhouette(
-            &painter,
-            Pos2::new(rect.left() + 22.0, rect.bottom() - 6.0),
-            24.0,
-            6.0,
-            BG_DEEP,
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(rect.left() + 28.0, rect.center().y),
+            Vec2::new(36.0, 36.0),
+        );
+        painter.image(
+            icon.id(),
+            icon_rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
         );
         painter.text(
             Pos2::new(rect.left() + 54.0, rect.top() + 22.0),

@@ -160,6 +160,44 @@ jobs:
           else
             cargo build --release -p calango-cli -p calango-gui
           fi
+      - name: conferir ícone embutido (.rsrc)
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          CROSS: ${{ matrix.cross }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = if ($env:CROSS -eq 'true') { Join-Path $PWD "target\$($env:TARGET)\release" } else { Join-Path $PWD 'target\release' }
+          foreach ($bin in @('calango-gui.exe', 'calango.exe')) {
+            $path = Join-Path $binDir $bin
+            $b = [System.IO.File]::ReadAllBytes($path)
+            $pe = [BitConverter]::ToInt32($b, 0x3C)
+            $numSec = [BitConverter]::ToUInt16($b, $pe + 6)
+            $optSz = [BitConverter]::ToUInt16($b, $pe + 20)
+            $secOff = $pe + 24 + $optSz
+            $rsrcRaw = $null
+            for ($s = 0; $s -lt $numSec; $s++) {
+              $o = $secOff + $s * 40
+              $name = [System.Text.Encoding]::ASCII.GetString($b, $o, 8).TrimEnd([char]0)
+              if ($name -eq '.rsrc') {
+                $rsrcRaw = [BitConverter]::ToInt32($b, $o + 20)
+                break
+              }
+            }
+            if ($null -eq $rsrcRaw) {
+              throw "Binário $bin sem seção .rsrc (ícone Windows não foi embutido)!"
+            }
+            $nNamed = [BitConverter]::ToUInt16($b, $rsrcRaw + 12)
+            $nId = [BitConverter]::ToUInt16($b, $rsrcRaw + 14)
+            $ids = @()
+            for ($i = 0; $i -lt ($nNamed + $nId); $i++) {
+              $ids += [BitConverter]::ToUInt32($b, $rsrcRaw + 16 + $i * 8)
+            }
+            Write-Output "$bin -> .rsrc resource type IDs: $($ids -join ', ')"
+            if (($ids -notcontains 3) -or ($ids -notcontains 14)) {
+              throw "Binário $bin sem RT_ICON(3) / RT_GROUP_ICON(14) na seção .rsrc!"
+            }
+          }
       - name: WiX Toolset 5
         run: dotnet tool install --global wix --version 5.0.2
       - name: empacotar

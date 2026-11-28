@@ -108,6 +108,7 @@ pub struct App {
     log: Vec<String>,
     notice: Option<(bool, String)>,
     release: Option<calango_updater::Release>,
+    brand_icon: egui::TextureHandle,
 }
 
 fn source_name(kind: SourceKind, lang: ResolvedLang) -> &'static str {
@@ -324,6 +325,14 @@ impl App {
         let user_paths = UserPaths::discover();
         let settings = Settings::load(user_paths.as_ref().map(|p| p.config.as_path()));
         theme::apply(&cc.egui_ctx, settings.theme);
+        let brand_icon = cc.egui_ctx.load_texture(
+            "drivercalango-brand-icon",
+            egui::ColorImage::from_rgba_unmultiplied(
+                [64, 64],
+                include_bytes!("../assets/icon-64.rgba"),
+            ),
+            egui::TextureOptions::LINEAR,
+        );
         let mut app = Self {
             tasks,
             rx,
@@ -355,6 +364,7 @@ impl App {
             log: Vec::new(),
             notice: None,
             release: None,
+            brand_icon,
         };
         app.start("Lendo dispositivos e drivers…", tasks::scan);
         app.tasks.spawn_blocking(tasks::list_backups);
@@ -570,7 +580,7 @@ impl App {
         let vice = self.is_vice();
         let lang = self.lang();
         ui.horizontal(|ui| {
-            theme::brand_logo(ui, vice);
+            theme::brand_logo(ui, &self.brand_icon, vice);
             ui.add_space(12.0);
             if let Some(report) = &self.report {
                 let system = &report.system;
@@ -4068,7 +4078,12 @@ impl eframe::App for App {
                         }
                     }
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                        theme::paint_sidebar_footer(ui, env!("CARGO_PKG_VERSION"), vice);
+                        theme::paint_sidebar_footer(
+                            ui,
+                            &self.brand_icon,
+                            env!("CARGO_PKG_VERSION"),
+                            vice,
+                        );
                     });
                 });
             });
