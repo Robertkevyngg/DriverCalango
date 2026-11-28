@@ -175,10 +175,7 @@ fn parse_win_interval(output: &str) -> Option<ScheduleInterval> {
     }
 }
 
-pub async fn status_windows(
-    runner: &dyn CommandRunner,
-    ctx: &OpContext,
-) -> Result<ScheduleStatus> {
+pub async fn status_windows(runner: &dyn CommandRunner, ctx: &OpContext) -> Result<ScheduleStatus> {
     let spec = win_query_spec();
     let output = runner.run(&spec, ctx).await?;
     match output.meaning {

@@ -15,7 +15,11 @@ fn main() {
             .join("packaging")
             .join("windows")
             .join("drivercalango.ico");
-        assert!(ico.is_file(), "ícone Windows não encontrado em {}", ico.display());
+        assert!(
+            ico.is_file(),
+            "ícone Windows não encontrado em {}",
+            ico.display()
+        );
         let Some(ico_str) = ico.to_str() else {
             panic!("caminho do ícone não é UTF-8: {}", ico.display());
         };

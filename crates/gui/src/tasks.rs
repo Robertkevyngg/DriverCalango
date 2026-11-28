@@ -865,7 +865,8 @@ pub fn stage_dropped_drivers(
         .map(|p| p.cache.join("dropped-drivers"))
         .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-dropped"));
     let _ = calango_core::fsutil::remove_tree(&base);
-    std::fs::create_dir_all(&base).map_err(|e| format!("falha ao preparar pasta temporária: {e}"))?;
+    std::fs::create_dir_all(&base)
+        .map_err(|e| format!("falha ao preparar pasta temporária: {e}"))?;
     for src in archives {
         let Some(name) = src.file_name() else {
             continue;

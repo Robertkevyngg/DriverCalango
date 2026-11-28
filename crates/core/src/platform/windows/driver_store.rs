@@ -52,10 +52,10 @@ pub(super) async fn list_packages(
     let envelope = powershell::parse_envelope::<DriverStoreData>(&spec, &output)?;
     let packages = envelope.data.map(|d| d.packages).unwrap_or_default();
     if !envelope.ok && packages.is_empty() {
-        let message = envelope
-            .errors
-            .first()
-            .map_or_else(|| "falha ao consultar Driver Store".into(), |e| e.message.clone());
+        let message = envelope.errors.first().map_or_else(
+            || "falha ao consultar Driver Store".into(),
+            |e| e.message.clone(),
+        );
         return Err(CoreError::Tool {
             origin: "DriverStore",
             message,
@@ -152,8 +152,14 @@ mod tests {
             "errors": []
         }"#;
         let runner = FakeRunner::new().on(KEY, FakeResponse::ok(json));
-        let list = list_packages(&runner, &OpContext::detached()).await.unwrap();
-        assert_eq!(list.len(), 3, "entradas inválidas fora de oemNN.inf são ignoradas");
+        let list = list_packages(&runner, &OpContext::detached())
+            .await
+            .unwrap();
+        assert_eq!(
+            list.len(),
+            3,
+            "entradas inválidas fora de oemNN.inf são ignoradas"
+        );
         assert_eq!(list[0].published_name, "oem12.inf");
         assert!(list[0].superseded);
         assert!(!list[0].in_use);

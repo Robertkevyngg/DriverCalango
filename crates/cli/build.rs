@@ -15,14 +15,21 @@ fn main() {
             .join("packaging")
             .join("windows")
             .join("drivercalango.ico");
-        assert!(ico.is_file(), "ícone Windows não encontrado em {}", ico.display());
+        assert!(
+            ico.is_file(),
+            "ícone Windows não encontrado em {}",
+            ico.display()
+        );
         let Some(ico_str) = ico.to_str() else {
             panic!("caminho do ícone não é UTF-8: {}", ico.display());
         };
         let mut res = winresource::WindowsResource::new();
         res.set_icon_with_id(ico_str, "1");
         res.set("ProductName", "DriverCalango");
-        res.set("FileDescription", "DriverCalango CLI — Drivers, firmware e aplicativos");
+        res.set(
+            "FileDescription",
+            "DriverCalango CLI — Drivers, firmware e aplicativos",
+        );
         if let Err(err) = res.compile() {
             panic!("falha ao embutir ícone Windows: {err}");
         }

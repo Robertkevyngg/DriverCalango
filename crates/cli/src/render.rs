@@ -741,7 +741,10 @@ pub fn history(entries: &[HistoryEntry]) {
             None => "em aberto".into(),
         };
         let cmds = if entry.commands_failed > 0 {
-            format!("{} ({} falha(s))", entry.commands_run, entry.commands_failed)
+            format!(
+                "{} ({} falha(s))",
+                entry.commands_run, entry.commands_failed
+            )
         } else {
             entry.commands_run.to_string()
         };
@@ -853,7 +856,10 @@ pub fn diff(diff: &ScanDiff) {
     }
     if !diff.package_changes.is_empty() {
         println!();
-        println!("Pacotes de driver alterados ({}):", diff.package_changes.len());
+        println!(
+            "Pacotes de driver alterados ({}):",
+            diff.package_changes.len()
+        );
         for pkg in &diff.package_changes {
             println!(
                 "  • {}: {} → {}",

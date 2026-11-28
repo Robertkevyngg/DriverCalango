@@ -104,9 +104,18 @@ fn render_hardware_report(manifest: &BackupManifest, report: Option<&ScanReport>
         let _ = writeln!(out, "- **Kernel:** {kernel}");
     }
     let _ = writeln!(out);
-    let _ = writeln!(out, "## Itens incluídos no backup ({})", manifest.entries.len());
+    let _ = writeln!(
+        out,
+        "## Itens incluídos no backup ({})",
+        manifest.entries.len()
+    );
     for entry in &manifest.entries {
-        let _ = writeln!(out, "- {} ({} arquivo(s))", entry.summary(), entry.files.len());
+        let _ = writeln!(
+            out,
+            "- {} ({} arquivo(s))",
+            entry.summary(),
+            entry.files.len()
+        );
     }
 
     if let Some(scan) = report {
@@ -182,7 +191,11 @@ mod tests {
         let reserved = store.begin(&slot).unwrap();
         let drv_dir = reserved.staging_dir.join("drivers").join("oem42.inf");
         fs::create_dir_all(&drv_dir).unwrap();
-        fs::write(drv_dir.join("net.inf"), b"[Version]\nSignature=\"$Windows NT$\"\n").unwrap();
+        fs::write(
+            drv_dir.join("net.inf"),
+            b"[Version]\nSignature=\"$Windows NT$\"\n",
+        )
+        .unwrap();
         let files = fsutil::hashed_files(&drv_dir, &reserved.staging_dir).unwrap();
         let manifest = BackupManifest {
             schema_version: SCHEMA_VERSION,

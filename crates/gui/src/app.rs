@@ -372,8 +372,10 @@ impl App {
         app.tasks
             .spawn_blocking(move || tasks::load_audit_history(history_paths));
         let sched_services = app.services();
-        app.tasks
-            .spawn(tasks::schedule_status(sched_services, OpContext::detached()));
+        app.tasks.spawn(tasks::schedule_status(
+            sched_services,
+            OpContext::detached(),
+        ));
         if app.settings.check_self_update {
             app.tasks.spawn_blocking(tasks::check_self_update);
         }
@@ -2554,7 +2556,11 @@ impl App {
                             "Events read from tamper-evident audit logs (audit-*.jsonl)",
                         ))
                         .small()
-                        .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                        .color(if vice {
+                            theme::TEXT_MUTED
+                        } else {
+                            Color32::GRAY
+                        }),
                     );
                 });
             });
@@ -2568,7 +2574,11 @@ impl App {
                         "Nenhuma operação aplicada registrada na auditoria ainda.",
                         "No applied operations recorded in the audit log yet.",
                     ))
-                    .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                    .color(if vice {
+                        theme::TEXT_MUTED
+                    } else {
+                        Color32::GRAY
+                    }),
                 );
             });
         } else {
@@ -3660,7 +3670,11 @@ impl App {
                         diff.after_at.strftime("%Y-%m-%d %H:%M UTC")
                     ))
                     .small()
-                    .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                    .color(if vice {
+                        theme::TEXT_MUTED
+                    } else {
+                        Color32::GRAY
+                    }),
                 );
                 ui.add_space(8.0);
 

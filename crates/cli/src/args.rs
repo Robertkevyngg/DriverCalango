@@ -493,7 +493,8 @@ mod tests {
                     apps_only: true,
                     drivers_only: false,
                     ..
-                }
+                },
+                include_ignored: false,
             })
         ));
         assert!(

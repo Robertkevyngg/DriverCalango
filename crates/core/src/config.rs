@@ -136,8 +136,16 @@ mod tests {
     fn tolerates_corrupt_or_partial_json() {
         let tmp = tempfile::tempdir().unwrap();
         fs::write(UserConfig::file(tmp.path()), b"{not valid json").unwrap();
-        assert!(UserConfig::load(Some(tmp.path())).ignored_updates.is_empty());
+        assert!(
+            UserConfig::load(Some(tmp.path()))
+                .ignored_updates
+                .is_empty()
+        );
         fs::write(UserConfig::file(tmp.path()), b"{}").unwrap();
-        assert!(UserConfig::load(Some(tmp.path())).ignored_updates.is_empty());
+        assert!(
+            UserConfig::load(Some(tmp.path()))
+                .ignored_updates
+                .is_empty()
+        );
     }
 }

@@ -464,13 +464,25 @@ impl Session {
             if self.json {
                 Self::print_json(&json!({ "preview": preview, "excluded_high_risk": excluded }))?;
             } else {
-                render::preview(preview, selection, true, report.system.elevated, secure_boot);
+                render::preview(
+                    preview,
+                    selection,
+                    true,
+                    report.system.elevated,
+                    secure_boot,
+                );
                 println!("\nNada foi alterado (--dry-run).");
             }
             return Ok((Outcome::Success, None));
         }
         if !self.json {
-            render::preview(preview, selection, false, report.system.elevated, secure_boot);
+            render::preview(
+                preview,
+                selection,
+                false,
+                report.system.elevated,
+                secure_boot,
+            );
         }
         if !self.confirm(apply)? {
             println!("Nada foi alterado.");
@@ -1080,7 +1092,9 @@ impl Session {
             let mut wanted = Vec::with_capacity(args.packages.len());
             for raw in &args.packages {
                 let inf = OemInf::from_str(raw).map_err(|_| {
-                    UsageError(format!("nome de pacote inválido: {raw} (esperado oemNN.inf)"))
+                    UsageError(format!(
+                        "nome de pacote inválido: {raw} (esperado oemNN.inf)"
+                    ))
                 })?;
                 if let Some(pkg) = packages
                     .iter()
