@@ -61,7 +61,10 @@ pub enum Msg {
     Applied(Result<UpdateOutcome, String>),
     Backups(Result<Vec<BackupSummary>, String>),
     Verified(Result<String, String>),
-    SelfUpdate(Result<Option<calango_updater::Release>, String>),
+    SelfUpdate {
+        manual: bool,
+        result: Result<Option<calango_updater::Release>, String>,
+    },
     SelfUpdateProgress(u64, u64),
     SelfUpdateInstalled(Result<String, String>),
     Info(Result<String, String>),
@@ -645,12 +648,44 @@ pub fn pick_folder_windows() -> Msg {
     Msg::FolderPicked(None)
 }
 
-pub fn check_self_update() -> Msg {
-    Msg::SelfUpdate(
-        calango_updater::Updater::new(env!("CARGO_PKG_VERSION"))
+pub fn check_self_update(manual: bool) -> Msg {
+    Msg::SelfUpdate {
+        manual,
+        result: calango_updater::Updater::new(env!("CARGO_PKG_VERSION"))
             .and_then(|u| u.check())
             .map_err(|e| e.to_string()),
-    )
+    }
+}
+
+pub fn open_folder(path: PathBuf) -> Msg {
+    let res: Result<String> = (|| {
+        if !path.exists() {
+            anyhow::bail!("pasta ainda não foi criada: {}", path.display());
+        }
+        #[cfg(target_os = "windows")]
+        {
+            std::process::Command::new("explorer.exe")
+                .arg(&path)
+                .spawn()
+                .with_context(|| format!("não foi possível abrir {}", path.display()))?;
+        }
+        #[cfg(target_os = "macos")]
+        {
+            std::process::Command::new("open")
+                .arg(&path)
+                .spawn()
+                .with_context(|| format!("não foi possível abrir {}", path.display()))?;
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            std::process::Command::new("xdg-open")
+                .arg(&path)
+                .spawn()
+                .with_context(|| format!("não foi possível abrir {}", path.display()))?;
+        }
+        Ok(format!("Abrindo pasta: {}", path.display()))
+    })();
+    Msg::Info(res.map_err(|e| text(&e)))
 }
 
 pub fn install_self_update(

@@ -5,6 +5,7 @@ use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Stroke, Ui};
 use egui_extras::{Column, TableBuilder};
@@ -32,7 +33,9 @@ use calango_core::validate::OemInf;
 use crate::i18n::{Language, ResolvedLang, tr};
 use crate::settings::Settings;
 use crate::tasks::{self, Msg, PlanKind, Planned, Services, Tasks};
-use crate::theme::{self, ThemeMode};
+use crate::theme::{self, DeviceIcon, TabIcon, ThemeMode, UiScale};
+
+const TOAST_TTL_SECS: f32 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Tab {
@@ -43,6 +46,60 @@ enum Tab {
     History,
     Log,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceClassFilter {
+    Display,
+    Network,
+    Audio,
+    Storage,
+    Usb,
+    System,
+}
+
+impl DeviceClassFilter {
+    const ALL: [Self; 6] = [
+        Self::Display,
+        Self::Network,
+        Self::Audio,
+        Self::Storage,
+        Self::Usb,
+        Self::System,
+    ];
+
+    const fn label(self, lang: ResolvedLang) -> &'static str {
+        match self {
+            Self::Display => tr(lang, "Vídeo", "Display"),
+            Self::Network => tr(lang, "Rede / Wi-Fi", "Network / Wi-Fi"),
+            Self::Audio => tr(lang, "Áudio", "Audio"),
+            Self::Storage => tr(lang, "Armazenamento", "Storage"),
+            Self::Usb => "USB",
+            Self::System => tr(lang, "Sistema", "System"),
+        }
+    }
+
+    fn matches(self, class: &DeviceClass) -> bool {
+        match self {
+            Self::Display => matches!(class, DeviceClass::Display),
+            Self::Network => matches!(
+                class,
+                DeviceClass::Network | DeviceClass::Wireless | DeviceClass::Bluetooth
+            ),
+            Self::Audio => matches!(class, DeviceClass::Audio),
+            Self::Storage => matches!(class, DeviceClass::Storage),
+            Self::Usb => matches!(class, DeviceClass::UsbController),
+            Self::System => matches!(
+                class,
+                DeviceClass::System
+                    | DeviceClass::Firmware
+                    | DeviceClass::Input
+                    | DeviceClass::Camera
+                    | DeviceClass::Printer
+                    | DeviceClass::Other(_)
+            ),
+        }
+    }
 }
 
 enum CandidateRowAction {
@@ -60,6 +117,18 @@ impl Tab {
         Self::Log,
         Self::Settings,
     ];
+
+    const fn icon(self) -> TabIcon {
+        match self {
+            Self::Overview => TabIcon::Overview,
+            Self::Devices => TabIcon::Devices,
+            Self::Updates => TabIcon::Updates,
+            Self::Backups => TabIcon::Backups,
+            Self::History => TabIcon::History,
+            Self::Log => TabIcon::Log,
+            Self::Settings => TabIcon::Settings,
+        }
+    }
 
     const fn label(self, lang: ResolvedLang) -> &'static str {
         match self {
@@ -90,14 +159,17 @@ pub struct App {
     search: Option<UpdateSearch>,
     selected: BTreeSet<String>,
     updates_filter: String,
+    updates_source_filter: Option<SourceKind>,
     show_ignored: bool,
     detail_candidate: Option<String>,
     devices_filter: String,
+    devices_class_filter: Option<DeviceClassFilter>,
     devices_only_problems: bool,
     devices_include_optional: bool,
     lookup_modal: Option<DriverLookup>,
     lookup_copied: bool,
     log_copied: bool,
+    copied_path: Option<String>,
     planned: Option<Planned>,
     outcome: Option<UpdateOutcome>,
     backups: Vec<BackupSummary>,
@@ -106,7 +178,7 @@ pub struct App {
     driver_store: Option<Vec<DriverStorePackage>>,
     diff_modal: Option<ScanDiff>,
     log: Vec<String>,
-    notice: Option<(bool, String)>,
+    notice: Option<(bool, String, Instant)>,
     release: Option<calango_updater::Release>,
     brand_icon: egui::TextureHandle,
 }
@@ -146,6 +218,51 @@ fn class_name(class: &DeviceClass, lang: ResolvedLang) -> String {
         DeviceClass::System => tr(lang, "Sistema", "System").into(),
         DeviceClass::Other(other) => other.clone(),
         _ => tr(lang, "Outro", "Other").into(),
+    }
+}
+
+fn device_icon(class: &DeviceClass) -> DeviceIcon {
+    match class {
+        DeviceClass::Display => DeviceIcon::Display,
+        DeviceClass::Network => DeviceIcon::Network,
+        DeviceClass::Wireless => DeviceIcon::Wireless,
+        DeviceClass::Bluetooth => DeviceIcon::Bluetooth,
+        DeviceClass::Audio => DeviceIcon::Audio,
+        DeviceClass::Storage => DeviceIcon::Storage,
+        DeviceClass::UsbController => DeviceIcon::Usb,
+        DeviceClass::Input => DeviceIcon::Input,
+        DeviceClass::Camera => DeviceIcon::Camera,
+        DeviceClass::Printer => DeviceIcon::Printer,
+        DeviceClass::Firmware => DeviceIcon::Firmware,
+        DeviceClass::System | DeviceClass::Other(_) | _ => DeviceIcon::System,
+    }
+}
+
+fn device_icon_color(class: &DeviceClass, mode: ThemeMode) -> Color32 {
+    let p = mode.palette();
+    if !mode.is_stylized() {
+        return p.text_muted;
+    }
+    match class {
+        DeviceClass::Display => p.accent_primary,
+        DeviceClass::Network | DeviceClass::Wireless | DeviceClass::Bluetooth => p.accent_secondary,
+        DeviceClass::Audio => theme::LEONIDA_VIOLET,
+        DeviceClass::Storage => {
+            if p.is_light {
+                Color32::from_rgb(186, 108, 0)
+            } else {
+                theme::SUNSET_GOLD
+            }
+        }
+        DeviceClass::UsbController => {
+            if p.is_light {
+                Color32::from_rgb(16, 148, 98)
+            } else {
+                theme::PALM_MINT
+            }
+        }
+        DeviceClass::Firmware => theme::SUNSET_CORAL,
+        _ => p.text_muted,
     }
 }
 
@@ -324,7 +441,7 @@ impl App {
         let tasks = Tasks::new(tx, cc.egui_ctx.clone())?;
         let user_paths = UserPaths::discover();
         let settings = Settings::load(user_paths.as_ref().map(|p| p.config.as_path()));
-        theme::apply(&cc.egui_ctx, settings.theme);
+        theme::apply(&cc.egui_ctx, settings.theme, settings.ui_scale);
         let brand_icon = cc.egui_ctx.load_texture(
             "drivercalango-brand-icon",
             egui::ColorImage::from_rgba_unmultiplied(
@@ -346,14 +463,17 @@ impl App {
             search: None,
             selected: BTreeSet::new(),
             updates_filter: String::new(),
+            updates_source_filter: None,
             show_ignored: false,
             detail_candidate: None,
             devices_filter: String::new(),
+            devices_class_filter: None,
             devices_only_problems: false,
             devices_include_optional: false,
             lookup_modal: None,
             lookup_copied: false,
             log_copied: false,
+            copied_path: None,
             planned: None,
             outcome: None,
             backups: Vec::new(),
@@ -377,13 +497,21 @@ impl App {
             OpContext::detached(),
         ));
         if app.settings.check_self_update {
-            app.tasks.spawn_blocking(tasks::check_self_update);
+            app.tasks.spawn_blocking(|| tasks::check_self_update(false));
         }
         Ok(app)
     }
 
+    const fn theme_mode(&self) -> ThemeMode {
+        self.settings.theme
+    }
+
     const fn is_vice(&self) -> bool {
-        matches!(self.settings.theme, ThemeMode::ViceSunset)
+        self.settings.theme.is_stylized()
+    }
+
+    fn set_notice(&mut self, ok: bool, msg: String) {
+        self.notice = Some((ok, msg, Instant::now()));
     }
 
     fn lang(&self) -> ResolvedLang {
@@ -419,7 +547,7 @@ impl App {
             Msg::Progress(_)
                 | Msg::Backups(_)
                 | Msg::Verified(_)
-                | Msg::SelfUpdate(_)
+                | Msg::SelfUpdate { .. }
                 | Msg::SelfUpdateProgress(_, _)
                 | Msg::SelfUpdateInstalled(_)
                 | Msg::Info(_)
@@ -453,6 +581,7 @@ impl App {
                     })
                     .map(|c| c.id.clone())
                     .collect();
+                self.updates_source_filter = None;
                 self.log.push(format!(
                     "Atualizações: {} encontrada(s)",
                     search.candidates.len()
@@ -491,7 +620,7 @@ impl App {
                             .push(format!("{title}: {}", outcome_text(&report.outcome)));
                     }
                 }
-                self.notice = Some((outcome.succeeded(), summary(&outcome)));
+                self.set_notice(outcome.succeeded(), summary(&outcome));
                 self.outcome = Some(outcome);
                 self.planned = None;
                 self.driver_store = None;
@@ -515,14 +644,14 @@ impl App {
                     } else {
                         "Agendamento automático desativado.".into()
                     };
-                    self.notice = Some((true, msg));
+                    self.set_notice(true, msg);
                 }
                 self.schedule_status = Some(status);
             }
             Msg::Schedule(Err(err)) => {
                 tracing::info!(error = %err, "agendamento indisponível");
                 if self.tab == Tab::Settings {
-                    self.notice = Some((false, err));
+                    self.set_notice(false, err);
                 }
             }
             Msg::DriverStore(Ok(list)) => {
@@ -533,16 +662,16 @@ impl App {
                 self.driver_store = Some(list);
             }
             Msg::Diff(Ok(diff)) => self.diff_modal = Some(*diff),
-            Msg::Diff(Err(err)) => self.notice = Some((false, err)),
+            Msg::Diff(Err(err)) => self.set_notice(false, err),
             Msg::SelfUpdateProgress(done, total) => {
                 self.self_update_progress = Some((done, total));
             }
             Msg::SelfUpdateInstalled(result) => {
                 self.self_update_progress = None;
-                self.notice = Some((result.is_ok(), result.unwrap_or_else(|e| e)));
+                self.set_notice(result.is_ok(), result.unwrap_or_else(|e| e));
             }
             Msg::Verified(result) | Msg::Info(result) => {
-                self.notice = Some((result.is_ok(), result.unwrap_or_else(|e| e)));
+                self.set_notice(result.is_ok(), result.unwrap_or_else(|e| e));
             }
             Msg::FolderPicked(Some(path)) => {
                 self.settings.inf_dir = path;
@@ -558,9 +687,42 @@ impl App {
                     tasks::export_backup_kit(id, PathBuf::from(dir), report)
                 });
             }
-            Msg::SelfUpdate(Ok(release)) => self.release = release,
-            Msg::SelfUpdate(Err(err)) => {
-                tracing::info!(error = %err, "verificação de versão nova falhou")
+            Msg::SelfUpdate {
+                manual,
+                result: Ok(release),
+            } => {
+                if let Some(rel) = release {
+                    if manual {
+                        self.set_notice(
+                            true,
+                            format!("Nova versão disponível: DriverCalango {}", rel.version),
+                        );
+                    }
+                    self.release = Some(rel);
+                } else {
+                    self.release = None;
+                    if manual {
+                        self.set_notice(
+                            true,
+                            format!(
+                                "DriverCalango {} já está na versão mais recente.",
+                                env!("CARGO_PKG_VERSION")
+                            ),
+                        );
+                    }
+                }
+            }
+            Msg::SelfUpdate {
+                manual,
+                result: Err(err),
+            } => {
+                tracing::info!(error = %err, "verificação de versão nova falhou");
+                if manual {
+                    self.set_notice(
+                        false,
+                        format!("Não foi possível verificar atualizações: {err}"),
+                    );
+                }
             }
             Msg::Scanned(Err(err))
             | Msg::Updates(Err(err))
@@ -569,7 +731,7 @@ impl App {
             | Msg::Backups(Err(err))
             | Msg::DriverStore(Err(err)) => {
                 self.log.push(format!("erro: {err}"));
-                self.notice = Some((false, err));
+                self.set_notice(false, err);
             }
         }
         // O registro não cresce sem limite.
@@ -579,29 +741,25 @@ impl App {
     }
 
     fn top_bar(&mut self, ui: &mut Ui) {
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
         let lang = self.lang();
         ui.horizontal(|ui| {
-            theme::brand_logo(ui, &self.brand_icon, vice);
+            theme::brand_logo(ui, &self.brand_icon, mode);
             ui.add_space(12.0);
             if let Some(report) = &self.report {
                 let system = &report.system;
                 let os_label = format!("{} · {}", system.os_name, system.arch);
                 if vice {
-                    theme::pill(
-                        ui,
-                        &os_label,
-                        theme::TEXT_MUTED,
-                        theme::BG_CARD,
-                        theme::BORDER_SUBTLE,
-                    );
+                    theme::pill(ui, &os_label, p.text_muted, p.bg_card, p.border);
                     if let Some(kernel) = &system.kernel {
                         theme::pill(
                             ui,
                             &format!("kernel {kernel}"),
-                            theme::VICE_CYAN,
-                            theme::VICE_CYAN.gamma_multiply(0.10),
-                            theme::VICE_CYAN.gamma_multiply(0.40),
+                            p.accent_secondary,
+                            p.accent_secondary.gamma_multiply(0.10),
+                            p.accent_secondary.gamma_multiply(0.45),
                         );
                     }
                 } else {
@@ -622,7 +780,9 @@ impl App {
                             theme::progress_bar(ui, frac, &step_label, vice);
                         });
                     }
-                    ui.label(RichText::new(label.as_str()).color(if vice {
+                    ui.label(RichText::new(label.as_str()).color(if p.is_light {
+                        p.accent_primary
+                    } else if vice {
                         theme::SUNSET_GOLD
                     } else {
                         Color32::LIGHT_GRAY
@@ -663,8 +823,8 @@ impl App {
         if let Some(release) = self.release.clone() {
             ui.add_space(6.0);
             Frame::new()
-                .fill(theme::VICE_CYAN.gamma_multiply(0.12))
-                .stroke(Stroke::new(1.0, theme::VICE_CYAN.gamma_multiply(0.55)))
+                .fill(p.accent_secondary.gamma_multiply(0.12))
+                .stroke(Stroke::new(1.0, p.accent_secondary.gamma_multiply(0.55)))
                 .corner_radius(CornerRadius::same(8))
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
@@ -676,7 +836,7 @@ impl App {
                                 tr(lang, "disponível", "available")
                             ))
                             .strong()
-                            .color(theme::VICE_CYAN),
+                            .color(p.accent_secondary),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button(tr(lang, "Depois", "Later")).clicked() {
@@ -733,37 +893,15 @@ impl App {
             };
             theme::progress_bar(ui, frac, &label, vice);
         }
-
-        if let Some((ok, text)) = self.notice.clone() {
-            ui.add_space(6.0);
-            let accent = if ok {
-                theme::PALM_MINT
-            } else {
-                theme::HEAT_RED
-            };
-            Frame::new()
-                .fill(accent.gamma_multiply(0.13))
-                .stroke(Stroke::new(1.0, accent.gamma_multiply(0.65)))
-                .corner_radius(CornerRadius::same(8))
-                .inner_margin(Margin::symmetric(12, 6))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(text).strong().color(accent));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button(tr(lang, "Fechar", "Close")).clicked() {
-                                self.notice = None;
-                            }
-                        });
-                    });
-                });
-        }
     }
 
     fn overview(&mut self, ui: &mut Ui) {
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
         let lang = self.lang();
         let Some(report) = &self.report else {
-            theme::card_frame(vice).show(ui, |ui| {
+            theme::full_card(ui, mode, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
                     ui.label(
@@ -798,6 +936,43 @@ impl App {
             }
         }
         let problems = without_driver + errors;
+        let pending_updates = self.search.as_ref().map_or(0usize, |s| {
+            s.candidates
+                .iter()
+                .filter(|c| !self.settings.ignored_updates.contains(&c.id))
+                .count()
+        });
+        let penalty = (errors.saturating_mul(18))
+            .saturating_add(without_driver.saturating_mul(10))
+            .saturating_add(pending_updates.min(5).saturating_mul(3));
+        let health_score = 100usize.saturating_sub(penalty) as u8;
+        let (health_status, health_sub, health_accent) = if health_score >= 90 {
+            (
+                tr(lang, "EXCELENTE", "EXCELLENT"),
+                tr(lang, "Saúde do sistema", "System health"),
+                if p.is_light {
+                    Color32::from_rgb(16, 148, 98)
+                } else {
+                    theme::PALM_MINT
+                },
+            )
+        } else if health_score >= 65 {
+            (
+                tr(lang, "ATENÇÃO", "ATTENTION"),
+                tr(lang, "Há itens pendentes", "Items need attention"),
+                if p.is_light {
+                    Color32::from_rgb(186, 108, 0)
+                } else {
+                    theme::SUNSET_GOLD
+                },
+            )
+        } else {
+            (
+                tr(lang, "CRÍTICO", "CRITICAL"),
+                tr(lang, "Erros de driver detectados", "Driver errors detected"),
+                theme::HEAT_RED,
+            )
+        };
 
         let headline = format!("{} {}", report.system.os_name, report.system.os_version);
         let subtitle = match &report.system.kernel {
@@ -856,15 +1031,16 @@ impl App {
 
         let mut trigger_search = false;
         let mut jump_to_problems = false;
+        let mut jump_tab: Option<Tab> = None;
         let mut export_report = false;
         let mut compare_prev = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
-            if theme::paint_hero_banner(ui, vice, &headline, &subtitle, &badges, cta) {
+            if theme::paint_hero_banner(ui, mode, &headline, &subtitle, &badges, cta) {
                 trigger_search = true;
             }
             ui.add_space(14.0);
 
-            // Cartões KPI responsivos em linha.
+            // Cartões KPI clicáveis em linha.
             let total_apps =
                 report.inventory.system_packages.len() + report.inventory.applications.len();
             let (updates_val, updates_sub, updates_color) = match &self.search {
@@ -882,9 +1058,13 @@ impl App {
                         visible.len().to_string(),
                         format!("{} driver(s) · {} app(s)", drivers.len(), apps.len()),
                         if visible.is_empty() {
-                            theme::PALM_MINT
+                            if p.is_light {
+                                Color32::from_rgb(16, 148, 98)
+                            } else {
+                                theme::PALM_MINT
+                            }
                         } else {
-                            theme::VICE_PINK
+                            p.accent_primary
                         },
                     )
                 }
@@ -898,7 +1078,13 @@ impl App {
             let problem_color = if errors > 0 {
                 theme::HEAT_RED
             } else if without_driver > 0 {
-                theme::SUNSET_GOLD
+                if p.is_light {
+                    Color32::from_rgb(186, 108, 0)
+                } else {
+                    theme::SUNSET_GOLD
+                }
+            } else if p.is_light {
+                Color32::from_rgb(16, 148, 98)
             } else {
                 theme::PALM_MINT
             };
@@ -925,23 +1111,37 @@ impl App {
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(12.0, 12.0);
-                theme::kpi_card(
+                if theme::kpi_card(
                     ui,
-                    theme::VICE_CYAN,
+                    p.accent_secondary,
                     tr(lang, "Dispositivos", "Devices"),
                     &devices.len().to_string(),
                     &format!("{} firmware(s) LVFS", report.inventory.firmware.len()),
-                    vice,
-                );
-                theme::kpi_card(
+                    mode,
+                )
+                .on_hover_text(tr(lang, "Abrir lista de dispositivos", "Open devices list"))
+                .clicked()
+                {
+                    jump_tab = Some(Tab::Devices);
+                }
+                if theme::kpi_card(
                     ui,
                     problem_color,
                     tr(lang, "Atenção", "Attention"),
                     &problems.to_string(),
                     &problem_sub,
-                    vice,
-                );
-                theme::kpi_card(
+                    mode,
+                )
+                .on_hover_text(tr(
+                    lang,
+                    "Filtrar dispositivos com atenção",
+                    "Filter devices needing attention",
+                ))
+                .clicked()
+                {
+                    jump_to_problems = true;
+                }
+                if theme::kpi_card(
                     ui,
                     theme::LEONIDA_VIOLET,
                     tr(lang, "Apps inventariados", "Inventoried apps"),
@@ -952,114 +1152,153 @@ impl App {
                         tr(lang, "pacotes", "packages"),
                         report.inventory.applications.len()
                     ),
-                    vice,
-                );
-                theme::kpi_card(
+                    mode,
+                )
+                .on_hover_text(tr(lang, "Ver aba de atualizações", "Open updates tab"))
+                .clicked()
+                {
+                    jump_tab = Some(Tab::Updates);
+                }
+                if theme::kpi_card(
                     ui,
                     updates_color,
                     tr(lang, "Atualizações", "Updates"),
                     &updates_val,
                     &updates_sub,
-                    vice,
-                );
+                    mode,
+                )
+                .on_hover_text(tr(
+                    lang,
+                    "Ver ou buscar atualizações",
+                    "View or check for updates",
+                ))
+                .clicked()
+                {
+                    if self.search.is_some() {
+                        jump_tab = Some(Tab::Updates);
+                    } else if self.busy.is_none() {
+                        trigger_search = true;
+                    }
+                }
             });
 
             ui.add_space(14.0);
 
-            // Cartão de resumo técnico + último backup.
-            theme::card_frame(vice).show(ui, |ui| {
+            // Cartão de resumo técnico + Anel de Saúde Neon + último backup.
+            theme::full_card(ui, mode, |ui| {
                 theme::section_heading(
                     ui,
                     tr(lang, "Resumo do sistema", "System summary"),
-                    theme::VICE_CYAN,
+                    p.accent_secondary,
                     vice,
                 );
                 ui.add_space(8.0);
-                egui::Grid::new("overview-details")
-                    .num_columns(2)
-                    .spacing([28.0, 6.0])
-                    .show(ui, |ui| {
-                        let key = |ui: &mut Ui, k: &str| {
-                            ui.label(RichText::new(k).color(if vice {
-                                theme::TEXT_MUTED
-                            } else {
-                                Color32::GRAY
-                            }));
-                        };
-                        key(ui, tr(lang, "Sistema operacional", "Operating system"));
-                        ui.label(format!(
-                            "{} {}",
-                            report.system.os_name, report.system.os_version
-                        ));
-                        ui.end_row();
-                        if let Some(vendor) = &report.capabilities.hardware_vendor {
-                            key(ui, tr(lang, "Fabricante do equipamento", "Hardware vendor"));
-                            ui.label(vendor);
-                            ui.end_row();
-                        }
-                        if let Some(power) = report.capabilities.power {
-                            key(ui, tr(lang, "Energia", "Power"));
-                            let pct = power
-                                .battery_percent
-                                .map(|p| format!(" ({p}%)"))
-                                .unwrap_or_default();
-                            if power.on_ac {
-                                ui.label(format!("{}{pct}", tr(lang, "Tomada (AC)", "AC power")));
-                            } else {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}{pct} — {}",
-                                        tr(lang, "Bateria", "Battery"),
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        egui::Grid::new("overview-details")
+                            .num_columns(2)
+                            .spacing([28.0, 6.0])
+                            .show(ui, |ui| {
+                                let key = |ui: &mut Ui, k: &str| {
+                                    ui.label(RichText::new(k).color(p.text_muted));
+                                };
+                                key(ui, tr(lang, "Sistema operacional", "Operating system"));
+                                ui.label(format!(
+                                    "{} {}",
+                                    report.system.os_name, report.system.os_version
+                                ));
+                                ui.end_row();
+                                if let Some(vendor) = &report.capabilities.hardware_vendor {
+                                    key(
+                                        ui,
+                                        tr(lang, "Fabricante do equipamento", "Hardware vendor"),
+                                    );
+                                    ui.label(vendor);
+                                    ui.end_row();
+                                }
+                                if let Some(power) = report.capabilities.power {
+                                    key(ui, tr(lang, "Energia", "Power"));
+                                    let pct = power
+                                        .battery_percent
+                                        .map(|p| format!(" ({p}%)"))
+                                        .unwrap_or_default();
+                                    if power.on_ac {
+                                        ui.label(format!(
+                                            "{}{pct}",
+                                            tr(lang, "Tomada (AC)", "AC power")
+                                        ));
+                                    } else {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "{}{pct} — {}",
+                                                tr(lang, "Bateria", "Battery"),
+                                                tr(
+                                                    lang,
+                                                    "conecte o carregador antes de atualizar firmware",
+                                                    "plug in AC power before updating firmware"
+                                                )
+                                            ))
+                                            .color(if p.is_light {
+                                                Color32::from_rgb(186, 108, 0)
+                                            } else {
+                                                theme::SUNSET_GOLD
+                                            }),
+                                        );
+                                    }
+                                    ui.end_row();
+                                }
+                                if let Some(sb) = report.capabilities.secure_boot {
+                                    key(ui, "Secure Boot (UEFI)");
+                                    ui.label(if sb {
                                         tr(
                                             lang,
-                                            "conecte o carregador antes de atualizar firmware",
-                                            "plug in AC power before updating firmware"
+                                            "ativo (módulos DKMS precisam de assinatura MOK)",
+                                            "enabled (DKMS modules require MOK signing)",
                                         )
-                                    ))
-                                    .color(theme::SUNSET_GOLD),
+                                    } else {
+                                        tr(lang, "desativado", "disabled")
+                                    });
+                                    ui.end_row();
+                                }
+                                key(
+                                    ui,
+                                    tr(lang, "Pacotes de driver/kernel", "Driver/kernel packages"),
                                 );
-                            }
-                            ui.end_row();
-                        }
-                        if let Some(sb) = report.capabilities.secure_boot {
-                            key(ui, "Secure Boot (UEFI)");
-                            ui.label(if sb {
-                                tr(
-                                    lang,
-                                    "ativo (módulos DKMS precisam de assinatura MOK)",
-                                    "enabled (DKMS modules require MOK signing)",
-                                )
-                            } else {
-                                tr(lang, "desativado", "disabled")
+                                ui.label(report.inventory.driver_packages.len().to_string());
+                                ui.end_row();
+                                key(ui, tr(lang, "Último backup", "Latest backup"));
+                                ui.label(self.backups.first().map_or_else(
+                                    || {
+                                        tr(
+                                            lang,
+                                            "nenhum (criado automaticamente antes de atualizar)",
+                                            "none (created automatically before updating)",
+                                        )
+                                        .into()
+                                    },
+                                    |b| {
+                                        format!(
+                                            "{} · {}",
+                                            b.created_at.strftime("%Y-%m-%d %H:%M UTC"),
+                                            b.id
+                                        )
+                                    },
+                                ));
+                                ui.end_row();
                             });
-                            ui.end_row();
-                        }
-                        key(
-                            ui,
-                            tr(lang, "Pacotes de driver/kernel", "Driver/kernel packages"),
-                        );
-                        ui.label(report.inventory.driver_packages.len().to_string());
-                        ui.end_row();
-                        key(ui, tr(lang, "Último backup", "Latest backup"));
-                        ui.label(self.backups.first().map_or_else(
-                            || {
-                                tr(
-                                    lang,
-                                    "nenhum (criado automaticamente antes de atualizar)",
-                                    "none (created automatically before updating)",
-                                )
-                                .into()
-                            },
-                            |b| {
-                                format!(
-                                    "{} · {}",
-                                    b.created_at.strftime("%Y-%m-%d %H:%M UTC"),
-                                    b.id
-                                )
-                            },
-                        ));
-                        ui.end_row();
                     });
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add_space(12.0);
+                        theme::paint_health_ring(
+                            ui,
+                            health_score,
+                            health_status,
+                            health_sub,
+                            health_accent,
+                            mode,
+                        );
+                    });
+                });
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     if problems > 0
@@ -1101,16 +1340,22 @@ impl App {
 
             if !report.warnings.is_empty() {
                 ui.add_space(12.0);
+                let warn_color = if p.is_light {
+                    Color32::from_rgb(186, 108, 0)
+                } else {
+                    theme::SUNSET_GOLD
+                };
                 Frame::new()
-                    .fill(theme::SUNSET_GOLD.gamma_multiply(0.08))
-                    .stroke(Stroke::new(1.0, theme::SUNSET_GOLD.gamma_multiply(0.50)))
+                    .fill(warn_color.gamma_multiply(0.08))
+                    .stroke(Stroke::new(1.0, warn_color.gamma_multiply(0.50)))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         theme::section_heading(
                             ui,
                             tr(lang, "Avisos do scan", "Scan warnings"),
-                            theme::SUNSET_GOLD,
+                            warn_color,
                             vice,
                         );
                         ui.add_space(6.0);
@@ -1120,7 +1365,7 @@ impl App {
                                     "• [{}] {}",
                                     warning.origin, warning.message
                                 ))
-                                .color(theme::SUNSET_GOLD),
+                                .color(warn_color),
                             );
                         }
                     });
@@ -1140,7 +1385,13 @@ impl App {
         if jump_to_problems {
             self.devices_only_problems = true;
             self.devices_include_optional = false;
+            self.devices_class_filter = None;
             self.tab = Tab::Devices;
+        } else if let Some(target_tab) = jump_tab {
+            if target_tab == Tab::Devices {
+                self.devices_only_problems = false;
+            }
+            self.tab = target_tab;
         }
         if export_report && let Some(report) = self.report.clone() {
             let paths = self.user_paths.clone();
@@ -1156,28 +1407,41 @@ impl App {
     }
 
     fn devices(&mut self, ui: &mut Ui) {
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
         let lang = self.lang();
         if self.report.is_none() {
-            ui.label(tr(lang, "Faça um scan primeiro.", "Run a scan first."));
+            theme::empty_state_card(
+                ui,
+                p.accent_secondary,
+                tr(lang, "Nenhum scan carregado", "No scan loaded"),
+                tr(
+                    lang,
+                    "Clique em Escanear no topo para listar seus dispositivos e drivers.",
+                    "Click Scan at the top to inspect your devices and drivers.",
+                ),
+                mode,
+            );
             return;
         }
         let mut filter = std::mem::take(&mut self.devices_filter);
+        let mut class_filter = self.devices_class_filter;
         let mut only_problems = self.devices_only_problems;
         let mut include_optional = self.devices_include_optional;
+        let total_devices = self
+            .report
+            .as_ref()
+            .map_or(0, |r| r.inventory.devices.len());
 
-        theme::card_frame(vice)
+        theme::card_frame_mode(mode)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(tr(lang, "Filtrar dispositivos:", "Filter devices:")).color(
-                            if vice {
-                                theme::TEXT_MUTED
-                            } else {
-                                Color32::GRAY
-                            },
-                        ),
+                        RichText::new(tr(lang, "Filtrar dispositivos:", "Filter devices:"))
+                            .color(p.text_muted),
                     );
                     ui.add(
                         egui::TextEdit::singleline(&mut filter)
@@ -1204,6 +1468,29 @@ impl App {
                         );
                     }
                 });
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if theme::filter_chip(
+                        ui,
+                        class_filter.is_none(),
+                        &format!("{} ({total_devices})", tr(lang, "Todos", "All")),
+                        p.accent_secondary,
+                        mode,
+                    )
+                    .clicked()
+                    {
+                        class_filter = None;
+                    }
+                    for cf in DeviceClassFilter::ALL {
+                        let active = class_filter == Some(cf);
+                        if theme::filter_chip(ui, active, cf.label(lang), p.accent_primary, mode)
+                            .clicked()
+                        {
+                            class_filter = if active { None } else { Some(cf) };
+                        }
+                    }
+                });
             });
         ui.add_space(10.0);
 
@@ -1218,6 +1505,11 @@ impl App {
                 .filter_map(|d| {
                     let optional = d.status == DeviceStatus::NoDriver
                         && driver_lookup::is_likely_optional(platform, d);
+                    if let Some(cf) = class_filter
+                        && !cf.matches(&d.class)
+                    {
+                        return None;
+                    }
                     if only_problems {
                         if matches!(
                             d.status,
@@ -1245,129 +1537,154 @@ impl App {
                 })
                 .collect();
 
-            theme::card_frame(vice)
-                .inner_margin(Margin::same(10))
-                .show(ui, |ui| {
-                    TableBuilder::new(ui)
-                        .striped(true)
-                        .resizable(true)
-                        .column(Column::auto())
-                        .column(Column::initial(250.0).clip(true))
-                        .column(Column::initial(130.0).clip(true))
-                        .column(Column::auto())
-                        .column(Column::auto())
-                        .column(Column::auto())
-                        .column(Column::auto())
-                        .column(Column::remainder())
-                        .header(24.0, |mut header| {
-                            for title in [
-                                tr(lang, "Classe", "Class"),
-                                tr(lang, "Dispositivo", "Device"),
-                                "Driver",
-                                tr(lang, "Origem", "Origin"),
-                                tr(lang, "Versão", "Version"),
-                                tr(lang, "Data", "Date"),
-                                "Status",
-                                tr(lang, "Download / Ajuda", "Download / Help"),
-                            ] {
-                                header.col(|ui| {
-                                    ui.label(RichText::new(title).strong().color(if vice {
-                                        theme::VICE_CYAN
-                                    } else {
-                                        Color32::WHITE
-                                    }));
-                                });
-                            }
-                        })
-                        .body(|mut body| {
-                            for (device, optional) in filtered {
-                                let driver = device.driver.as_ref();
-                                let needs_attention = !optional
-                                    && matches!(
-                                        device.status,
-                                        DeviceStatus::NoDriver | DeviceStatus::Error { .. }
-                                    );
-                                body.row(28.0, |mut row| {
-                                    row.col(|ui| {
+            if filtered.is_empty() {
+                theme::empty_state_card(
+                    ui,
+                    if p.is_light {
+                        Color32::from_rgb(16, 148, 98)
+                    } else {
+                        theme::PALM_MINT
+                    },
+                    tr(lang, "Nenhum dispositivo encontrado", "No matching devices"),
+                    tr(
+                        lang,
+                        "Nenhum dispositivo corresponde aos filtros ativos.",
+                        "No devices match the active filters.",
+                    ),
+                    mode,
+                );
+            } else {
+                theme::card_frame_mode(mode)
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        TableBuilder::new(ui)
+                            .striped(true)
+                            .resizable(true)
+                            .column(Column::initial(120.0))
+                            .column(Column::initial(250.0).clip(true))
+                            .column(Column::initial(130.0).clip(true))
+                            .column(Column::auto())
+                            .column(Column::auto())
+                            .column(Column::auto())
+                            .column(Column::auto())
+                            .column(Column::remainder())
+                            .header(24.0, |mut header| {
+                                for title in [
+                                    tr(lang, "Classe", "Class"),
+                                    tr(lang, "Dispositivo", "Device"),
+                                    "Driver",
+                                    tr(lang, "Origem", "Origin"),
+                                    tr(lang, "Versão", "Version"),
+                                    tr(lang, "Data", "Date"),
+                                    "Status",
+                                    tr(lang, "Download / Ajuda", "Download / Help"),
+                                ] {
+                                    header.col(|ui| {
                                         ui.label(
-                                            RichText::new(class_name(&device.class, lang)).color(
-                                                if vice {
-                                                    theme::TEXT_MUTED
-                                                } else {
-                                                    Color32::LIGHT_GRAY
-                                                },
-                                            ),
-                                        );
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(&device.name).on_hover_text(&device.id.0);
-                                    });
-                                    row.col(|ui| {
-                                        ui.monospace(driver.map(|d| d.name.as_str()).unwrap_or(""));
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(driver.map_or("", |d| match d.origin {
-                                            DriverOrigin::WindowsInbox => "Windows",
-                                            DriverOrigin::WindowsOem => "terceiro",
-                                            DriverOrigin::KernelInTree => "kernel",
-                                            DriverOrigin::KernelBuiltin => "embutido",
-                                            DriverOrigin::KernelOutOfTree { dkms: true } => "DKMS",
-                                            DriverOrigin::KernelOutOfTree { dkms: false } => {
-                                                "fora da árvore"
-                                            }
-                                            DriverOrigin::Unknown => "",
-                                        }));
-                                    });
-                                    row.col(|ui| {
-                                        ui.monospace(
-                                            driver
-                                                .and_then(|d| d.version.clone())
-                                                .unwrap_or_default(),
-                                        );
-                                    });
-                                    row.col(|ui| {
-                                        ui.label(
-                                            driver
-                                                .and_then(|d| d.date)
-                                                .map(|d| d.to_string())
-                                                .unwrap_or_default(),
-                                        );
-                                    });
-                                    row.col(|ui| {
-                                        status_badge(ui, &device.status, optional, vice, lang);
-                                    });
-                                    row.col(|ui| {
-                                        let btn_text = if needs_attention {
-                                            RichText::new(tr(
-                                                lang,
-                                                "Encontrar driver ↗",
-                                                "Find driver ↗",
-                                            ))
-                                            .strong()
-                                            .color(theme::VICE_PINK)
-                                        } else {
-                                            RichText::new("Links ↗").color(if vice {
-                                                theme::TEXT_MUTED
+                                            RichText::new(title).strong().color(if vice {
+                                                p.accent_secondary
                                             } else {
-                                                Color32::LIGHT_GRAY
-                                            })
-                                        };
-                                        if ui
-                                            .add(egui::Button::new(btn_text).small())
-                                            .on_hover_text(tr(
-                                                lang,
-                                                "Abre diagnóstico e links oficiais de download por Hardware ID",
-                                                "Opens diagnostics and official download links by Hardware ID",
-                                            ))
-                                            .clicked()
-                                        {
-                                            open_lookup = Some(driver_lookup::lookup(platform, device));
-                                        }
+                                                p.text_main
+                                            }),
+                                        );
                                     });
-                                });
-                            }
-                        });
-                });
+                                }
+                            })
+                            .body(|mut body| {
+                                for (device, optional) in filtered {
+                                    let driver = device.driver.as_ref();
+                                    let needs_attention = !optional
+                                        && matches!(
+                                            device.status,
+                                            DeviceStatus::NoDriver | DeviceStatus::Error { .. }
+                                        );
+                                    body.row(28.0, |mut row| {
+                                        row.col(|ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 5.0;
+                                                theme::paint_device_icon(
+                                                    ui,
+                                                    device_icon(&device.class),
+                                                    device_icon_color(&device.class, mode),
+                                                );
+                                                ui.label(
+                                                    RichText::new(class_name(&device.class, lang))
+                                                        .color(p.text_muted),
+                                                );
+                                            });
+                                        });
+                                        row.col(|ui| {
+                                            ui.label(&device.name).on_hover_text(&device.id.0);
+                                        });
+                                        row.col(|ui| {
+                                            ui.monospace(
+                                                driver.map(|d| d.name.as_str()).unwrap_or(""),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            ui.label(driver.map_or("", |d| match d.origin {
+                                                DriverOrigin::WindowsInbox => "Windows",
+                                                DriverOrigin::WindowsOem => "terceiro",
+                                                DriverOrigin::KernelInTree => "kernel",
+                                                DriverOrigin::KernelBuiltin => "embutido",
+                                                DriverOrigin::KernelOutOfTree { dkms: true } => {
+                                                    "DKMS"
+                                                }
+                                                DriverOrigin::KernelOutOfTree { dkms: false } => {
+                                                    "fora da árvore"
+                                                }
+                                                DriverOrigin::Unknown => "",
+                                            }));
+                                        });
+                                        row.col(|ui| {
+                                            ui.monospace(
+                                                driver
+                                                    .and_then(|d| d.version.clone())
+                                                    .unwrap_or_default(),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            ui.label(
+                                                driver
+                                                    .and_then(|d| d.date)
+                                                    .map(|d| d.to_string())
+                                                    .unwrap_or_default(),
+                                            );
+                                        });
+                                        row.col(|ui| {
+                                            status_badge(ui, &device.status, optional, vice, lang);
+                                        });
+                                        row.col(|ui| {
+                                            let btn_text = if needs_attention {
+                                                RichText::new(tr(
+                                                    lang,
+                                                    "Encontrar driver ↗",
+                                                    "Find driver ↗",
+                                                ))
+                                                .strong()
+                                                .color(p.accent_primary)
+                                            } else {
+                                                RichText::new("Links ↗").color(p.text_muted)
+                                            };
+                                            if ui
+                                                .add(egui::Button::new(btn_text).small())
+                                                .on_hover_text(tr(
+                                                    lang,
+                                                    "Abre diagnóstico e links oficiais de download por Hardware ID",
+                                                    "Opens diagnostics and official download links by Hardware ID",
+                                                ))
+                                                .clicked()
+                                            {
+                                                open_lookup =
+                                                    Some(driver_lookup::lookup(platform, device));
+                                            }
+                                        });
+                                    });
+                                }
+                            });
+                    });
+            }
         }
 
         if let Some(found) = open_lookup {
@@ -1375,6 +1692,7 @@ impl App {
             self.lookup_copied = false;
         }
         self.devices_filter = filter;
+        self.devices_class_filter = class_filter;
         self.devices_only_problems = only_problems;
         self.devices_include_optional = include_optional;
     }
@@ -1385,9 +1703,11 @@ impl App {
         candidates: &[&UpdateCandidate],
         selected: &mut BTreeSet<String>,
         ignored: &BTreeSet<String>,
-        vice: bool,
+        mode: ThemeMode,
         lang: ResolvedLang,
     ) -> Option<CandidateRowAction> {
+        let p = mode.palette();
+        let vice = mode.is_stylized();
         let mut row_action = None;
         ui.push_id(id, |ui| {
             TableBuilder::new(ui)
@@ -1413,9 +1733,9 @@ impl App {
                     ] {
                         header.col(|ui| {
                             ui.label(RichText::new(title).strong().color(if vice {
-                                theme::VICE_CYAN
+                                p.accent_secondary
                             } else {
-                                Color32::WHITE
+                                p.text_main
                             }));
                         });
                     }
@@ -1437,7 +1757,7 @@ impl App {
                             row.col(|ui| {
                                 let mut label = RichText::new(&candidate.title);
                                 if is_ignored {
-                                    label = label.strikethrough().color(theme::TEXT_DIM);
+                                    label = label.strikethrough().color(p.text_dim);
                                 }
                                 let response = ui.label(label);
                                 if let Some(description) = &candidate.description {
@@ -1450,13 +1770,7 @@ impl App {
                             row.col(|ui| {
                                 let name = source_name(candidate.locator.kind(), lang);
                                 if vice {
-                                    theme::pill(
-                                        ui,
-                                        name,
-                                        theme::TEXT_MUTED,
-                                        theme::BG_CARD_ALT,
-                                        theme::BORDER_SUBTLE,
-                                    );
+                                    theme::pill(ui, name, p.text_muted, p.bg_card_alt, p.border);
                                 } else {
                                     ui.label(name);
                                 }
@@ -1501,10 +1815,12 @@ impl App {
     }
 
     fn updates(&mut self, ui: &mut Ui) {
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
         let lang = self.lang();
         let Some(search) = &self.search else {
-            theme::card_frame(vice).show(ui, |ui| {
+            theme::full_card(ui, mode, |ui| {
                 ui.vertical(|ui| {
                     theme::section_heading(
                         ui,
@@ -1513,7 +1829,7 @@ impl App {
                             "Nenhuma busca executada ainda",
                             "No update check run yet",
                         ),
-                        theme::VICE_PINK,
+                        p.accent_primary,
                         vice,
                     );
                     ui.add_space(4.0);
@@ -1523,7 +1839,7 @@ impl App {
                             "Consulte os canais oficiais de drivers, firmware e aplicativos para ver o que há disponível.",
                             "Query official channels for drivers, firmware, and applications.",
                         ))
-                        .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                        .color(p.text_muted),
                     );
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
@@ -1573,11 +1889,26 @@ impl App {
         };
 
         let mut trigger_refresh = false;
-        // Faixa visual de status das fontes consultadas.
-        theme::card_frame(vice)
+        let mut source_filter = self.updates_source_filter;
+        // Faixa visual clicável de status das fontes consultadas (clique para filtrar).
+        theme::card_frame_mode(mode)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if source_filter.is_some()
+                        && theme::filter_chip(
+                            ui,
+                            false,
+                            tr(lang, "Todas as fontes", "All sources"),
+                            p.accent_secondary,
+                            mode,
+                        )
+                        .clicked()
+                    {
+                        source_filter = None;
+                    }
                     for source in &search.sources {
                         let (text, color) = match (&source.error, &source.availability) {
                             (Some(_), _) => (
@@ -1594,7 +1925,7 @@ impl App {
                                     source_name(source.kind, lang),
                                     tr(lang, "indisponível", "unavailable")
                                 ),
-                                theme::TEXT_DIM,
+                                p.text_dim,
                             ),
                             (None, Availability::Degraded { .. }) => (
                                 format!(
@@ -1603,24 +1934,34 @@ impl App {
                                     source.found,
                                     tr(lang, "limitado", "limited")
                                 ),
-                                theme::SUNSET_GOLD,
+                                if p.is_light {
+                                    Color32::from_rgb(186, 108, 0)
+                                } else {
+                                    theme::SUNSET_GOLD
+                                },
                             ),
                             (None, Availability::Ready) => (
                                 format!("{}: {}", source_name(source.kind, lang), source.found),
                                 if source.found > 0 {
-                                    theme::VICE_PINK
+                                    p.accent_primary
+                                } else if p.is_light {
+                                    Color32::from_rgb(16, 148, 98)
                                 } else {
                                     theme::PALM_MINT
                                 },
                             ),
                         };
-                        theme::pill(
-                            ui,
-                            &text,
-                            color,
-                            color.gamma_multiply(0.14),
-                            color.gamma_multiply(0.55),
-                        );
+                        let active = source_filter == Some(source.kind);
+                        if theme::filter_chip(ui, active, &text, color, mode)
+                            .on_hover_text(tr(
+                                lang,
+                                "Clique para filtrar atualizações desta fonte",
+                                "Click to filter updates from this source",
+                            ))
+                            .clicked()
+                        {
+                            source_filter = if active { None } else { Some(source.kind) };
+                        }
                     }
                     if Platform::current() == Some(Platform::Linux)
                         && self.busy.is_none()
@@ -1643,11 +1984,7 @@ impl App {
                         search.sources.len()
                     ))
                     .small()
-                    .color(if vice {
-                        theme::TEXT_MUTED
-                    } else {
-                        Color32::GRAY
-                    }),
+                    .color(p.text_muted),
                     |ui| {
                         for source in &search.sources {
                             let state = match (&source.error, &source.availability) {
@@ -1667,6 +2004,7 @@ impl App {
                     },
                 );
             });
+        self.updates_source_filter = source_filter;
         if trigger_refresh {
             self.start(
                 tr(
@@ -1690,31 +2028,41 @@ impl App {
             .collect();
         if !source_warnings.is_empty() {
             ui.add_space(8.0);
+            let warn_color = if p.is_light {
+                Color32::from_rgb(186, 108, 0)
+            } else {
+                theme::SUNSET_GOLD
+            };
             Frame::new()
-                .fill(theme::SUNSET_GOLD.gamma_multiply(0.10))
-                .stroke(Stroke::new(1.0, theme::SUNSET_GOLD.gamma_multiply(0.55)))
+                .fill(warn_color.gamma_multiply(0.10))
+                .stroke(Stroke::new(1.0, warn_color.gamma_multiply(0.55)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     for line in &source_warnings {
-                        ui.label(RichText::new(format!("⚠ {line}")).color(theme::SUNSET_GOLD));
+                        ui.label(RichText::new(format!("⚠ {line}")).color(warn_color));
                     }
                 });
         }
 
         if search.candidates.is_empty() {
             ui.add_space(12.0);
-            theme::card_frame(vice).show(ui, |ui| {
-                ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "✓ Tudo em dia: nenhuma atualização disponível.",
-                        "✓ Everything up to date: no updates available.",
-                    ))
-                    .strong()
-                    .color(theme::PALM_MINT),
-                );
-            });
+            theme::empty_state_card(
+                ui,
+                if p.is_light {
+                    Color32::from_rgb(16, 148, 98)
+                } else {
+                    theme::PALM_MINT
+                },
+                tr(lang, "Tudo em dia!", "Everything is up to date!"),
+                tr(
+                    lang,
+                    "Nenhuma atualização pendente nos canais oficiais consultados.",
+                    "No pending updates across the official channels checked.",
+                ),
+                mode,
+            );
             return;
         }
 
@@ -1727,13 +2075,7 @@ impl App {
             .filter(|c| self.settings.ignored_updates.contains(&c.id))
             .count();
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(tr(lang, "Filtrar:", "Filter:")).color(if vice {
-                    theme::TEXT_MUTED
-                } else {
-                    Color32::GRAY
-                }),
-            );
+            ui.label(RichText::new(tr(lang, "Filtrar:", "Filter:")).color(p.text_muted));
             ui.add(
                 egui::TextEdit::singleline(&mut filter)
                     .hint_text("nome, ID ou fonte (snap, winget, choco, scoop, apt…)")
@@ -1759,6 +2101,11 @@ impl App {
         let ignored_set = &self.settings.ignored_updates;
         let matches_filter = |c: &&UpdateCandidate| {
             if !show_ignored && ignored_set.contains(&c.id) {
+                return false;
+            }
+            if let Some(src) = source_filter
+                && c.locator.kind() != src
+            {
                 return false;
             }
             needle.is_empty()
@@ -1788,16 +2135,17 @@ impl App {
             .show(ui, |ui| {
                 if let Some(c) = detail_item {
                     Frame::new()
-                        .fill(theme::VICE_CYAN.gamma_multiply(0.08))
-                        .stroke(Stroke::new(1.0, theme::VICE_CYAN.gamma_multiply(0.50)))
+                        .fill(p.accent_secondary.gamma_multiply(0.08))
+                        .stroke(Stroke::new(1.0, p.accent_secondary.gamma_multiply(0.50)))
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::same(12))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
                                 ui.label(
                                     RichText::new(format!("ℹ {}", c.title))
                                         .strong()
-                                        .color(theme::VICE_CYAN),
+                                        .color(p.accent_secondary),
                                 );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -1840,7 +2188,7 @@ impl App {
                     ui.add_space(10.0);
                 }
                 if !drivers.is_empty() {
-                    theme::card_frame(vice).show(ui, |ui| {
+                    theme::full_card(ui, mode, |ui| {
                         theme::section_heading(
                             ui,
                             &format!(
@@ -1858,7 +2206,7 @@ impl App {
                             &drivers,
                             &mut selected,
                             ignored_set,
-                            vice,
+                            mode,
                             lang,
                         ) {
                             row_action = Some(act);
@@ -1872,14 +2220,18 @@ impl App {
                                     "⚠ HIGH risk items (system firmware) stay unchecked by default.",
                                 ))
                                 .small()
-                                .color(theme::SUNSET_GOLD),
+                                .color(if p.is_light {
+                                    Color32::from_rgb(186, 108, 0)
+                                } else {
+                                    theme::SUNSET_GOLD
+                                }),
                             );
                         }
                     });
                     ui.add_space(10.0);
                 }
                 if !apps.is_empty() {
-                    theme::card_frame(vice).show(ui, |ui| {
+                    theme::full_card(ui, mode, |ui| {
                         theme::section_heading(
                             ui,
                             &format!(
@@ -1887,7 +2239,7 @@ impl App {
                                 tr(lang, "Aplicativos", "Applications"),
                                 apps.len()
                             ),
-                            theme::VICE_CYAN,
+                            p.accent_secondary,
                             vice,
                         );
                         ui.add_space(6.0);
@@ -1897,7 +2249,7 @@ impl App {
                             &apps,
                             &mut selected,
                             ignored_set,
-                            vice,
+                            mode,
                             lang,
                         ) {
                             row_action = Some(act);
@@ -1905,13 +2257,17 @@ impl App {
                     });
                 }
                 if drivers.is_empty() && apps.is_empty() {
-                    theme::card_frame(vice).show(ui, |ui| {
-                        ui.label(tr(
+                    theme::empty_state_card(
+                        ui,
+                        p.accent_secondary,
+                        tr(lang, "Nenhum resultado", "No matches"),
+                        tr(
                             lang,
-                            "Nenhuma atualização corresponde ao filtro.",
+                            "Nenhuma atualização corresponde ao filtro ativo.",
                             "No updates match the current filter.",
-                        ));
-                    });
+                        ),
+                        mode,
+                    );
                 }
             });
 
@@ -1977,9 +2333,10 @@ impl App {
 
         ui.add_space(8.0);
         // Barra inferior de ações em destaque.
-        theme::card_frame(vice)
+        theme::card_frame_mode(mode)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal(|ui| {
                     if ui
                         .button(tr(lang, "Marcar todos (seguros)", "Select all (safe)"))
@@ -2023,14 +2380,17 @@ impl App {
     }
 
     fn backups_tab(&mut self, ui: &mut Ui) {
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
         let lang = self.lang();
         let old_backups: Vec<BackupId> =
             self.backups.iter().skip(1).map(|b| b.id.clone()).collect();
         let mut delete_old_clicked = false;
-        theme::card_frame(vice)
+        theme::card_frame_mode(mode)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     if theme::gradient_button(
                         ui,
@@ -2076,11 +2436,7 @@ impl App {
                             SystemPaths::native().backups
                         ))
                         .small()
-                        .color(if vice {
-                            theme::TEXT_MUTED
-                        } else {
-                            Color32::GRAY
-                        }),
+                        .color(p.text_muted),
                     );
                 });
             });
@@ -2109,24 +2465,22 @@ impl App {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             if self.backups.is_empty() {
-                theme::card_frame(vice).show(ui, |ui| {
-                    ui.label(
-                        RichText::new(tr(
-                            lang,
-                            "Nenhum backup ainda. Toda atualização faz um backup antes, automaticamente.",
-                            "No backups yet. Every update creates a backup first automatically.",
-                        ))
-                        .color(if vice {
-                            theme::TEXT_MUTED
-                        } else {
-                            Color32::GRAY
-                        }),
-                    );
-                });
+                theme::empty_state_card(
+                    ui,
+                    p.accent_secondary,
+                    tr(lang, "Nenhum backup criado ainda", "No backups created yet"),
+                    tr(
+                        lang,
+                        "Toda atualização cria um backup assinado com SHA-256 automaticamente antes de aplicar.",
+                        "Every update creates a SHA-256 verified backup automatically before applying.",
+                    ),
+                    mode,
+                );
             } else {
-                theme::card_frame(vice)
+                theme::card_frame_mode(mode)
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
                         ui.push_id("backups-table", |ui| {
                             TableBuilder::new(ui)
                                 .striped(true)
@@ -2150,9 +2504,9 @@ impl App {
                                         header.col(|ui| {
                                             ui.label(RichText::new(title).strong().color(
                                                 if vice {
-                                                    theme::VICE_CYAN
+                                                    p.accent_secondary
                                                 } else {
-                                                    Color32::WHITE
+                                                    p.text_main
                                                 },
                                             ));
                                         });
@@ -2165,12 +2519,17 @@ impl App {
                                                 ui.horizontal(|ui| {
                                                     ui.monospace(backup.id.to_string());
                                                     if index == 0 && vice {
+                                                        let badge_c = if p.is_light {
+                                                            Color32::from_rgb(16, 148, 98)
+                                                        } else {
+                                                            theme::PALM_MINT
+                                                        };
                                                         theme::pill(
                                                             ui,
                                                             tr(lang, "NOVO", "LATEST"),
-                                                            theme::PALM_MINT,
-                                                            theme::PALM_MINT.gamma_multiply(0.16),
-                                                            theme::PALM_MINT.gamma_multiply(0.65),
+                                                            badge_c,
+                                                            badge_c.gamma_multiply(0.16),
+                                                            badge_c.gamma_multiply(0.65),
                                                         );
                                                     }
                                                 });
@@ -2274,7 +2633,7 @@ impl App {
 
             if Platform::current() == Some(Platform::Windows) {
                 ui.add_space(12.0);
-                theme::card_frame(vice).show(ui, |ui| {
+                theme::full_card(ui, mode, |ui| {
                     theme::section_heading(
                         ui,
                         tr(
@@ -2293,7 +2652,7 @@ impl App {
                             "Finds old oemNN.inf packages not in use. Backs up automatically before deletion and never uses /force.",
                         ))
                         .small()
-                        .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                        .color(p.text_muted),
                     );
                     ui.add_space(8.0);
                     ui.horizontal_wrapped(|ui| {
@@ -2362,7 +2721,7 @@ impl App {
                                     tr(lang, "obsoleto(s)", "superseded"),
                                 ))
                                 .small()
-                                .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                                .color(p.text_muted),
                             );
                         }
                     });
@@ -2406,9 +2765,9 @@ impl App {
                                             header.col(|ui| {
                                                 ui.label(RichText::new(title).strong().color(
                                                     if vice {
-                                                        theme::VICE_CYAN
+                                                        p.accent_secondary
                                                     } else {
-                                                        Color32::WHITE
+                                                        p.text_main
                                                     },
                                                 ));
                                             });
@@ -2456,7 +2815,7 @@ impl App {
                                                                 "sem uso",
                                                                 "unused",
                                                             ))
-                                                            .color(theme::TEXT_MUTED),
+                                                            .color(p.text_muted),
                                                         );
                                                     }
                                                 });
@@ -2529,15 +2888,18 @@ impl App {
     }
 
     fn history_tab(&mut self, ui: &mut Ui) {
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
         let lang = self.lang();
         let can_mutate = self.busy.is_none();
         let mut reload = false;
         let mut restore_id: Option<BackupId> = None;
 
-        theme::card_frame(vice)
+        theme::card_frame_mode(mode)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
+                ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
                     theme::section_heading(
                         ui,
@@ -2556,35 +2918,33 @@ impl App {
                             "Events read from tamper-evident audit logs (audit-*.jsonl)",
                         ))
                         .small()
-                        .color(if vice {
-                            theme::TEXT_MUTED
-                        } else {
-                            Color32::GRAY
-                        }),
+                        .color(p.text_muted),
                     );
                 });
             });
         ui.add_space(10.0);
 
         if self.history.is_empty() {
-            theme::card_frame(vice).show(ui, |ui| {
-                ui.label(
-                    RichText::new(tr(
-                        lang,
-                        "Nenhuma operação aplicada registrada na auditoria ainda.",
-                        "No applied operations recorded in the audit log yet.",
-                    ))
-                    .color(if vice {
-                        theme::TEXT_MUTED
-                    } else {
-                        Color32::GRAY
-                    }),
-                );
-            });
+            theme::empty_state_card(
+                ui,
+                theme::LEONIDA_VIOLET,
+                tr(
+                    lang,
+                    "Nenhuma operação no histórico",
+                    "No operations in history",
+                ),
+                tr(
+                    lang,
+                    "Assim que você aplicar atualizações, backups ou restaurações, a trilha de auditoria aparecerá aqui.",
+                    "Once you apply updates, backups, or rollbacks, the audit trail will appear here.",
+                ),
+                mode,
+            );
         } else {
-            theme::card_frame(vice)
+            theme::card_frame_mode(mode)
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     TableBuilder::new(ui)
                         .striped(true)
                         .resizable(true)
@@ -2605,9 +2965,9 @@ impl App {
                             ] {
                                 header.col(|ui| {
                                     ui.label(RichText::new(title).strong().color(if vice {
-                                        theme::VICE_CYAN
+                                        p.accent_secondary
                                     } else {
-                                        Color32::WHITE
+                                        p.text_main
                                     }));
                                 });
                             }
@@ -2627,7 +2987,7 @@ impl App {
                                         let (label, color) = if entry.elevated {
                                             (tr(lang, "elevado", "elevated"), theme::SUNSET_CORAL)
                                         } else {
-                                            (tr(lang, "usuário", "user"), theme::VICE_CYAN)
+                                            (tr(lang, "usuário", "user"), p.accent_secondary)
                                         };
                                         if vice {
                                             theme::pill(
@@ -2645,7 +3005,11 @@ impl App {
                                         let (text, color) = match &entry.outcome {
                                             Some(PlanOutcome::Completed) => (
                                                 tr(lang, "concluído", "completed").into(),
-                                                theme::PALM_MINT,
+                                                if p.is_light {
+                                                    Color32::from_rgb(16, 148, 98)
+                                                } else {
+                                                    theme::PALM_MINT
+                                                },
                                             ),
                                             Some(PlanOutcome::PartiallyCompleted) => (
                                                 tr(lang, "parcial", "partial").into(),
@@ -2658,7 +3022,7 @@ impl App {
                                             Some(other) => (outcome_text(other), theme::HEAT_RED),
                                             None => (
                                                 tr(lang, "registrado", "recorded").into(),
-                                                theme::TEXT_MUTED,
+                                                p.text_muted,
                                             ),
                                         };
                                         ui.label(RichText::new(text).color(color));
@@ -2709,7 +3073,7 @@ impl App {
                                                     RichText::new(cmds)
                                                         .small()
                                                         .monospace()
-                                                        .color(theme::TEXT_MUTED),
+                                                        .color(p.text_muted),
                                                 );
                                             }
                                         });
@@ -2823,25 +3187,36 @@ impl App {
     }
 
     fn settings_tab(&mut self, ui: &mut Ui) {
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
         let lang = self.lang();
         let before = self.settings.clone();
         let mut sched_action: Option<Option<ScheduleInterval>> = None;
+        let mut check_update_now = false;
+        let mut open_path: Option<PathBuf> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // Cartão de Aparência / Tema / Idioma.
-            theme::card_frame(vice).show(ui, |ui| {
+            // Cartão de Aparência / Tema / Escala / Idioma.
+            theme::full_card(ui, mode, |ui| {
                 theme::section_heading(
                     ui,
                     tr(lang, "Aparência e idioma", "Appearance & language"),
-                    theme::VICE_PINK,
+                    p.accent_primary,
                     vice,
                 );
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr(lang, "Tema da interface:", "Interface theme:"));
-                    for mode in [ThemeMode::ViceSunset, ThemeMode::Classic] {
-                        ui.selectable_value(&mut self.settings.theme, mode, mode.label());
+                    for choice in ThemeMode::ALL {
+                        ui.selectable_value(&mut self.settings.theme, choice, choice.label());
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr(lang, "Escala da interface:", "Interface scale:"));
+                    for scale in UiScale::ALL {
+                        ui.selectable_value(&mut self.settings.ui_scale, scale, scale.label());
                     }
                 });
                 ui.add_space(4.0);
@@ -2855,8 +3230,13 @@ impl App {
             ui.add_space(10.0);
 
             // Cartão Geral.
-            theme::card_frame(vice).show(ui, |ui| {
-                theme::section_heading(ui, tr(lang, "Geral", "General"), theme::VICE_CYAN, vice);
+            theme::full_card(ui, mode, |ui| {
+                theme::section_heading(
+                    ui,
+                    tr(lang, "Geral", "General"),
+                    p.accent_secondary,
+                    vice,
+                );
                 ui.add_space(6.0);
                 ui.checkbox(
                     &mut self.settings.include_apps,
@@ -2874,6 +3254,27 @@ impl App {
                         "Check for new DriverCalango releases on startup",
                     ),
                 );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if theme::cyan_button(
+                        ui,
+                        tr(lang, "Verificar atualização agora", "Check for update now"),
+                        vice,
+                    )
+                    .clicked()
+                    {
+                        check_update_now = true;
+                    }
+                    ui.label(
+                        RichText::new(format!(
+                            "{} v{}",
+                            tr(lang, "Versão instalada:", "Installed version:"),
+                            env!("CARGO_PKG_VERSION")
+                        ))
+                        .small()
+                        .color(p.text_muted),
+                    );
+                });
                 if !self.settings.ignored_updates.is_empty() {
                     ui.add_space(6.0);
                     ui.horizontal_wrapped(|ui| {
@@ -2894,7 +3295,7 @@ impl App {
             ui.add_space(10.0);
 
             // Cartão de Retenção de backups.
-            theme::card_frame(vice).show(ui, |ui| {
+            theme::full_card(ui, mode, |ui| {
                 theme::section_heading(
                     ui,
                     tr(lang, "Retenção de backups", "Backup retention"),
@@ -2919,14 +3320,14 @@ impl App {
                     ui.label(
                         RichText::new(tr(lang, "(0 = sem limite)", "(0 = unlimited)"))
                             .small()
-                            .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                            .color(p.text_muted),
                     );
                 });
             });
 
             ui.add_space(10.0);
             // Cartão de Agendamento nativo (sem daemon residente).
-            theme::card_frame(vice).show(ui, |ui| {
+            theme::full_card(ui, mode, |ui| {
                 theme::section_heading(
                     ui,
                     tr(
@@ -2940,12 +3341,17 @@ impl App {
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| match &self.schedule_status {
                     Some(st) if st.enabled => {
+                        let badge_c = if p.is_light {
+                            Color32::from_rgb(16, 148, 98)
+                        } else {
+                            theme::PALM_MINT
+                        };
                         theme::pill(
                             ui,
                             tr(lang, "ATIVO", "ENABLED"),
-                            theme::PALM_MINT,
-                            theme::PALM_MINT.gamma_multiply(0.16),
-                            theme::PALM_MINT.gamma_multiply(0.65),
+                            badge_c,
+                            badge_c.gamma_multiply(0.16),
+                            badge_c.gamma_multiply(0.65),
                         );
                         if let Some(interval) = st.interval {
                             let label = match lang {
@@ -2964,13 +3370,12 @@ impl App {
                                 tr(lang, "Desativado", "Disabled"),
                                 st.backend
                             ))
-                            .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                            .color(p.text_muted),
                         );
                     }
                     None => {
                         ui.label(
-                            RichText::new(tr(lang, "Consultando…", "Checking…"))
-                                .color(theme::TEXT_DIM),
+                            RichText::new(tr(lang, "Consultando…", "Checking…")).color(p.text_dim),
                         );
                     }
                 });
@@ -3005,13 +3410,13 @@ impl App {
                         "Uses Task Scheduler (Windows) or systemd --user timer (Linux) to run `calango check --notify`. Zero background RAM and no admin privileges required.",
                     ))
                     .small()
-                    .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                    .color(p.text_muted),
                 );
             });
 
             if Platform::current() == Some(Platform::Linux) {
                 ui.add_space(10.0);
-                theme::card_frame(vice).show(ui, |ui| {
+                theme::full_card(ui, mode, |ui| {
                     theme::section_heading(ui, "Linux", theme::PALM_MINT, vice);
                     ui.add_space(6.0);
                     if theme::cyan_button(
@@ -3035,14 +3440,14 @@ impl App {
                             "Creates ~/.local/share/applications/drivercalango.desktop and SVG icon.",
                         ))
                         .small()
-                        .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                        .color(p.text_muted),
                     );
                 });
             }
 
             if Platform::current() == Some(Platform::Windows) {
                 ui.add_space(10.0);
-                theme::card_frame(vice).show(ui, |ui| {
+                theme::full_card(ui, mode, |ui| {
                     theme::section_heading(ui, "Windows", theme::SUNSET_CORAL, vice);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
@@ -3062,7 +3467,7 @@ impl App {
                     ui.label(
                         RichText::new("Só pacotes com assinatura WHQL/atestação da Microsoft são instalados; você também pode arrastar e soltar uma pasta ou arquivo .inf/.zip/.cab direto na janela.")
                             .small()
-                            .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                            .color(p.text_muted),
                     );
                     ui.checkbox(
                         &mut self.settings.vendor_tools,
@@ -3108,7 +3513,7 @@ impl App {
             }
 
             ui.add_space(10.0);
-            theme::card_frame(vice).show(ui, |ui| {
+            theme::full_card(ui, mode, |ui| {
                 theme::section_heading(
                     ui,
                     tr(lang, "Pastas e versão", "Paths & version"),
@@ -3116,25 +3521,62 @@ impl App {
                     vice,
                 );
                 ui.add_space(6.0);
+                let mut rows: Vec<(&str, PathBuf)> = Vec::new();
                 if let Some(paths) = &self.user_paths {
-                    ui.label(format!("Logs: {}", paths.logs.display()));
-                    ui.label(format!("Auditoria: {}", paths.audit.display()));
-                    ui.label(format!("Dados: {}", paths.data.display()));
+                    rows.push(("Logs", paths.logs.clone()));
+                    rows.push((tr(lang, "Auditoria", "Audit"), paths.audit.clone()));
+                    rows.push((tr(lang, "Dados", "Data"), paths.data.clone()));
                 }
                 let system = SystemPaths::native();
-                ui.label(format!(
-                    "Backups (só administrador/root escreve): {}",
-                    system.backups
+                rows.push((
+                    tr(lang, "Backups (protegido)", "Backups (protected)"),
+                    PathBuf::from(&system.backups),
                 ));
-                ui.label(format!("Auditoria do worker elevado: {}", system.audit));
+                rows.push((
+                    tr(lang, "Auditoria elevada", "Elevated audit"),
+                    PathBuf::from(&system.audit),
+                ));
+                egui::Grid::new("settings-paths-grid")
+                    .num_columns(3)
+                    .spacing([16.0, 6.0])
+                    .show(ui, |ui| {
+                        for (label, path) in rows {
+                            let display = path.display().to_string();
+                            ui.label(RichText::new(label).color(p.text_muted));
+                            ui.monospace(&display);
+                            ui.horizontal(|ui| {
+                                let copied = self.copied_path.as_deref() == Some(display.as_str());
+                                let copy_lbl = if copied {
+                                    tr(lang, "Copiado ✓", "Copied ✓")
+                                } else {
+                                    tr(lang, "Copiar", "Copy")
+                                };
+                                if ui.small_button(copy_lbl).clicked() {
+                                    ui.ctx().copy_text(display.clone());
+                                    self.copied_path = Some(display);
+                                }
+                                if ui.small_button(tr(lang, "Abrir ↗", "Open ↗")).clicked() {
+                                    open_path = Some(path);
+                                }
+                            });
+                            ui.end_row();
+                        }
+                    });
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(format!(
-                        "DriverCalango {} · MIT OR Apache-2.0",
-                        env!("CARGO_PKG_VERSION")
+                        "DriverCalango {} · MIT OR Apache-2.0 · {}",
+                        env!("CARGO_PKG_VERSION"),
+                        tr(
+                            lang,
+                            "Atalhos: F5 escanear · Ctrl+1..7 abas · Esc fechar modais",
+                            "Shortcuts: F5 scan · Ctrl+1..7 tabs · Esc close modals"
+                        )
                     ))
                     .small()
-                    .color(if vice {
+                    .color(if p.is_light {
+                        p.accent_primary
+                    } else if vice {
                         theme::SUNSET_GOLD
                     } else {
                         Color32::GRAY
@@ -3144,11 +3586,17 @@ impl App {
         });
 
         if self.settings != before {
-            if self.settings.theme != before.theme {
-                theme::apply(ui.ctx(), self.settings.theme);
+            if self.settings.theme != before.theme || self.settings.ui_scale != before.ui_scale {
+                theme::apply(ui.ctx(), self.settings.theme, self.settings.ui_scale);
             }
             self.settings
                 .save(self.user_paths.as_ref().map(|p| p.config.as_path()));
+        }
+        if check_update_now {
+            self.tasks.spawn_blocking(|| tasks::check_self_update(true));
+        }
+        if let Some(path) = open_path {
+            self.tasks.spawn_blocking(move || tasks::open_folder(path));
         }
         match sched_action {
             Some(Some(interval)) => {
@@ -3401,6 +3849,8 @@ impl App {
 
     /// Modal de busca oficial de driver para um dispositivo (links oficiais por Hardware ID).
     fn driver_lookup_modal(&mut self, ctx: &egui::Context) {
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
         let lang = self.lang();
         let Some(item) = self.lookup_modal.clone() else {
@@ -3422,7 +3872,9 @@ impl App {
                 ui.heading(
                     RichText::new(format!("Encontrar driver — {}", item.device_name))
                         .strong()
-                        .color(if vice {
+                        .color(if p.is_light {
+                            p.text_main
+                        } else if vice {
                             theme::SUNSET_GOLD
                         } else {
                             Color32::WHITE
@@ -3434,27 +3886,21 @@ impl App {
                         theme::pill(
                             ui,
                             "OPCIONAL NESTE SISTEMA",
-                            theme::VICE_CYAN,
-                            theme::VICE_CYAN.gamma_multiply(0.16),
-                            theme::VICE_CYAN.gamma_multiply(0.65),
+                            p.accent_secondary,
+                            p.accent_secondary.gamma_multiply(0.16),
+                            p.accent_secondary.gamma_multiply(0.65),
                         );
                     } else {
                         theme::pill(
                             ui,
                             "BUSCA OFICIAL POR HARDWARE ID",
-                            theme::VICE_PINK,
-                            theme::VICE_PINK.gamma_multiply(0.16),
-                            theme::VICE_PINK.gamma_multiply(0.65),
+                            p.accent_primary,
+                            p.accent_primary.gamma_multiply(0.16),
+                            p.accent_primary.gamma_multiply(0.65),
                         );
                     }
                     if let Some(vendor) = &item.vendor_name {
-                        theme::pill(
-                            ui,
-                            vendor,
-                            theme::TEXT_MAIN,
-                            theme::BG_CARD_ALT,
-                            theme::BORDER_SUBTLE,
-                        );
+                        theme::pill(ui, vendor, p.text_main, p.bg_card_alt, p.border);
                     }
                     if let Some(oem) = &item.oem_name {
                         theme::pill(
@@ -3469,25 +3915,20 @@ impl App {
 
                 ui.add_space(8.0);
                 if let Some(hw_id) = &item.primary_hardware_id {
-                    theme::card_frame(vice)
+                    theme::card_frame_mode(mode)
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
                             ui.horizontal_wrapped(|ui| {
-                                ui.label(RichText::new("Hardware ID:").color(if vice {
-                                    theme::TEXT_MUTED
-                                } else {
-                                    Color32::GRAY
-                                }));
+                                ui.label(RichText::new("Hardware ID:").color(p.text_muted));
                                 ui.monospace(RichText::new(hw_id).strong().color(if vice {
-                                    theme::VICE_CYAN
+                                    p.accent_secondary
                                 } else {
-                                    Color32::WHITE
+                                    p.text_main
                                 }));
                                 if let Some(vp) = &item.vid_pid {
                                     ui.label(
-                                        RichText::new(format!("({vp})"))
-                                            .small()
-                                            .color(theme::TEXT_DIM),
+                                        RichText::new(format!("({vp})")).small().color(p.text_dim),
                                     );
                                 }
                                 if ui.small_button(tr(lang, "Copiar ID", "Copy ID")).clicked() {
@@ -3508,7 +3949,7 @@ impl App {
 
                 // Diagnóstico e instruções.
                 let advice_accent = if item.likely_optional {
-                    theme::VICE_CYAN
+                    p.accent_secondary
                 } else {
                     theme::SUNSET_GOLD
                 };
@@ -3518,18 +3959,15 @@ impl App {
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
-                        ui.label(RichText::new(&item.advice).color(if vice {
-                            theme::TEXT_MAIN
-                        } else {
-                            Color32::WHITE
-                        }));
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new(&item.advice).color(p.text_main));
                     });
 
                 ui.add_space(10.0);
                 theme::section_heading(
                     ui,
                     "Links oficiais de download e diagnóstico",
-                    theme::VICE_PINK,
+                    p.accent_primary,
                     vice,
                 );
                 ui.add_space(6.0);
@@ -3541,33 +3979,27 @@ impl App {
                             ui.label("Nenhum link oficial disponível para este identificador.");
                         }
                         for link in &item.links {
-                            theme::card_frame(vice)
+                            theme::card_frame_mode(mode)
                                 .inner_margin(Margin::symmetric(12, 10))
                                 .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
-                                            ui.label(RichText::new(&link.label).strong().color(
-                                                if vice {
-                                                    theme::TEXT_MAIN
-                                                } else {
-                                                    Color32::WHITE
-                                                },
-                                            ));
-                                            ui.label(RichText::new(&link.note).small().color(
-                                                if vice {
-                                                    theme::TEXT_MUTED
-                                                } else {
-                                                    Color32::GRAY
-                                                },
-                                            ));
                                             ui.label(
-                                                RichText::new(&link.url).small().monospace().color(
-                                                    if vice {
-                                                        theme::TEXT_DIM
-                                                    } else {
-                                                        Color32::GRAY
-                                                    },
-                                                ),
+                                                RichText::new(&link.label)
+                                                    .strong()
+                                                    .color(p.text_main),
+                                            );
+                                            ui.label(
+                                                RichText::new(&link.note)
+                                                    .small()
+                                                    .color(p.text_muted),
+                                            );
+                                            ui.label(
+                                                RichText::new(&link.url)
+                                                    .small()
+                                                    .monospace()
+                                                    .color(p.text_dim),
                                             );
                                         });
                                         ui.with_layout(
@@ -4047,11 +4479,69 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
+        let lang = self.lang();
+
+        // Atalhos de teclado globais (quando nenhum campo de texto tem foco).
+        if !ctx.egui_wants_keyboard_input() {
+            let (scan_pressed, esc_pressed, tab_shortcut) = ctx.input(|i| {
+                let scan = i.key_pressed(egui::Key::F5)
+                    || (i.modifiers.command && i.key_pressed(egui::Key::R));
+                let esc = i.key_pressed(egui::Key::Escape);
+                let mut tab_idx: Option<usize> = None;
+                if i.modifiers.command {
+                    for (idx, key) in [
+                        egui::Key::Num1,
+                        egui::Key::Num2,
+                        egui::Key::Num3,
+                        egui::Key::Num4,
+                        egui::Key::Num5,
+                        egui::Key::Num6,
+                        egui::Key::Num7,
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if i.key_pressed(key) {
+                            tab_idx = Some(idx);
+                            break;
+                        }
+                    }
+                }
+                (scan, esc, tab_idx)
+            });
+            if esc_pressed {
+                if self.lookup_modal.is_some() {
+                    self.lookup_modal = None;
+                    self.lookup_copied = false;
+                } else if self.diff_modal.is_some() {
+                    self.diff_modal = None;
+                } else if self.planned.is_some() {
+                    self.planned = None;
+                }
+            }
+            if let Some(idx) = tab_shortcut
+                && let Some(&target) = Tab::ALL.get(idx)
+            {
+                self.tab = target;
+            }
+            if scan_pressed && self.busy.is_none() {
+                self.start(
+                    tr(
+                        lang,
+                        "Lendo dispositivos e drivers…",
+                        "Scanning devices and drivers…",
+                    ),
+                    tasks::scan,
+                );
+            }
+        }
 
         let top_frame = if vice {
             Frame::new()
-                .fill(theme::BG_PANEL)
+                .fill(p.bg_panel)
                 .inner_margin(Margin::symmetric(16, 10))
         } else {
             Frame::side_top_panel(ui.style())
@@ -4063,30 +4553,41 @@ impl eframe::App for App {
             let r = top_resp.response.rect;
             let stripe = Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 3.0), r.max);
             let painter = ui.painter_at(r);
-            theme::paint_sunset_stripe(&painter, stripe);
+            if self.busy.is_some() {
+                theme::paint_shimmer_bar(&painter, stripe, ctx.input(|i| i.time));
+            } else {
+                theme::paint_sunset_stripe(&painter, stripe);
+            }
         }
 
         let side_frame = if vice {
             Frame::new()
-                .fill(theme::BG_PANEL)
-                .stroke(Stroke::new(1.0, theme::BORDER_SUBTLE))
+                .fill(p.bg_panel)
+                .stroke(Stroke::new(1.0, p.border))
                 .inner_margin(Margin::symmetric(10, 12))
         } else {
             Frame::side_top_panel(ui.style())
         };
         egui::Panel::left("tabs")
             .resizable(false)
-            .default_size(198.0)
+            .default_size(204.0)
             .frame(side_frame)
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    let lang = self.lang();
                     for tab in Tab::ALL {
                         let label = tab.label(lang);
                         let badge = self.tab_badge(tab);
                         let badge_ref = badge.as_ref().map(|(s, c)| (s.as_str(), *c));
-                        if theme::sidebar_tab(ui, self.tab == tab, label, badge_ref, vice).clicked()
+                        if theme::sidebar_tab(
+                            ui,
+                            self.tab == tab,
+                            tab.icon(),
+                            label,
+                            badge_ref,
+                            mode,
+                        )
+                        .clicked()
                         {
                             self.tab = tab;
                         }
@@ -4096,16 +4597,14 @@ impl eframe::App for App {
                             ui,
                             &self.brand_icon,
                             env!("CARGO_PKG_VERSION"),
-                            vice,
+                            mode,
                         );
                     });
                 });
             });
 
         let central_frame = if vice {
-            Frame::new()
-                .fill(theme::BG_DEEP)
-                .inner_margin(Margin::same(16))
+            Frame::new().fill(p.bg_deep).inner_margin(Margin::same(16))
         } else {
             Frame::central_panel(ui.style())
         };
@@ -4125,6 +4624,21 @@ impl eframe::App for App {
         self.driver_lookup_modal(&ctx);
         self.diff_modal(&ctx);
 
+        // Toast flutuante com auto-dismiss suave (6 segundos).
+        if let Some((ok, text, created)) = self.notice.clone() {
+            let elapsed = created.elapsed().as_secs_f32();
+            if elapsed >= TOAST_TTL_SECS {
+                self.notice = None;
+            } else {
+                let remaining = (1.0 - elapsed / TOAST_TTL_SECS).clamp(0.0, 1.0);
+                if theme::paint_toast(&ctx, ok, &text, remaining, mode) {
+                    self.notice = None;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(33));
+                }
+            }
+        }
+
         let (hover_count, dropped_paths): (usize, Vec<PathBuf>) = ctx.input(|i| {
             let hovered = i.raw.hovered_files.len();
             let dropped = i
@@ -4136,15 +4650,14 @@ impl eframe::App for App {
             (hovered, dropped)
         });
         if hover_count > 0 {
-            let lang = self.lang();
             egui::Area::new(egui::Id::unique("drivercalango-drop-overlay"))
                 .order(egui::Order::Foreground)
                 .interactable(false)
                 .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
                 .show(&ctx, |ui| {
                     Frame::new()
-                        .fill(theme::BG_PANEL.gamma_multiply(0.95))
-                        .stroke(Stroke::new(2.0, theme::VICE_CYAN))
+                        .fill(p.bg_panel.gamma_multiply(0.95))
+                        .stroke(Stroke::new(2.0, p.accent_secondary))
                         .corner_radius(CornerRadius::same(16))
                         .inner_margin(Margin::symmetric(32, 24))
                         .show(ui, |ui| {
@@ -4156,7 +4669,7 @@ impl eframe::App for App {
                                         "Drop here to scan official drivers",
                                     ))
                                     .strong()
-                                    .color(theme::VICE_CYAN),
+                                    .color(p.accent_secondary),
                                 );
                                 ui.add_space(6.0);
                                 ui.label(
@@ -4165,28 +4678,27 @@ impl eframe::App for App {
                                         "Aceita pasta ou arquivos .inf, .zip e .cab (assinatura WHQL verificada antes de instalar)",
                                         "Accepts a folder or .inf, .zip, and .cab files (WHQL signature verified before install)",
                                     ))
-                                    .color(theme::TEXT_MUTED),
+                                    .color(p.text_muted),
                                 );
                             });
                         });
                 });
         }
         if !dropped_paths.is_empty() {
-            let lang = self.lang();
             if Platform::current() == Some(Platform::Windows) {
                 match tasks::stage_dropped_drivers(self.user_paths.as_ref(), &dropped_paths) {
                     Ok(dir) => {
                         self.settings.inf_dir = dir.to_string_lossy().into_owned();
                         self.settings
                             .save(self.user_paths.as_ref().map(|p| p.config.as_path()));
-                        self.notice = Some((
+                        self.set_notice(
                             true,
                             format!(
                                 "{} {}",
                                 tr(lang, "Pasta de drivers carregada:", "Driver folder loaded:"),
                                 dir.display()
                             ),
-                        ));
+                        );
                         self.start(
                             tr(
                                 lang,
@@ -4196,10 +4708,10 @@ impl eframe::App for App {
                             tasks::find_updates,
                         );
                     }
-                    Err(err) => self.notice = Some((false, err)),
+                    Err(err) => self.set_notice(false, err),
                 }
             } else {
-                self.notice = Some((
+                self.set_notice(
                     false,
                     tr(
                         lang,
@@ -4207,12 +4719,12 @@ impl eframe::App for App {
                         "Drag-and-drop of .inf/.zip/.cab packages is Windows-only; on Linux use official repos and fwupd/LVFS.",
                     )
                     .to_owned(),
-                ));
+                );
             }
         }
         if self.busy.is_some() {
-            // Mantém o spinner animado enquanto algo roda em background.
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            // Mantém o spinner e a faixa shimmer animados enquanto algo roda em background.
+            ctx.request_repaint_after(Duration::from_millis(33));
         }
     }
 }

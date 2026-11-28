@@ -8,7 +8,7 @@ use calango_core::config::UserConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Language;
-use crate::theme::ThemeMode;
+use crate::theme::{ThemeMode, UiScale};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -31,6 +31,8 @@ pub struct Settings {
     pub check_self_update: bool,
     /// Tema visual da interface.
     pub theme: ThemeMode,
+    /// Escala visual da interface (acessibilidade / HiDPI).
+    pub ui_scale: UiScale,
     /// Idioma da interface.
     pub language: Language,
     /// IDs de candidatos ignorados pelo usuário na aba Atualizações.
@@ -53,6 +55,7 @@ impl Default for Settings {
             winget_include_unknown: true,
             check_self_update: true,
             theme: ThemeMode::ViceSunset,
+            ui_scale: UiScale::Normal,
             language: Language::Auto,
             ignored_updates: BTreeSet::new(),
             backup_keep_last: 10,

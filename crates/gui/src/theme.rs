@@ -17,17 +17,154 @@ pub enum ThemeMode {
     /// Paleta crepúsculo de Vice City / Leonida (magenta, coral, ouro e ciano elétrico).
     #[default]
     ViceSunset,
+    /// Ultra-escuro minimalista com foco em ciano e violeta suave (confortável para uso noturno).
+    LeonidaMidnight,
+    /// Modo claro tropical ensolarado com alto contraste e acentos Vice.
+    MiamiDaylight,
     /// Visual escuro padrão mais neutro.
     Classic,
 }
 
 impl ThemeMode {
+    pub const ALL: [Self; 4] = [
+        Self::ViceSunset,
+        Self::LeonidaMidnight,
+        Self::MiamiDaylight,
+        Self::Classic,
+    ];
+
     pub const fn label(self) -> &'static str {
         match self {
             Self::ViceSunset => "Vice Sunset (GTA VI)",
+            Self::LeonidaMidnight => "Leonida Midnight",
+            Self::MiamiDaylight => "Miami Daylight (Claro)",
             Self::Classic => "Clássico escuro",
         }
     }
+
+    pub const fn footer_title(self) -> &'static str {
+        match self {
+            Self::ViceSunset => "VICE SUNSET",
+            Self::LeonidaMidnight => "LEONIDA NIGHT",
+            Self::MiamiDaylight => "MIAMI DAYLIGHT",
+            Self::Classic => "DRIVERCALANGO",
+        }
+    }
+
+    pub const fn is_stylized(self) -> bool {
+        !matches!(self, Self::Classic)
+    }
+
+    pub const fn palette(self) -> Palette {
+        match self {
+            Self::ViceSunset => Palette {
+                bg_deep: BG_DEEP,
+                bg_panel: BG_PANEL,
+                bg_card: BG_CARD,
+                bg_card_alt: BG_CARD_ALT,
+                bg_well: BG_WELL,
+                border: BORDER_SUBTLE,
+                text_main: TEXT_MAIN,
+                text_muted: TEXT_MUTED,
+                text_dim: TEXT_DIM,
+                accent_primary: VICE_PINK,
+                accent_secondary: VICE_CYAN,
+                is_light: false,
+            },
+            Self::LeonidaMidnight => Palette {
+                bg_deep: Color32::from_rgb(7, 10, 18),
+                bg_panel: Color32::from_rgb(12, 16, 28),
+                bg_card: Color32::from_rgb(17, 23, 38),
+                bg_card_alt: Color32::from_rgb(24, 33, 54),
+                bg_well: Color32::from_rgb(5, 7, 13),
+                border: Color32::from_rgb(38, 52, 82),
+                text_main: Color32::from_rgb(236, 242, 255),
+                text_muted: Color32::from_rgb(154, 170, 204),
+                text_dim: Color32::from_rgb(98, 114, 148),
+                accent_primary: VICE_CYAN,
+                accent_secondary: LEONIDA_VIOLET,
+                is_light: false,
+            },
+            Self::MiamiDaylight => Palette {
+                bg_deep: Color32::from_rgb(246, 243, 251),
+                bg_panel: Color32::from_rgb(255, 252, 255),
+                bg_card: Color32::from_rgb(255, 255, 255),
+                bg_card_alt: Color32::from_rgb(244, 236, 252),
+                bg_well: Color32::from_rgb(236, 231, 245),
+                border: Color32::from_rgb(214, 200, 232),
+                text_main: Color32::from_rgb(28, 18, 48),
+                text_muted: Color32::from_rgb(92, 74, 122),
+                text_dim: Color32::from_rgb(132, 114, 162),
+                accent_primary: Color32::from_rgb(218, 34, 122),
+                accent_secondary: Color32::from_rgb(0, 146, 168),
+                is_light: true,
+            },
+            Self::Classic => Palette {
+                bg_deep: Color32::from_gray(24),
+                bg_panel: Color32::from_gray(30),
+                bg_card: Color32::from_gray(36),
+                bg_card_alt: Color32::from_gray(46),
+                bg_well: Color32::from_gray(18),
+                border: Color32::from_gray(64),
+                text_main: Color32::from_gray(238),
+                text_muted: Color32::from_gray(172),
+                text_dim: Color32::from_gray(124),
+                accent_primary: Color32::from_rgb(92, 168, 255),
+                accent_secondary: Color32::from_rgb(80, 212, 198),
+                is_light: false,
+            },
+        }
+    }
+}
+
+/// Escala visual da interface (zoom do `egui`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiScale {
+    Compact,
+    #[default]
+    Normal,
+    Large,
+    ExtraLarge,
+}
+
+impl UiScale {
+    pub const ALL: [Self; 4] = [Self::Compact, Self::Normal, Self::Large, Self::ExtraLarge];
+
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::Compact => 0.90,
+            Self::Normal => 1.00,
+            Self::Large => 1.15,
+            Self::ExtraLarge => 1.30,
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Compact => "90%",
+            Self::Normal => "100%",
+            Self::Large => "115%",
+            Self::ExtraLarge => "130%",
+        }
+    }
+}
+
+/// Cores de superfície e texto derivadas do [`ThemeMode`] ativo.
+#[derive(Debug, Clone, Copy)]
+pub struct Palette {
+    pub bg_deep: Color32,
+    pub bg_panel: Color32,
+    pub bg_card: Color32,
+    pub bg_card_alt: Color32,
+    pub bg_well: Color32,
+    pub border: Color32,
+    pub text_main: Color32,
+    pub text_muted: Color32,
+    pub text_dim: Color32,
+    pub accent_primary: Color32,
+    pub accent_secondary: Color32,
+    pub is_light: bool,
 }
 
 // --- Paleta Vice Sunset / Leonida ------------------------------------------------------------
@@ -51,13 +188,15 @@ pub const TEXT_MAIN: Color32 = Color32::from_rgb(250, 245, 255);
 pub const TEXT_MUTED: Color32 = Color32::from_rgb(184, 168, 216);
 pub const TEXT_DIM: Color32 = Color32::from_rgb(122, 105, 158);
 
-/// Aplica o tema escolhido ao contexto do `egui`.
-pub fn apply(ctx: &egui::Context, mode: ThemeMode) {
+/// Aplica o tema e a escala escolhidos ao contexto do `egui`.
+pub fn apply(ctx: &egui::Context, mode: ThemeMode, scale: UiScale) {
+    let p = mode.palette();
     let mut style = egui::Style::default();
     style.spacing.item_spacing = Vec2::new(10.0, 8.0);
     style.spacing.button_padding = Vec2::new(14.0, 7.0);
     style.spacing.window_margin = Margin::same(16);
     style.spacing.combo_height = 240.0;
+    style.spacing.scroll = egui::style::ScrollStyle::floating();
 
     style.text_styles.insert(
         TextStyle::Heading,
@@ -80,58 +219,83 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode) {
         FontId::new(12.5, egui::FontFamily::Monospace),
     );
 
-    let mut visuals = egui::Visuals::dark();
-    if mode == ThemeMode::ViceSunset {
-        visuals.panel_fill = BG_DEEP;
-        visuals.window_fill = BG_PANEL;
-        visuals.extreme_bg_color = BG_WELL;
-        visuals.faint_bg_color = Color32::from_rgb(23, 14, 42);
-        visuals.code_bg_color = BG_WELL;
-        visuals.override_text_color = Some(TEXT_MAIN);
-        visuals.hyperlink_color = VICE_CYAN;
-        visuals.warn_fg_color = SUNSET_GOLD;
+    let mut visuals = if p.is_light {
+        egui::Visuals::light()
+    } else {
+        egui::Visuals::dark()
+    };
+    if mode.is_stylized() {
+        visuals.panel_fill = p.bg_deep;
+        visuals.window_fill = p.bg_panel;
+        visuals.extreme_bg_color = p.bg_well;
+        visuals.faint_bg_color = if p.is_light {
+            Color32::from_rgb(248, 244, 254)
+        } else {
+            p.bg_panel
+        };
+        visuals.code_bg_color = p.bg_well;
+        visuals.override_text_color = Some(p.text_main);
+        visuals.hyperlink_color = p.accent_secondary;
+        visuals.warn_fg_color = if p.is_light {
+            Color32::from_rgb(196, 114, 0)
+        } else {
+            SUNSET_GOLD
+        };
         visuals.error_fg_color = HEAT_RED;
         visuals.window_corner_radius = CornerRadius::same(14);
-        visuals.window_stroke = Stroke::new(1.5, VICE_PINK.gamma_multiply(0.65));
+        visuals.window_stroke = Stroke::new(1.5, p.accent_primary.gamma_multiply(0.55));
         visuals.menu_corner_radius = CornerRadius::same(10);
 
-        visuals.selection.bg_fill = VICE_PINK.gamma_multiply(0.32);
-        visuals.selection.stroke = Stroke::new(1.5, VICE_CYAN);
+        visuals.selection.bg_fill =
+            p.accent_primary
+                .gamma_multiply(if p.is_light { 0.22 } else { 0.32 });
+        visuals.selection.stroke = Stroke::new(1.5, p.accent_secondary);
 
-        visuals.widgets.noninteractive.bg_fill = BG_PANEL;
-        visuals.widgets.noninteractive.weak_bg_fill = BG_CARD;
-        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_MAIN);
+        visuals.widgets.noninteractive.bg_fill = p.bg_panel;
+        visuals.widgets.noninteractive.weak_bg_fill = p.bg_card;
+        visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
+        visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text_main);
         visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-        visuals.widgets.inactive.bg_fill = BG_CARD;
-        visuals.widgets.inactive.weak_bg_fill = BG_CARD;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_MAIN);
+        visuals.widgets.inactive.bg_fill = p.bg_card;
+        visuals.widgets.inactive.weak_bg_fill = p.bg_card;
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text_main);
         visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-        visuals.widgets.hovered.bg_fill = BG_CARD_ALT;
-        visuals.widgets.hovered.weak_bg_fill = BG_CARD_ALT;
-        visuals.widgets.hovered.bg_stroke = Stroke::new(1.25, VICE_CYAN);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+        visuals.widgets.hovered.bg_fill = p.bg_card_alt;
+        visuals.widgets.hovered.weak_bg_fill = p.bg_card_alt;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.25, p.accent_secondary);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.5, p.text_main);
         visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
-        visuals.widgets.active.bg_fill = Color32::from_rgb(66, 24, 86);
-        visuals.widgets.active.weak_bg_fill = Color32::from_rgb(66, 24, 86);
-        visuals.widgets.active.bg_stroke = Stroke::new(1.5, VICE_PINK);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.5, Color32::WHITE);
+        let active_bg = if p.is_light {
+            Color32::from_rgb(248, 224, 240)
+        } else {
+            Color32::from_rgb(66, 24, 86)
+        };
+        visuals.widgets.active.bg_fill = active_bg;
+        visuals.widgets.active.weak_bg_fill = active_bg;
+        visuals.widgets.active.bg_stroke = Stroke::new(1.5, p.accent_primary);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.5, p.text_main);
         visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
-        visuals.widgets.open.bg_fill = BG_CARD_ALT;
-        visuals.widgets.open.weak_bg_fill = BG_CARD_ALT;
+        visuals.widgets.open.bg_fill = p.bg_card_alt;
+        visuals.widgets.open.weak_bg_fill = p.bg_card_alt;
         visuals.widgets.open.bg_stroke = Stroke::new(1.2, LEONIDA_VIOLET);
-        visuals.widgets.open.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+        visuals.widgets.open.fg_stroke = Stroke::new(1.0, p.text_main);
         visuals.widgets.open.corner_radius = CornerRadius::same(8);
     }
 
     style.visuals = visuals;
-    ctx.set_theme(egui::Theme::Dark);
-    ctx.set_style_of(egui::Theme::Dark, style);
+    let egui_theme = if p.is_light {
+        egui::Theme::Light
+    } else {
+        egui::Theme::Dark
+    };
+    ctx.set_theme(egui_theme);
+    ctx.set_style_of(egui_theme, style);
+    ctx.set_zoom_factor(scale.factor());
 }
 
 // --- Primitivas de gradiente e arte Vice City ------------------------------------------------
@@ -336,7 +500,9 @@ pub fn paint_palm_silhouette(
 }
 
 /// Emblema compacto da marca no topo: ícone oficial de palmeira neon Vice + "DRIVER CALANGO".
-pub fn brand_logo(ui: &mut Ui, icon: &egui::TextureHandle, vice: bool) {
+pub fn brand_logo(ui: &mut Ui, icon: &egui::TextureHandle, mode: ThemeMode) {
+    let p = mode.palette();
+    let stylized = mode.is_stylized();
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         let (emblem_rect, _) = ui.allocate_exact_size(Vec2::new(36.0, 36.0), Sense::hover());
@@ -355,28 +521,46 @@ pub fn brand_logo(ui: &mut Ui, icon: &egui::TextureHandle, vice: bool) {
                     RichText::new("DRIVER")
                         .font(FontId::proportional(19.0))
                         .strong()
-                        .color(if vice { TEXT_MAIN } else { Color32::WHITE }),
+                        .color(p.text_main),
                 );
                 ui.label(
                     RichText::new("CALANGO")
                         .font(FontId::proportional(19.0))
                         .strong()
-                        .color(if vice { VICE_PINK } else { Color32::LIGHT_BLUE }),
+                        .color(if stylized {
+                            p.accent_primary
+                        } else {
+                            Color32::LIGHT_BLUE
+                        }),
                 );
-                if vice {
+                if stylized {
+                    let badge_text = match mode {
+                        ThemeMode::ViceSunset => "VICE",
+                        ThemeMode::LeonidaMidnight => "NIGHT",
+                        ThemeMode::MiamiDaylight => "DAY",
+                        ThemeMode::Classic => "",
+                    };
                     pill(
                         ui,
-                        "VICE",
-                        SUNSET_GOLD,
-                        Color32::from_rgba_unmultiplied(255, 59, 154, 42),
-                        VICE_PINK.gamma_multiply(0.8),
+                        badge_text,
+                        if p.is_light {
+                            p.accent_primary
+                        } else {
+                            SUNSET_GOLD
+                        },
+                        p.accent_primary.gamma_multiply(0.16),
+                        p.accent_primary.gamma_multiply(0.75),
                     );
                 }
             });
             ui.label(
                 RichText::new("LEONIDA EDITION · DRIVERS, FIRMWARE & APPS")
                     .font(FontId::proportional(9.5))
-                    .color(if vice { VICE_CYAN } else { Color32::GRAY }),
+                    .color(if stylized {
+                        p.accent_secondary
+                    } else {
+                        Color32::GRAY
+                    }),
             );
         });
     });
@@ -384,11 +568,12 @@ pub fn brand_logo(ui: &mut Ui, icon: &egui::TextureHandle, vice: bool) {
 
 // --- Componentes reutilizáveis ---------------------------------------------------------------
 
-pub fn card_frame(vice: bool) -> Frame {
-    if vice {
+pub fn card_frame_mode(mode: ThemeMode) -> Frame {
+    let p = mode.palette();
+    if mode.is_stylized() {
         Frame::new()
-            .fill(BG_CARD)
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .fill(p.bg_card)
+            .stroke(Stroke::new(1.0, p.border))
             .corner_radius(CornerRadius::same(12))
             .inner_margin(Margin::same(14))
     } else {
@@ -396,6 +581,18 @@ pub fn card_frame(vice: bool) -> Frame {
             .corner_radius(CornerRadius::same(8))
             .inner_margin(Margin::same(12))
     }
+}
+
+/// Cartão que sempre ocupa 100% da largura disponível (elimina cards desalinhados em ScrollArea).
+pub fn full_card<R>(
+    ui: &mut Ui,
+    mode: ThemeMode,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    card_frame_mode(mode).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        add_contents(ui)
+    })
 }
 
 pub fn terminal_frame(vice: bool) -> Frame {
@@ -530,10 +727,17 @@ pub fn cyan_button(ui: &mut Ui, label: &str, vice: bool) -> Response {
     if !vice {
         return ui.button(label);
     }
+    let is_light = !ui.visuals().dark_mode;
+    let accent = if is_light {
+        Color32::from_rgb(0, 140, 164)
+    } else {
+        VICE_CYAN
+    };
+    let base_bg = ui.visuals().widgets.inactive.bg_fill;
     let font = FontId::proportional(13.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), VICE_CYAN);
+        .layout_no_wrap(label.to_owned(), font.clone(), accent);
     let desired = Vec2::new(
         (galley.size().x + 24.0).max(88.0),
         (galley.size().y + 14.0).max(32.0),
@@ -542,18 +746,18 @@ pub fn cyan_button(ui: &mut Ui, label: &str, vice: bool) -> Response {
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let fill = if response.is_pointer_button_down_on() {
-            VICE_CYAN.gamma_multiply(0.24)
+            accent.gamma_multiply(0.24)
         } else if hovered {
-            VICE_CYAN.gamma_multiply(0.14)
+            accent.gamma_multiply(0.14)
         } else {
-            BG_CARD
+            base_bg
         };
         let stroke = Stroke::new(
             if hovered { 1.4 } else { 1.0 },
             if hovered {
-                VICE_CYAN
+                accent
             } else {
-                VICE_CYAN.gamma_multiply(0.55)
+                accent.gamma_multiply(0.60)
             },
         );
         let painter = ui.painter();
@@ -564,7 +768,11 @@ pub fn cyan_button(ui: &mut Ui, label: &str, vice: bool) -> Response {
             Align2::CENTER_CENTER,
             label,
             font,
-            if hovered { Color32::WHITE } else { VICE_CYAN },
+            if hovered {
+                ui.visuals().text_color()
+            } else {
+                accent
+            },
         );
     }
     response
@@ -578,6 +786,9 @@ pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool, vice: bool) -> Res
             egui::Button::new(RichText::new(label).color(HEAT_RED)),
         );
     }
+    let base_bg = ui.visuals().widgets.inactive.bg_fill;
+    let disabled_bg = ui.visuals().faint_bg_color;
+    let border_dim = ui.visuals().widgets.noninteractive.bg_stroke.color;
     let font = FontId::proportional(13.0);
     let galley = ui
         .painter()
@@ -595,16 +806,16 @@ pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool, vice: bool) -> Res
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         let fill = if !enabled {
-            Color32::from_rgb(35, 24, 56)
+            disabled_bg
         } else if response.is_pointer_button_down_on() {
             HEAT_RED.gamma_multiply(0.28)
         } else if hovered {
             HEAT_RED.gamma_multiply(0.18)
         } else {
-            BG_CARD
+            base_bg
         };
         let stroke = if !enabled {
-            Stroke::new(1.0, BORDER_SUBTLE)
+            Stroke::new(1.0, border_dim)
         } else {
             Stroke::new(
                 if hovered { 1.4 } else { 1.0 },
@@ -616,9 +827,9 @@ pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool, vice: bool) -> Res
             )
         };
         let fg = if !enabled {
-            TEXT_DIM
+            ui.visuals().weak_text_color()
         } else if hovered {
-            Color32::WHITE
+            ui.visuals().text_color()
         } else {
             HEAT_RED
         };
@@ -630,15 +841,344 @@ pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool, vice: bool) -> Res
     response
 }
 
-/// Botão de aba na barra lateral, com faixa neon vertical ativa e badge numérico opcional.
+/// Ícones vetoriais desenhados com `egui::Painter` para as abas da barra lateral.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TabIcon {
+    Overview,
+    Devices,
+    Updates,
+    Backups,
+    History,
+    Log,
+    Settings,
+}
+
+/// Ícones vetoriais compactos para classes de hardware na tabela de Dispositivos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceIcon {
+    Display,
+    Network,
+    Wireless,
+    Bluetooth,
+    Audio,
+    Storage,
+    Usb,
+    Input,
+    Camera,
+    Printer,
+    Firmware,
+    System,
+}
+
+pub fn paint_tab_icon(painter: &egui::Painter, c: Pos2, icon: TabIcon, color: Color32) {
+    let s = Stroke::new(1.5, color);
+    match icon {
+        TabIcon::Overview => {
+            for (dx, dy) in [(-4.0, -4.0), (2.0, -4.0), (-4.0, 2.0), (2.0, 2.0)] {
+                let r = Rect::from_min_size(Pos2::new(c.x + dx, c.y + dy), Vec2::splat(4.5));
+                painter.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Middle);
+            }
+        }
+        TabIcon::Devices => {
+            let body = Rect::from_center_size(c, Vec2::splat(9.0));
+            painter.rect_stroke(body, CornerRadius::same(2), s, StrokeKind::Middle);
+            painter.rect_filled(
+                Rect::from_center_size(c, Vec2::splat(3.0)),
+                CornerRadius::same(1),
+                color,
+            );
+            for offset in [-2.5_f32, 2.5] {
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + offset, body.top() - 2.5),
+                        Pos2::new(c.x + offset, body.top()),
+                    ],
+                    s,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x + offset, body.bottom()),
+                        Pos2::new(c.x + offset, body.bottom() + 2.5),
+                    ],
+                    s,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(body.left() - 2.5, c.y + offset),
+                        Pos2::new(body.left(), c.y + offset),
+                    ],
+                    s,
+                );
+                painter.line_segment(
+                    [
+                        Pos2::new(body.right(), c.y + offset),
+                        Pos2::new(body.right() + 2.5, c.y + offset),
+                    ],
+                    s,
+                );
+            }
+        }
+        TabIcon::Updates => {
+            // Seta circular / download para cima.
+            painter.line_segment([Pos2::new(c.x, c.y + 4.5), Pos2::new(c.x, c.y - 5.0)], s);
+            painter.line_segment(
+                [Pos2::new(c.x - 4.0, c.y - 1.0), Pos2::new(c.x, c.y - 5.0)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x + 4.0, c.y - 1.0), Pos2::new(c.x, c.y - 5.0)],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 5.5, c.y + 6.0),
+                    Pos2::new(c.x + 5.5, c.y + 6.0),
+                ],
+                s,
+            );
+        }
+        TabIcon::Backups => {
+            // Escudo.
+            let pts = vec![
+                Pos2::new(c.x, c.y - 6.5),
+                Pos2::new(c.x + 5.5, c.y - 4.0),
+                Pos2::new(c.x + 4.8, c.y + 1.5),
+                Pos2::new(c.x, c.y + 6.5),
+                Pos2::new(c.x - 4.8, c.y + 1.5),
+                Pos2::new(c.x - 5.5, c.y - 4.0),
+                Pos2::new(c.x, c.y - 6.5),
+            ];
+            painter.add(Shape::line(pts, s));
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 2.2, c.y + 0.2),
+                    Pos2::new(c.x - 0.4, c.y + 2.2),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 0.4, c.y + 2.2),
+                    Pos2::new(c.x + 2.8, c.y - 1.8),
+                ],
+                s,
+            );
+        }
+        TabIcon::History => {
+            painter.circle_stroke(c, 6.2, s);
+            painter.line_segment([c, Pos2::new(c.x, c.y - 3.6)], s);
+            painter.line_segment([c, Pos2::new(c.x + 2.8, c.y + 1.6)], s);
+        }
+        TabIcon::Log => {
+            let box_r = Rect::from_center_size(c, Vec2::new(13.0, 11.0));
+            painter.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Middle);
+            painter.line_segment(
+                [Pos2::new(c.x - 3.8, c.y - 2.2), Pos2::new(c.x - 1.2, c.y)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x - 3.8, c.y + 2.2), Pos2::new(c.x - 1.2, c.y)],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + 0.6, c.y + 2.2),
+                    Pos2::new(c.x + 4.0, c.y + 2.2),
+                ],
+                s,
+            );
+        }
+        TabIcon::Settings => {
+            // Sliders horizontais (minimalista e nítido).
+            for (dy, knob_x) in [(-4.0_f32, -2.0_f32), (0.0, 2.5), (4.0, -1.0)] {
+                painter.line_segment(
+                    [
+                        Pos2::new(c.x - 6.0, c.y + dy),
+                        Pos2::new(c.x + 6.0, c.y + dy),
+                    ],
+                    Stroke::new(1.3, color.gamma_multiply(0.75)),
+                );
+                painter.circle_filled(Pos2::new(c.x + knob_x, c.y + dy), 2.1, color);
+            }
+        }
+    }
+}
+
+/// Desenha um pequeno ícone vetorial de 14×14 para a classe do dispositivo.
+pub fn paint_device_icon(ui: &mut Ui, icon: DeviceIcon, color: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    let painter = ui.painter();
+    let c = rect.center();
+    let s = Stroke::new(1.35, color);
+    match icon {
+        DeviceIcon::Display => {
+            let screen = Rect::from_center_size(Pos2::new(c.x, c.y - 1.2), Vec2::new(12.0, 8.5));
+            painter.rect_stroke(screen, CornerRadius::same(1), s, StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 3.0, c.y + 5.5),
+                    Pos2::new(c.x + 3.0, c.y + 5.5),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, screen.bottom()), Pos2::new(c.x, c.y + 5.5)],
+                s,
+            );
+        }
+        DeviceIcon::Wireless => {
+            painter.circle_filled(Pos2::new(c.x, c.y + 4.0), 1.6, color);
+            for r in [4.2_f32, 7.2] {
+                let mut pts = Vec::with_capacity(9);
+                for i in 0..=8 {
+                    let a = -std::f32::consts::FRAC_PI_4 * 3.0
+                        + (std::f32::consts::FRAC_PI_2) * (i as f32 / 8.0);
+                    pts.push(Pos2::new(c.x + r * a.cos(), c.y + 4.0 + r * a.sin()));
+                }
+                painter.add(Shape::line(pts, s));
+            }
+        }
+        DeviceIcon::Network => {
+            let top = Rect::from_center_size(Pos2::new(c.x, c.y - 4.0), Vec2::new(5.0, 4.0));
+            let bl = Rect::from_center_size(Pos2::new(c.x - 4.0, c.y + 4.0), Vec2::new(4.5, 3.5));
+            let br = Rect::from_center_size(Pos2::new(c.x + 4.0, c.y + 4.0), Vec2::new(4.5, 3.5));
+            for r in [top, bl, br] {
+                painter.rect_stroke(r, CornerRadius::same(1), s, StrokeKind::Middle);
+            }
+            painter.line_segment([Pos2::new(c.x, top.bottom()), Pos2::new(c.x, c.y + 0.5)], s);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 4.0, c.y + 0.5),
+                    Pos2::new(c.x + 4.0, c.y + 0.5),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 4.0, c.y + 0.5),
+                    Pos2::new(c.x - 4.0, bl.top()),
+                ],
+                s,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + 4.0, c.y + 0.5),
+                    Pos2::new(c.x + 4.0, br.top()),
+                ],
+                s,
+            );
+        }
+        DeviceIcon::Bluetooth => {
+            let pts = vec![
+                Pos2::new(c.x - 3.0, c.y - 2.5),
+                Pos2::new(c.x + 3.0, c.y + 2.5),
+                Pos2::new(c.x, c.y + 5.5),
+                Pos2::new(c.x, c.y - 5.5),
+                Pos2::new(c.x + 3.0, c.y - 2.5),
+                Pos2::new(c.x - 3.0, c.y + 2.5),
+            ];
+            painter.add(Shape::line(pts, s));
+        }
+        DeviceIcon::Audio => {
+            let pts = vec![
+                Pos2::new(c.x - 5.0, c.y - 2.0),
+                Pos2::new(c.x - 2.0, c.y - 2.0),
+                Pos2::new(c.x + 1.5, c.y - 5.0),
+                Pos2::new(c.x + 1.5, c.y + 5.0),
+                Pos2::new(c.x - 2.0, c.y + 2.0),
+                Pos2::new(c.x - 5.0, c.y + 2.0),
+                Pos2::new(c.x - 5.0, c.y - 2.0),
+            ];
+            painter.add(Shape::line(pts, s));
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + 4.2, c.y - 2.2),
+                    Pos2::new(c.x + 4.2, c.y + 2.2),
+                ],
+                s,
+            );
+        }
+        DeviceIcon::Storage => {
+            let box_r = Rect::from_center_size(c, Vec2::new(11.0, 9.0));
+            painter.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Middle);
+            painter.line_segment(
+                [
+                    Pos2::new(box_r.left() + 1.5, c.y + 1.5),
+                    Pos2::new(box_r.right() - 1.5, c.y + 1.5),
+                ],
+                s,
+            );
+            painter.circle_filled(Pos2::new(box_r.right() - 3.0, c.y - 1.5), 1.2, color);
+        }
+        DeviceIcon::Usb => {
+            painter.line_segment([Pos2::new(c.x, c.y + 5.5), Pos2::new(c.x, c.y - 5.0)], s);
+            painter.line_segment(
+                [Pos2::new(c.x, c.y + 1.0), Pos2::new(c.x - 4.0, c.y - 2.0)],
+                s,
+            );
+            painter.line_segment(
+                [Pos2::new(c.x, c.y - 0.5), Pos2::new(c.x + 4.0, c.y - 3.0)],
+                s,
+            );
+            painter.circle_filled(Pos2::new(c.x, c.y + 5.2), 1.8, color);
+            painter.circle_filled(Pos2::new(c.x - 4.0, c.y - 2.0), 1.3, color);
+            painter.circle_filled(Pos2::new(c.x + 4.0, c.y - 3.0), 1.3, color);
+        }
+        DeviceIcon::Camera => {
+            let box_r = Rect::from_center_size(Pos2::new(c.x, c.y + 0.8), Vec2::new(12.0, 8.5));
+            painter.rect_stroke(box_r, CornerRadius::same(2), s, StrokeKind::Middle);
+            painter.circle_stroke(Pos2::new(c.x, c.y + 0.8), 2.4, s);
+        }
+        DeviceIcon::Printer => {
+            let mid = Rect::from_center_size(c, Vec2::new(12.0, 6.0));
+            painter.rect_stroke(mid, CornerRadius::same(1), s, StrokeKind::Middle);
+            painter.rect_stroke(
+                Rect::from_center_size(Pos2::new(c.x, c.y - 4.5), Vec2::new(7.0, 3.0)),
+                CornerRadius::ZERO,
+                s,
+                StrokeKind::Middle,
+            );
+            painter.rect_stroke(
+                Rect::from_center_size(Pos2::new(c.x, c.y + 4.5), Vec2::new(7.0, 3.0)),
+                CornerRadius::ZERO,
+                s,
+                StrokeKind::Middle,
+            );
+        }
+        DeviceIcon::Input => {
+            let r = Rect::from_center_size(c, Vec2::new(12.5, 8.5));
+            painter.rect_stroke(r, CornerRadius::same(2), s, StrokeKind::Middle);
+            for dx in [-3.5_f32, 0.0, 3.5] {
+                painter.circle_filled(Pos2::new(c.x + dx, c.y - 1.2), 1.0, color);
+            }
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - 3.0, c.y + 1.8),
+                    Pos2::new(c.x + 3.0, c.y + 1.8),
+                ],
+                s,
+            );
+        }
+        DeviceIcon::Firmware | DeviceIcon::System => {
+            paint_tab_icon(painter, c, TabIcon::Devices, color);
+        }
+    }
+}
+
+/// Botão de aba na barra lateral, com ícone vetorial, faixa neon ativa e badge numérico opcional.
 pub fn sidebar_tab(
     ui: &mut Ui,
     selected: bool,
+    icon: TabIcon,
     label: &str,
     badge: Option<(&str, Color32)>,
-    vice: bool,
+    mode: ThemeMode,
 ) -> Response {
-    if !vice {
+    let p = mode.palette();
+    if !mode.is_stylized() {
         let text = match badge {
             Some((b, _)) => format!("{label} ({b})"),
             None => label.to_owned(),
@@ -649,14 +1189,17 @@ pub fn sidebar_tab(
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
+        let hover_t =
+            ui.ctx()
+                .animate_bool_with_time(response.id.with("hover"), hovered || selected, 0.14);
         let painter = ui.painter();
         let radius = CornerRadius::same(9);
         if selected {
-            painter.rect_filled(rect, radius, BG_CARD_ALT);
+            painter.rect_filled(rect, radius, p.bg_card_alt);
             painter.rect_stroke(
                 rect,
                 radius,
-                Stroke::new(1.1, VICE_PINK.gamma_multiply(0.65)),
+                Stroke::new(1.1, p.accent_primary.gamma_multiply(0.65)),
                 StrokeKind::Inside,
             );
             let accent = Rect::from_min_max(
@@ -666,27 +1209,43 @@ pub fn sidebar_tab(
             paint_v_gradient(
                 painter,
                 accent,
-                &[(0.0, SUNSET_GOLD), (0.5, SUNSET_CORAL), (1.0, VICE_PINK)],
+                &[
+                    (0.0, SUNSET_GOLD),
+                    (0.5, SUNSET_CORAL),
+                    (1.0, p.accent_primary),
+                ],
             );
-        } else if hovered {
-            painter.rect_filled(rect, radius, BG_CARD);
+        } else if hover_t > 0.01 {
+            painter.rect_filled(rect, radius, p.bg_card.gamma_multiply(hover_t));
             painter.rect_stroke(
                 rect,
                 radius,
-                Stroke::new(1.0, VICE_CYAN.gamma_multiply(0.35)),
+                Stroke::new(1.0, p.accent_secondary.gamma_multiply(0.40 * hover_t)),
                 StrokeKind::Inside,
             );
         }
 
-        let text_color = if selected {
-            Color32::WHITE
+        let icon_color = if selected {
+            p.accent_secondary
         } else if hovered {
-            TEXT_MAIN
+            p.text_main
         } else {
-            TEXT_MUTED
+            p.text_muted
+        };
+        paint_tab_icon(
+            painter,
+            Pos2::new(rect.left() + 22.0, rect.center().y),
+            icon,
+            icon_color,
+        );
+
+        let text_color = if selected || hovered {
+            p.text_main
+        } else {
+            p.text_muted
         };
         painter.text(
-            Pos2::new(rect.left() + 16.0, rect.center().y),
+            Pos2::new(rect.left() + 38.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
             FontId::proportional(if selected { 14.0 } else { 13.5 }),
@@ -704,7 +1263,11 @@ pub fn sidebar_tab(
                 Pos2::new(rect.right() - pill_w - 8.0, rect.center().y - 9.0),
                 Pos2::new(rect.right() - 8.0, rect.center().y + 9.0),
             );
-            painter.rect_filled(pill_rect, CornerRadius::same(9), color.gamma_multiply(0.24));
+            painter.rect_filled(
+                pill_rect,
+                CornerRadius::same(9),
+                color.gamma_multiply(if p.is_light { 0.16 } else { 0.24 }),
+            );
             painter.rect_stroke(
                 pill_rect,
                 CornerRadius::same(9),
@@ -723,42 +1286,58 @@ pub fn sidebar_tab(
     response
 }
 
-/// Cartão de métrica (KPI) no painel de Visão geral.
+/// Cartão de métrica (KPI) clicável com hover glow suave no painel de Visão geral.
 pub fn kpi_card(
     ui: &mut Ui,
     accent: Color32,
     title: &str,
     value: &str,
     subtitle: &str,
-    vice: bool,
-) {
-    let frame = card_frame(vice).inner_margin(Margin::same(14));
-    let response = frame.show(ui, |ui| {
-        ui.set_min_width(165.0);
-        ui.set_min_height(82.0);
+    mode: ThemeMode,
+) -> Response {
+    let p = mode.palette();
+    let stylized = mode.is_stylized();
+    let frame = card_frame_mode(mode).inner_margin(Margin::same(14));
+    let inner = frame.show(ui, |ui| {
+        ui.set_min_width(168.0);
+        ui.set_min_height(84.0);
         ui.vertical(|ui| {
             ui.spacing_mut().item_spacing.y = 4.0;
             ui.label(
                 RichText::new(title.to_uppercase())
                     .font(FontId::proportional(10.5))
                     .strong()
-                    .color(if vice { TEXT_MUTED } else { Color32::GRAY }),
+                    .color(p.text_muted),
             );
             ui.label(
                 RichText::new(value)
-                    .font(FontId::proportional(26.0))
+                    .font(FontId::proportional(27.0))
                     .strong()
-                    .color(if vice { accent } else { Color32::WHITE }),
+                    .color(if stylized { accent } else { p.text_main }),
             );
             ui.label(
                 RichText::new(subtitle)
                     .font(FontId::proportional(11.5))
-                    .color(if vice { TEXT_DIM } else { Color32::GRAY }),
+                    .color(p.text_dim),
             );
         });
     });
-    if vice {
-        let rect = response.response.rect;
+    let response = inner.response.interact(Sense::click());
+    if stylized {
+        let rect = response.rect;
+        let hover_t = ui.ctx().animate_bool_with_time(
+            response.id.with("kpi-hover"),
+            response.hovered(),
+            0.14,
+        );
+        if hover_t > 0.01 {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(12),
+                Stroke::new(1.5, accent.gamma_multiply(0.75 * hover_t)),
+                StrokeKind::Inside,
+            );
+        }
         let top_bar = Rect::from_min_max(
             Pos2::new(rect.left() + 12.0, rect.top() + 1.0),
             Pos2::new(rect.right() - 12.0, rect.top() + 3.5),
@@ -766,17 +1345,260 @@ pub fn kpi_card(
         ui.painter()
             .rect_filled(top_bar, CornerRadius::same(2), accent);
     }
+    response
+}
+
+/// Chip clicável para filtros rápidos (Dispositivos e Atualizações).
+pub fn filter_chip(
+    ui: &mut Ui,
+    selected: bool,
+    label: &str,
+    accent: Color32,
+    mode: ThemeMode,
+) -> Response {
+    let p = mode.palette();
+    let font = FontId::proportional(12.0);
+    let fg = if selected { accent } else { p.text_muted };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font.clone(), fg);
+    let desired = Vec2::new(galley.size().x + 20.0, 26.0);
+    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let hovered = response.hovered();
+        let bg = if selected {
+            accent.gamma_multiply(if p.is_light { 0.16 } else { 0.22 })
+        } else if hovered {
+            p.bg_card_alt
+        } else {
+            p.bg_card
+        };
+        let border = if selected {
+            Stroke::new(1.3, accent.gamma_multiply(0.85))
+        } else if hovered {
+            Stroke::new(1.0, p.accent_secondary.gamma_multiply(0.55))
+        } else {
+            Stroke::new(1.0, p.border)
+        };
+        let painter = ui.painter();
+        painter.rect_filled(rect, CornerRadius::same(99), bg);
+        painter.rect_stroke(rect, CornerRadius::same(99), border, StrokeKind::Inside);
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            font,
+            if selected {
+                accent
+            } else if hovered {
+                p.text_main
+            } else {
+                p.text_muted
+            },
+        );
+    }
+    response
+}
+
+/// Anel de Saúde Neon (medidor circular vetorial na Visão geral).
+pub fn paint_health_ring(
+    ui: &mut Ui,
+    score_pct: u8,
+    status_text: &str,
+    subtitle: &str,
+    accent: Color32,
+    mode: ThemeMode,
+) {
+    let p = mode.palette();
+    ui.vertical_centered(|ui| {
+        let size = 104.0;
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+        if ui.is_rect_visible(rect) {
+            let painter = ui.painter();
+            let center = rect.center();
+            let radius = 42.0;
+            // Trilha de fundo.
+            painter.circle_stroke(center, radius, Stroke::new(8.0, p.bg_well));
+            painter.circle_stroke(
+                center,
+                radius,
+                Stroke::new(1.0, p.border.gamma_multiply(0.8)),
+            );
+            // Arco preenchido com brilho suave.
+            let frac = f32::from(score_pct.min(100)) / 100.0;
+            let segments = 48usize;
+            let active = ((segments as f32) * frac).round() as usize;
+            if active > 0 {
+                let start = -std::f32::consts::FRAC_PI_2;
+                let mut pts = Vec::with_capacity(active + 1);
+                for i in 0..=active {
+                    let angle = start + std::f32::consts::TAU * (i as f32 / segments as f32);
+                    pts.push(Pos2::new(
+                        center.x + radius * angle.cos(),
+                        center.y + radius * angle.sin(),
+                    ));
+                }
+                painter.add(Shape::line(
+                    pts.clone(),
+                    Stroke::new(11.0, accent.gamma_multiply(0.22)),
+                ));
+                painter.add(Shape::line(pts, Stroke::new(6.5, accent)));
+            }
+            painter.text(
+                Pos2::new(center.x, center.y - 6.0),
+                Align2::CENTER_CENTER,
+                format!("{score_pct}%"),
+                FontId::proportional(20.0),
+                p.text_main,
+            );
+            painter.text(
+                Pos2::new(center.x, center.y + 13.0),
+                Align2::CENTER_CENTER,
+                status_text,
+                FontId::proportional(9.5),
+                accent,
+            );
+        }
+        ui.label(RichText::new(subtitle).small().color(p.text_muted));
+    });
+}
+
+/// Card central ilustrado para estados vazios (tudo em dia, sem backups, sem histórico).
+pub fn empty_state_card(
+    ui: &mut Ui,
+    accent: Color32,
+    title: &str,
+    subtitle: &str,
+    mode: ThemeMode,
+) {
+    let p = mode.palette();
+    full_card(ui, mode, |ui| {
+        ui.add_space(12.0);
+        ui.vertical_centered(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(56.0), Sense::hover());
+            if ui.is_rect_visible(rect) {
+                let painter = ui.painter();
+                let c = rect.center();
+                painter.circle_filled(c, 26.0, accent.gamma_multiply(0.14));
+                painter.circle_stroke(c, 26.0, Stroke::new(1.5, accent.gamma_multiply(0.65)));
+                paint_tab_icon(painter, c, TabIcon::Backups, accent);
+            }
+            ui.add_space(8.0);
+            ui.label(
+                RichText::new(title)
+                    .font(FontId::proportional(16.0))
+                    .strong()
+                    .color(accent),
+            );
+            ui.add_space(4.0);
+            ui.label(RichText::new(subtitle).color(p.text_muted));
+        });
+        ui.add_space(12.0);
+    });
+}
+
+/// Faixa shimmer neon animada indicando atividade em background.
+pub fn paint_shimmer_bar(painter: &egui::Painter, rect: Rect, time_secs: f64) {
+    if !rect.is_positive() {
+        return;
+    }
+    painter.rect_filled(rect, CornerRadius::ZERO, BG_WELL);
+    let period = 1.6_f64;
+    let t = ((time_secs % period) / period) as f32;
+    let seg_w = rect.width() * 0.34;
+    let start_x = rect.left() - seg_w + (rect.width() + seg_w * 2.0) * t;
+    let bar = Rect::from_min_max(
+        Pos2::new(start_x.max(rect.left()), rect.top()),
+        Pos2::new((start_x + seg_w).min(rect.right()), rect.bottom()),
+    );
+    if bar.is_positive() {
+        paint_h_gradient(
+            painter,
+            bar,
+            &[
+                (0.0, VICE_CYAN.gamma_multiply(0.0)),
+                (0.3, VICE_CYAN),
+                (0.65, VICE_PINK),
+                (1.0, SUNSET_GOLD.gamma_multiply(0.0)),
+            ],
+        );
+    }
+}
+
+/// Toast flutuante no canto inferior direito com barra de tempo; retorna `true` se o usuário fechou.
+pub fn paint_toast(
+    ctx: &egui::Context,
+    ok: bool,
+    text: &str,
+    remaining_frac: f32,
+    mode: ThemeMode,
+) -> bool {
+    let p = mode.palette();
+    let accent = if ok {
+        if p.is_light {
+            Color32::from_rgb(16, 148, 98)
+        } else {
+            PALM_MINT
+        }
+    } else {
+        HEAT_RED
+    };
+    let mut closed = false;
+    egui::Area::new(egui::Id::unique("drivercalango-toast"))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::RIGHT_BOTTOM, Vec2::new(-18.0, -18.0))
+        .show(ctx, |ui| {
+            Frame::new()
+                .fill(p.bg_panel)
+                .stroke(Stroke::new(1.5, accent.gamma_multiply(0.80)))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_max_width(440.0);
+                    ui.horizontal(|ui| {
+                        let badge = if ok { "✓" } else { "!" };
+                        pill(
+                            ui,
+                            badge,
+                            accent,
+                            accent.gamma_multiply(0.18),
+                            accent.gamma_multiply(0.75),
+                        );
+                        ui.label(RichText::new(text).strong().color(p.text_main));
+                        if ui.small_button("×").clicked() {
+                            closed = true;
+                        }
+                    });
+                    ui.add_space(6.0);
+                    let (bar_rect, _) = ui.allocate_exact_size(
+                        Vec2::new(ui.available_width().max(180.0), 3.0),
+                        Sense::hover(),
+                    );
+                    let painter = ui.painter();
+                    painter.rect_filled(bar_rect, CornerRadius::same(2), p.bg_well);
+                    let fill_w = bar_rect.width() * remaining_frac.clamp(0.0, 1.0);
+                    if fill_w > 0.0 {
+                        let fill = Rect::from_min_max(
+                            bar_rect.min,
+                            Pos2::new(bar_rect.left() + fill_w, bar_rect.bottom()),
+                        );
+                        painter.rect_filled(fill, CornerRadius::same(2), accent);
+                    }
+                });
+        });
+    closed
 }
 
 /// Banner cinematográfico estilo pôster GTA VI / Leonida no topo da Visão geral.
 pub fn paint_hero_banner(
     ui: &mut Ui,
-    vice: bool,
+    mode: ThemeMode,
     headline: &str,
     subtitle: &str,
     badges: &[(&str, Color32)],
     cta: Option<&str>,
 ) -> bool {
+    let vice = mode.is_stylized();
     let mut cta_clicked = false;
     let width = ui.available_width();
     let height = 136.0;
@@ -789,16 +1611,27 @@ pub fn paint_hero_banner(
             painter.rect_filled(rect, radius, Color32::from_rgb(38, 16, 68));
             let inner = rect.shrink(1.0);
             let clipped = ui.painter_at(inner);
-            paint_h_gradient(
-                &clipped,
-                inner,
-                &[
+            let stops: [(f32, Color32); 4] = match mode {
+                ThemeMode::LeonidaMidnight => [
+                    (0.0, Color32::from_rgb(9, 14, 30)),
+                    (0.45, Color32::from_rgb(16, 28, 62)),
+                    (0.78, Color32::from_rgb(44, 24, 78)),
+                    (1.0, Color32::from_rgb(14, 22, 46)),
+                ],
+                ThemeMode::MiamiDaylight => [
+                    (0.0, Color32::from_rgb(44, 22, 82)),
+                    (0.42, Color32::from_rgb(108, 30, 102)),
+                    (0.78, Color32::from_rgb(198, 56, 106)),
+                    (1.0, Color32::from_rgb(120, 44, 96)),
+                ],
+                ThemeMode::ViceSunset | ThemeMode::Classic => [
                     (0.0, Color32::from_rgb(26, 12, 54)),
                     (0.42, Color32::from_rgb(66, 18, 76)),
                     (0.76, Color32::from_rgb(122, 34, 82)),
                     (1.0, Color32::from_rgb(54, 18, 62)),
                 ],
-            );
+            };
+            paint_h_gradient(&clipped, inner, &stops);
 
             // Linhas sutis de horizonte no rodapé do banner.
             let horizon_y = inner.bottom() - 26.0;
@@ -917,8 +1750,14 @@ pub fn paint_hero_banner(
 }
 
 /// Emblema decorativo discreto no rodapé da barra lateral.
-pub fn paint_sidebar_footer(ui: &mut Ui, icon: &egui::TextureHandle, version: &str, vice: bool) {
-    if !vice {
+pub fn paint_sidebar_footer(
+    ui: &mut Ui,
+    icon: &egui::TextureHandle,
+    version: &str,
+    mode: ThemeMode,
+) {
+    let p = mode.palette();
+    if !mode.is_stylized() {
         ui.label(RichText::new(format!("v{version}")).weak().small());
         return;
     }
@@ -926,11 +1765,11 @@ pub fn paint_sidebar_footer(ui: &mut Ui, icon: &egui::TextureHandle, version: &s
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 64.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, CornerRadius::same(10), BG_CARD);
+        painter.rect_filled(rect, CornerRadius::same(10), p.bg_card);
         painter.rect_stroke(
             rect,
             CornerRadius::same(10),
-            Stroke::new(1.0, BORDER_SUBTLE),
+            Stroke::new(1.0, p.border),
             StrokeKind::Inside,
         );
         let icon_rect = Rect::from_center_size(
@@ -946,16 +1785,20 @@ pub fn paint_sidebar_footer(ui: &mut Ui, icon: &egui::TextureHandle, version: &s
         painter.text(
             Pos2::new(rect.left() + 54.0, rect.top() + 22.0),
             Align2::LEFT_CENTER,
-            "VICE SUNSET",
+            mode.footer_title(),
             FontId::proportional(11.5),
-            SUNSET_GOLD,
+            if p.is_light {
+                p.accent_primary
+            } else {
+                SUNSET_GOLD
+            },
         );
         painter.text(
             Pos2::new(rect.left() + 54.0, rect.top() + 40.0),
             Align2::LEFT_CENTER,
             format!("v{version} · oficial"),
             FontId::proportional(11.0),
-            TEXT_MUTED,
+            p.text_muted,
         );
     }
 }
@@ -1007,6 +1850,7 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32, label: &str, vice: bool) {
 
 /// Título de seção estilizado com pequeno marcador neon à esquerda.
 pub fn section_heading(ui: &mut Ui, title: &str, accent: Color32, vice: bool) {
+    let text_color = ui.visuals().text_color();
     ui.horizontal(|ui| {
         if vice {
             let (bar, _) = ui.allocate_exact_size(Vec2::new(4.0, 18.0), Sense::hover());
@@ -1016,7 +1860,7 @@ pub fn section_heading(ui: &mut Ui, title: &str, accent: Color32, vice: bool) {
             RichText::new(title)
                 .font(FontId::proportional(15.5))
                 .strong()
-                .color(if vice { TEXT_MAIN } else { Color32::WHITE }),
+                .color(text_color),
         );
     });
 }
