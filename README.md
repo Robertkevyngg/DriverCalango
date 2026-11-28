@@ -23,6 +23,10 @@ Confira a integridade com o `SHA256SUMS` (assinado com minisign). Depois de inst
 próprio DriverCalango avisa quando sai versão nova e se atualiza com a assinatura conferida
 (`calango self-update`).
 
+> **Assinatura de código no Windows:** Free code signing provided by [SignPath.io](https://signpath.io/),
+> certificate by [SignPath Foundation](https://signpath.org/) — veja a política e a configuração
+> em [docs/RELEASES.md](docs/RELEASES.md).
+
 ## Interface gráfica
 
 Abra **DriverCalango** no menu (ou `calango-gui`). Ele lê os dispositivos sem pedir senha;

@@ -7,7 +7,13 @@ name: Release
 # Configuração (uma vez; veja docs/RELEASES.md):
 # - segredo  MINISIGN_SECRET_KEY: conteúdo do arquivo .key gerado com `minisign -G -W`;
 # - variável MINISIGN_PUBLIC_KEY: a linha base64 do .pub (embutida nos binários: é a chave
-#   que a autoatualização usa para conferir as releases).
+#   que a autoatualização usa para conferir as releases);
+# - segredo  SIGNPATH_API_TOKEN: token da API do SignPath.io (assinatura Authenticode Windows);
+# - variável SIGNPATH_ORGANIZATION_ID: ID da organização no SignPath;
+# - variáveis opcionais: SIGNPATH_PROJECT_SLUG (padrão: drivercalango),
+#   SIGNPATH_ARTIFACT_CONFIG_SLUG (padrão: windows-release),
+#   SIGNPATH_RELEASE_POLICY_SLUG (padrão: release-signing),
+#   SIGNPATH_TEST_POLICY_SLUG (padrão: test-signing).
 on:
   push:
     branches: ['**']
@@ -70,6 +76,9 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: toolchain
@@ -101,13 +110,114 @@ jobs:
             -o "dist\drivercalango-$env:VERSION-$triple.msi"
           Remove-Item dist\*.wixpdb -ErrorAction SilentlyContinue
           Get-ChildItem dist
+      - name: verificar configuração do SignPath
+        id: signpath
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_ARTIFACT_CONFIG_SLUG: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG }}
+          SIGNPATH_RELEASE_POLICY_SLUG: ${{ vars.SIGNPATH_RELEASE_POLICY_SLUG }}
+          SIGNPATH_TEST_POLICY_SLUG: ${{ vars.SIGNPATH_TEST_POLICY_SLUG }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN) -or
+              [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID)) {
+            Write-Output "::warning::SignPath não configurado (defina o segredo SIGNPATH_API_TOKEN e a variável SIGNPATH_ORGANIZATION_ID): binários Windows serão gerados sem assinatura Authenticode."
+            "enabled=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            exit 0
+          }
+          $project = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_PROJECT_SLUG)) { 'drivercalango' } else { $env:SIGNPATH_PROJECT_SLUG }
+          $artifactConfig = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_ARTIFACT_CONFIG_SLUG)) { 'windows-release' } else { $env:SIGNPATH_ARTIFACT_CONFIG_SLUG }
+          $isRelease = $env:GITHUB_REF -like 'refs/tags/v*'
+          if ($isRelease) {
+            $policy = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_RELEASE_POLICY_SLUG)) { 'release-signing' } else { $env:SIGNPATH_RELEASE_POLICY_SLUG }
+          } else {
+            $policy = if ([string]::IsNullOrWhiteSpace($env:SIGNPATH_TEST_POLICY_SLUG)) { 'test-signing' } else { $env:SIGNPATH_TEST_POLICY_SLUG }
+          }
+          "enabled=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "is_release=$($isRelease.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "project=$project" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "artifact_config=$artifactConfig" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "policy=$policy" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+      - name: enviar artefatos não assinados para o SignPath
+        id: upload-unsigned-windows
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: unsigned-windows
+          path: dist/*
+          retention-days: 1
+          if-no-files-found: error
+      - name: assinar binários Windows (SignPath)
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@a2c5b60d9c75f073142b653c354b632eedce097b # v3.2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ steps.signpath.outputs.project }}
+          signing-policy-slug: ${{ steps.signpath.outputs.policy }}
+          artifact-configuration-slug: ${{ steps.signpath.outputs.artifact_config }}
+          github-artifact-id: ${{ steps.upload-unsigned-windows.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: '1800'
+          output-artifact-directory: dist-signed
+      - name: conferir assinaturas Authenticode
+        if: steps.signpath.outputs.enabled == 'true'
+        shell: pwsh
+        env:
+          IS_RELEASE: ${{ steps.signpath.outputs.is_release }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $signedFiles = Get-ChildItem dist-signed -File
+          if ($signedFiles.Count -lt 3) {
+            throw "Esperados 3 arquivos assinados em dist-signed, encontrados $($signedFiles.Count)."
+          }
+          Remove-Item dist\* -Force
+          Move-Item dist-signed\* dist\
+          Remove-Item dist-signed -Force
+
+          function Assert-Signed([string]$Path) {
+            $sig = Get-AuthenticodeSignature -FilePath $Path
+            Write-Output "$Path -> Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
+            if ($null -eq $sig.SignerCertificate) {
+              throw "Arquivo sem assinatura Authenticode: $Path"
+            }
+            if ($env:IS_RELEASE -eq 'true' -and $sig.Status -ne 'Valid') {
+              throw "Assinatura inválida em release ($($sig.Status)): $Path ($($sig.StatusMessage))"
+            }
+          }
+
+          Get-ChildItem dist\*.exe, dist\*.msi | ForEach-Object { Assert-Signed $_.FullName }
+
+          $verifyZip = Join-Path $env:RUNNER_TEMP 'verify-signed-zip'
+          New-Item -ItemType Directory -Force $verifyZip | Out-Null
+          Expand-Archive -Path (Get-ChildItem dist\*.zip).FullName -DestinationPath $verifyZip -Force
+          Get-ChildItem $verifyZip -Filter *.exe -Recurse | ForEach-Object { Assert-Signed $_.FullName }
+          Remove-Item $verifyZip -Recurse -Force
       - name: conferir o .msi (instalar e desinstalar)
         shell: pwsh
+        env:
+          SIGNPATH_ENABLED: ${{ steps.signpath.outputs.enabled }}
+          IS_RELEASE: ${{ steps.signpath.outputs.is_release }}
         run: |
           $msi = (Get-ChildItem dist\*.msi).FullName
           $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /l*v install.log" -Wait -PassThru
           if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 50; exit $p.ExitCode }
           & "$env:ProgramFiles\DriverCalango\calango.exe" --version
+          if ($env:SIGNPATH_ENABLED -eq 'true') {
+            foreach ($bin in @('calango.exe', 'calango-gui.exe')) {
+              $binPath = Join-Path "$env:ProgramFiles\DriverCalango" $bin
+              $sig = Get-AuthenticodeSignature -FilePath $binPath
+              Write-Output "$binPath -> Status=$($sig.Status) Subject=$($sig.SignerCertificate.Subject)"
+              if ($null -eq $sig.SignerCertificate) {
+                throw "Binário instalado pelo MSI sem assinatura Authenticode: $binPath"
+              }
+              if ($env:IS_RELEASE -eq 'true' -and $sig.Status -ne 'Valid') {
+                throw "Assinatura inválida no binário instalado ($($sig.Status)): $binPath"
+              }
+            }
+          }
           $p = Start-Process msiexec.exe -ArgumentList "/x `"$msi`" /qn" -Wait -PassThru
           exit $p.ExitCode
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

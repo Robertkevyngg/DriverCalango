@@ -17,6 +17,8 @@ Os pacotes contêm os dois programas: `calango` (linha de comando) e `calango-gu
 
 ## Configurar a assinatura (uma vez)
 
+### 1. Autoatualização (minisign)
+
 A autoatualização **só instala** uma versão cuja lista `SHA256SUMS` esteja assinada pela chave
 cuja parte pública está embutida no binário. Sem chave configurada, os builds apenas avisam que
 há versão nova e mostram o link.
@@ -35,6 +37,52 @@ há versão nova e mostram o link.
    pode publicar atualizações que os DriverCalango instalados aceitam.
 
 Trocar a chave exige publicar uma versão assinada pela chave antiga que já embuta a nova.
+
+### 2. Binários Windows (SignPath Foundation / Authenticode)
+
+No Windows 11, executáveis sem assinatura digital Authenticode confiável são bloqueados pelo
+**Controle Inteligente de Aplicativos (Smart App Control)** e exibem alerta do **SmartScreen**.
+O workflow [release.yml](../.github/workflows/release.yml) integra o
+[SignPath.io](https://signpath.io/) para assinar em uma única solicitação o `.exe` avulso, os
+`.exe` dentro do `.zip` e o instalador `.msi` (incluindo os binários embutidos via *deep signing*).
+
+1. Solicite uma conta gratuita open-source na [SignPath Foundation](https://signpath.org/)
+   informando este repositório e a política de assinatura abaixo.
+2. No painel do SignPath:
+   - instale o **SignPath GitHub App** no repositório;
+   - crie o projeto (slug padrão: `drivercalango`);
+   - crie a *Artifact Configuration* `windows-release` importando
+     [`packaging/windows/signpath-artifact-configuration.xml`](../packaging/windows/signpath-artifact-configuration.xml);
+   - configure as políticas `release-signing` (para tags `v*`) e, opcionalmente, `test-signing`
+     (para builds de teste em branches).
+3. No GitHub: **Settings → Secrets and variables → Actions**
+   - aba *Secrets*: `SIGNPATH_API_TOKEN` = token de API do usuário CI no SignPath;
+   - aba *Variables*: `SIGNPATH_ORGANIZATION_ID` = ID da sua organização no SignPath;
+   - aba *Variables* (opcionais, só se mudar os slugs padrão):
+     `SIGNPATH_PROJECT_SLUG` (`drivercalango`),
+     `SIGNPATH_ARTIFACT_CONFIG_SLUG` (`windows-release`),
+     `SIGNPATH_RELEASE_POLICY_SLUG` (`release-signing`),
+     `SIGNPATH_TEST_POLICY_SLUG` (`test-signing`).
+
+Sem `SIGNPATH_API_TOKEN` / `SIGNPATH_ORGANIZATION_ID`, o workflow continua funcionando e apenas
+emite um aviso indicando que os binários Windows foram gerados sem assinatura Authenticode.
+
+## Política de assinatura de código (Code Signing Policy)
+
+Free code signing provided by [SignPath.io](https://signpath.io/), certificate by
+[SignPath Foundation](https://signpath.org/).
+
+- **Papéis da equipe:**
+  - *Committers / Reviewers / Approvers:* mantenedores do repositório
+    [`Robertkevyngg/DriverCalango`](https://github.com/Robertkevyngg/DriverCalango)
+    ([`@Robertkevyngg`](https://github.com/Robertkevyngg)).
+- **Proveniência dos builds:** todos os binários assinados são compilados exclusivamente em
+  runners hospedados pelo GitHub (`windows-latest`) a partir do código-fonte público deste
+  repositório via `.github/workflows/release.yml`.
+- **Privacidade:** o DriverCalango não coleta telemetria, dados pessoais nem métricas de uso;
+  a única comunicação de rede feita pelo próprio app é a consulta/download de atualizações em
+  `github.com` (`calango-updater`) e, quando acionado pelo usuário, os canais oficiais do
+  sistema operacional.
 
 ## Publicar uma versão
 
