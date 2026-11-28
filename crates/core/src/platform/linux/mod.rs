@@ -398,6 +398,7 @@ impl PlatformBackend for LinuxBackend {
     async fn probe(&self, _ctx: &OpContext) -> Result<ProbeOutcome> {
         let mut capabilities = self.capabilities();
         capabilities.secure_boot = system::detect_secure_boot(&*self.fs);
+        capabilities.reboot_required = system::detect_reboot_required(&*self.fs);
         let (system, warnings) = system::read_system(&*self.fs, &capabilities);
         Ok(ProbeOutcome {
             system,
@@ -409,6 +410,7 @@ impl PlatformBackend for LinuxBackend {
     async fn scan(&self, options: &ScanOptions, ctx: &OpContext) -> Result<ScanOutcome> {
         let mut capabilities = self.capabilities();
         capabilities.secure_boot = system::detect_secure_boot(&*self.fs);
+        capabilities.reboot_required = system::detect_reboot_required(&*self.fs);
         let (system, mut warnings) = system::read_system(&*self.fs, &capabilities);
         let mut inventory = Inventory::default();
 

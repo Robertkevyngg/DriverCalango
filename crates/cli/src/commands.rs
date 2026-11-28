@@ -10,8 +10,9 @@ use anyhow::{Context as _, Result};
 use serde_json::json;
 
 use calango_core::audit::{AuditSink, JsonlAuditSink};
-use calango_core::backup::{BackupId, BackupStore, FsBackupStore, export_kit};
+use calango_core::backup::{BackupId, BackupStore, FsBackupStore, export_kit, verify_kit};
 use calango_core::config::UserConfig;
+use calango_core::diagnostics;
 use calango_core::diff::diff_scans;
 use calango_core::engine::{
     Engine, EngineConfig, PlanPreview, Selection, SelectionOutcome, UpdateOutcome, UpdatePlan,
@@ -33,7 +34,8 @@ use calango_core::validate::{BackupSlotName, OemInf};
 
 use crate::args::{
     ApplyArgs, BackupArgs, BackupsArgs, CleanupArgs, DiffArgs, HistoryArgs, IgnoreArgs,
-    RollbackArgs, ScanArgs, ScheduleArgs, ScheduleCommand, SourceArgs, UpdateArgs, UpdatesArgs,
+    RestoreKitArgs, RollbackArgs, ScanArgs, ScheduleArgs, ScheduleCommand, SourceArgs, UpdateArgs,
+    UpdatesArgs,
 };
 use crate::render;
 
@@ -281,6 +283,18 @@ impl Session {
             .await
             .context("falha no scan")?;
         self.save_report(&report);
+        if let Some(html_path) = &args.html {
+            if let Some(parent) = html_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                calango_core::fsutil::create_dir_checked(parent, false)?;
+            }
+            let html = diagnostics::render_html_report(&report, None);
+            calango_core::fsutil::write_nofollow(html_path, html.as_bytes())?;
+            if !self.json && !self.quiet {
+                eprintln!("Relatório HTML gravado em {}", html_path.display());
+            }
+        }
         if self.json {
             Self::print_json(&report)?;
         } else {
@@ -1142,6 +1156,103 @@ impl Session {
         self.run_elevated(&engine, &report, &preview, &args.apply)
             .await
     }
+
+    pub async fn restore_kit(&self, args: &RestoreKitArgs) -> Result<Outcome> {
+        let kit = verify_kit(&args.kit_dir).with_context(|| {
+            format!(
+                "o Kit de Formatação em {} não passou na conferência de integridade SHA-256",
+                args.kit_dir.display()
+            )
+        })?;
+        if !self.json {
+            println!(
+                "✔ Kit verificado: backup {} ({} arquivo(s), {} driver(s) exportado(s)).",
+                kit.manifest.id, kit.verified_files, kit.exported_drivers
+            );
+        }
+
+        let Some(drivers_dir) = kit.drivers_dir.clone() else {
+            if self.json {
+                Self::print_json(&json!({
+                    "verified": true,
+                    "kit": kit,
+                    "restored": false,
+                    "note": "Kit não contém subpasta drivers/ (snapshot de lista de pacotes/firmware).",
+                }))?;
+            } else {
+                println!(
+                    "Este kit registra {} item(ns) de snapshot (sem subpasta `drivers/` para Windows):",
+                    kit.manifest.entries.len()
+                );
+                for entry in &kit.manifest.entries {
+                    println!("  • {}", entry.summary());
+                }
+                println!(
+                    "Consulte {} para a lista completa de versões.",
+                    kit.root.join("HARDWARE-REPORT.md").display()
+                );
+            }
+            return Ok(Outcome::Success);
+        };
+
+        if calango_core::model::Platform::current() != Some(calango_core::model::Platform::Windows)
+        {
+            if self.json {
+                Self::print_json(&json!({
+                    "verified": true,
+                    "kit": kit,
+                    "restored": false,
+                    "note": "Instalação de drivers .inf do Kit de Formatação é suportada no Windows.",
+                }))?;
+            } else {
+                println!(
+                    "Integridade OK! A restauração automática dos {} driver(s) em {} deve ser executada no Windows.",
+                    kit.exported_drivers,
+                    drivers_dir.display()
+                );
+            }
+            return Ok(Outcome::Success);
+        }
+
+        let sources = SourceArgs {
+            sources: vec![crate::args::SourceArg::LocalInf],
+            drivers_only: true,
+            apps_only: false,
+            windows_update_direct: false,
+            no_unknown_apps: true,
+            inf_dir: Some(drivers_dir),
+            vendor_tools: false,
+        };
+        let engine = self.engine_full(EngineBuildOpts {
+            sources: Some(&sources),
+            allow_without_restore_point: args.allow_without_restore_point,
+            ..EngineBuildOpts::default()
+        })?;
+        let report = self.scan_for_plan(&engine).await?;
+        let search = engine
+            .find_updates(&report, &[SourceKind::LocalInfRepository], &self.ctx)
+            .await;
+        if search.candidates.is_empty() {
+            if self.json {
+                Self::print_json(&json!({
+                    "verified": true,
+                    "kit": kit,
+                    "candidates": [],
+                }))?;
+            } else {
+                println!(
+                    "Nenhum driver do kit precisa ser instalado (todos já estão atualizados ou sem hardware correspondente nesta máquina)."
+                );
+            }
+            return Ok(Outcome::Success);
+        }
+        let plan = engine.plan_update(&report, &search.candidates)?;
+        let preview = engine.preview_update(&plan, &self.ctx).await?;
+        let (exit, _) = self
+            .run_update_with_backup(&engine, &report, &plan, &preview, None, &args.apply)
+            .await?;
+        Ok(exit)
+    }
 }
 
 impl Session {
@@ -1170,6 +1281,7 @@ impl Session {
                 "current": current,
                 "latest": release.version.to_string(),
                 "page": release.page,
+                "notes": release.notes,
                 "can_install": installable.is_ok(),
                 "cannot_install_reason": installable.as_ref().err().map(ToString::to_string),
             }))?;
@@ -1181,6 +1293,9 @@ impl Session {
                 release.version
             );
             println!("Notas e downloads: {}", release.page);
+            if let Some(notes) = &release.notes {
+                println!("\n--- Notas da versão ---\n{notes}\n-----------------------");
+            }
         }
         if args.check {
             return Ok(Outcome::Success);

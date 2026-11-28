@@ -6,7 +6,7 @@ members = ["crates/core", "crates/cli", "crates/gui", "crates/updater"]
 default-members = ["crates/core", "crates/cli", "crates/updater"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 # Piso imposto pelo eframe/egui 0.37 (core e cli sozinhos aceitariam 1.89).
 rust-version = "1.95"
@@ -53,6 +53,7 @@ zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
 
 # --- CLI -----------------------------------------------------------------------
 clap = { version = "4.6.10", features = ["derive", "wrap_help", "env"] }
+clap_complete = "4.6"
 comfy-table = "8.0.1"
 
 # --- GUI -----------------------------------------------------------------------

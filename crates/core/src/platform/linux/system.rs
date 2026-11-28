@@ -175,6 +175,14 @@ pub(super) fn detect_secure_boot(fs: &dyn HostFs) -> Option<bool> {
     }
 }
 
+/// Detecta sinalização padrão de reinício pendente no Linux (Debian/Ubuntu/derivadas).
+pub(super) fn detect_reboot_required(fs: &dyn HostFs) -> Option<bool> {
+    let pending = ["/var/run/reboot-required", "/run/reboot-required"]
+        .iter()
+        .any(|p| fs.read_bytes(Path::new(p)).is_ok());
+    Some(pending)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

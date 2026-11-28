@@ -3,16 +3,17 @@
 //! instruções de restauração pós-formatação.
 
 use std::fmt::Write as _;
-use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use super::{BackupContent, BackupId, BackupManifest, BackupStore, MANIFEST_FILE};
-use crate::error::Result;
+use crate::error::{CoreError, Result};
 use crate::fsutil::{self, io_error};
 use crate::model::{Platform, ScanReport};
+
+const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Resumo da exportação concluída.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +23,37 @@ pub struct ExportSummary {
     pub files_copied: usize,
     pub total_bytes: u64,
     pub exported_drivers: usize,
+}
+
+/// Kit de Formatação conferido em disco: todos os arquivos listados no manifesto existem,
+/// não são links/junções e batem com o SHA-256 gravado.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VerifiedKit {
+    pub root: PathBuf,
+    pub manifest: BackupManifest,
+    /// Subpasta `drivers/` pronta para restaurar no Windows (quando presente no kit).
+    pub drivers_dir: Option<PathBuf>,
+    pub verified_files: usize,
+    pub total_bytes: u64,
+    pub exported_drivers: usize,
+}
+
+fn ensure_safe_relative(rel: &Path) -> Result<()> {
+    if rel.as_os_str().is_empty() || rel.is_absolute() {
+        return Err(CoreError::Policy(format!(
+            "caminho inválido no manifesto do kit: {}",
+            rel.display()
+        )));
+    }
+    for comp in rel.components() {
+        if !matches!(comp, Component::Normal(_)) {
+            return Err(CoreError::Policy(format!(
+                "caminho fora da pasta do kit recusado: {}",
+                rel.display()
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Verifica a integridade de `id` e copia todos os arquivos do backup + relatório de hardware
@@ -47,39 +79,98 @@ pub fn export_kit(
             exported_drivers += 1;
         }
         for file in &entry.files {
+            ensure_safe_relative(&file.path)?;
             let src = src_dir.join(&file.path);
             let dst = dest.join(&file.path);
             if let Some(parent) = dst.parent() {
                 fsutil::create_dir_checked(parent, false)?;
             }
             let mut input = fsutil::open_nofollow(&src)?;
-            let mut output = fs::File::create(&dst).map_err(io_error(&dst))?;
+            let mut output = fsutil::create_file_nofollow(&dst)?;
             let copied = io::copy(&mut input, &mut output).map_err(io_error(&dst))?;
             files_copied += 1;
             total_bytes = total_bytes.saturating_add(copied);
         }
     }
 
-    let manifest_json =
-        serde_json::to_vec_pretty(manifest).map_err(|source| crate::error::CoreError::Json {
-            context: "manifesto do backup".into(),
-            source,
-        })?;
+    let manifest_json = serde_json::to_vec_pretty(manifest).map_err(|source| CoreError::Json {
+        context: "manifesto do backup".into(),
+        source,
+    })?;
     let manifest_dst = dest.join(MANIFEST_FILE);
-    fs::write(&manifest_dst, manifest_json).map_err(io_error(&manifest_dst))?;
+    fsutil::write_nofollow(&manifest_dst, &manifest_json)?;
 
     let report_path = dest.join("HARDWARE-REPORT.md");
-    fs::write(&report_path, render_hardware_report(manifest, report))
-        .map_err(io_error(&report_path))?;
+    fsutil::write_nofollow(
+        &report_path,
+        render_hardware_report(manifest, report).as_bytes(),
+    )?;
 
     let readme_path = dest.join("LEIA-ME-RESTAURAR.txt");
-    fs::write(&readme_path, render_restore_guide(manifest, dest))
-        .map_err(io_error(&readme_path))?;
+    fsutil::write_nofollow(
+        &readme_path,
+        render_restore_guide(manifest, dest).as_bytes(),
+    )?;
 
     Ok(ExportSummary {
         backup_id: id.clone(),
         destination: dest.to_path_buf(),
         files_copied,
+        total_bytes,
+        exported_drivers,
+    })
+}
+
+/// Valida um Kit de Formatação exportado (`manifest.json` + SHA-256 de cada arquivo,
+/// recusando symlinks e path traversal) antes de restaurar drivers.
+pub fn verify_kit(kit_dir: &Path) -> Result<VerifiedKit> {
+    if !kit_dir.is_dir() {
+        return Err(CoreError::Policy(format!(
+            "pasta do kit não encontrada: {}",
+            kit_dir.display()
+        )));
+    }
+    fsutil::ensure_no_links(kit_dir)?;
+
+    let manifest_path = kit_dir.join(MANIFEST_FILE);
+    let raw = fsutil::read_limited(&manifest_path, MAX_MANIFEST_BYTES)?;
+    let manifest: BackupManifest =
+        serde_json::from_slice(&raw).map_err(|source| CoreError::Json {
+            context: format!("manifesto do kit em {}", manifest_path.display()),
+            source,
+        })?;
+
+    let mut verified_files = 0usize;
+    let mut total_bytes = 0u64;
+    let mut exported_drivers = 0usize;
+
+    for entry in &manifest.entries {
+        if matches!(entry.content, BackupContent::ExportedDriver { .. }) {
+            exported_drivers += 1;
+        }
+        for file in &entry.files {
+            ensure_safe_relative(&file.path)?;
+            let path = kit_dir.join(&file.path);
+            let (digest, size) = fsutil::sha256_file(&path)?;
+            if digest != file.sha256 || size != file.size {
+                return Err(CoreError::Policy(format!(
+                    "arquivo do kit alterado ou corrompido: {} (SHA-256 não confere com manifest.json)",
+                    file.path.display()
+                )));
+            }
+            verified_files += 1;
+            total_bytes = total_bytes.saturating_add(size);
+        }
+    }
+
+    let candidate_drivers = kit_dir.join("drivers");
+    let drivers_dir = candidate_drivers.is_dir().then_some(candidate_drivers);
+
+    Ok(VerifiedKit {
+        root: kit_dir.to_path_buf(),
+        manifest,
+        drivers_dir,
+        verified_files,
         total_bytes,
         exported_drivers,
     })
@@ -175,6 +266,7 @@ fn render_restore_guide(manifest: &BackupManifest, dest: &Path) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::str::FromStr;
 
     use super::*;
@@ -234,5 +326,17 @@ mod tests {
         assert!(out_dir.join("manifest.json").is_file());
         assert!(out_dir.join("HARDWARE-REPORT.md").is_file());
         assert!(out_dir.join("LEIA-ME-RESTAURAR.txt").is_file());
+
+        let kit = verify_kit(&out_dir).unwrap();
+        assert_eq!(kit.verified_files, 1);
+        assert_eq!(kit.exported_drivers, 1);
+        assert_eq!(
+            kit.drivers_dir.as_deref(),
+            Some(out_dir.join("drivers").as_path())
+        );
+
+        // Adulterar qualquer byte deve falhar na conferência SHA-256.
+        std::fs::write(out_dir.join("drivers/oem42.inf/net.inf"), b"tampered").unwrap();
+        assert!(verify_kit(&out_dir).is_err());
     }
 }

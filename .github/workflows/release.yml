@@ -105,6 +105,25 @@ jobs:
           else
             cargo deb -p calango-cli --no-build --output "dist/drivercalango_${VERSION}_${DEB_ARCH}.deb"
             cargo generate-rpm -p crates/cli --output "dist/drivercalango-$VERSION-1.${RPM_ARCH}.rpm"
+            # AppImage portável (x86_64): clique duplo em qualquer distro Linux.
+            mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/icons/hicolor/scalable/apps
+            cp "$bin_dir/calango" "$bin_dir/calango-gui" AppDir/usr/bin/
+            cp packaging/linux/drivercalango.desktop AppDir/drivercalango.desktop
+            cp packaging/linux/drivercalango.desktop AppDir/usr/share/applications/drivercalango.desktop
+            cp packaging/linux/drivercalango.svg AppDir/drivercalango.svg
+            cp packaging/linux/drivercalango.svg AppDir/usr/share/icons/hicolor/scalable/apps/drivercalango.svg
+            cat > AppDir/AppRun <<'EOF'
+#!/bin/sh
+HERE="$(dirname "$(readlink -f "$0")")"
+export PATH="$HERE/usr/bin:$PATH"
+exec "$HERE/usr/bin/calango-gui" "$@"
+EOF
+            chmod +x AppDir/AppRun
+            curl -fsSL -o /tmp/appimagetool \
+              "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+            chmod +x /tmp/appimagetool
+            ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool AppDir \
+              "dist/drivercalango-${VERSION}-x86_64.AppImage"
           fi
           ls -la dist
           dpkg-deb --info dist/*.deb
@@ -343,6 +362,7 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: dist-*
@@ -352,6 +372,18 @@ jobs:
         working-directory: dist
         run: |
           sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+      - name: gerar manifestos (winget, Scoop, AUR) com SHA-256 reais
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+            VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          python3 scripts/update-manifests.py --version "$VERSION" --sums dist/SHA256SUMS
+          tar -czf "dist/drivercalango-${VERSION}-package-manifests.tar.gz" \
+            packaging/winget packaging/scoop packaging/aur
+          cd dist
+          sha256sum $(ls -1 | grep -v '^SHA256SUMS') > SHA256SUMS
           cat SHA256SUMS
       - name: assinar (minisign)
         working-directory: dist

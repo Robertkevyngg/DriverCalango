@@ -49,3 +49,8 @@ $script:Data.power = Invoke-Section 'Win32_Battery' {
         batteryPercent = $pct
     }
 }
+$script:Data.rebootRequired = Invoke-Section 'RebootPending' {
+    $cbs = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
+    $wu  = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+    [bool]($cbs -or $wu)
+}

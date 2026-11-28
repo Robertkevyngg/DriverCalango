@@ -188,6 +188,46 @@ pub fn scan(report: &ScanReport) {
         }
         println!("{packages}");
     }
+    if report.capabilities.reboot_required == Some(true) {
+        println!();
+        println!(
+            "⚠ Reinício pendente detectado: reinicie o computador para concluir atualizações anteriores."
+        );
+    }
+    let error_hints: Vec<(String, u32, &str)> = report
+        .inventory
+        .devices
+        .iter()
+        .filter_map(|d| match d.status {
+            DeviceStatus::Error { code } => {
+                calango_core::diagnostics::windows_error_explanation(code, true)
+                    .map(|hint| (d.name.clone(), code, hint))
+            }
+            _ => None,
+        })
+        .collect();
+    if !error_hints.is_empty() {
+        println!();
+        println!("Diagnóstico de erros:");
+        for (name, code, hint) in error_hints {
+            println!("  • {name} (ERRO {code}): {hint}");
+        }
+    }
+    let old_drivers = calango_core::diagnostics::find_old_drivers(
+        report,
+        calango_core::diagnostics::current_utc_date(),
+        2,
+    );
+    if !old_drivers.is_empty() {
+        println!();
+        println!("Drivers antigos (> 2 anos):");
+        for old in old_drivers {
+            println!(
+                "  • {} ({}) — {} ({} anos)",
+                old.device_name, old.driver_name, old.date, old.age_years
+            );
+        }
+    }
     warnings(&report.warnings);
 }
 
@@ -615,6 +655,11 @@ pub fn doctor(system: &SystemInfo, capabilities: &Capabilities, warnings_list: &
             distro
                 .package_manager
                 .map_or_else(|| "não identificado".into(), |m| m.to_string())
+        );
+    }
+    if capabilities.reboot_required == Some(true) {
+        println!(
+            "Reinício pendente: SIM (reinicie antes de instalar drivers críticos ou firmware)"
         );
     }
     if let Some(enabled) = capabilities.system_restore_enabled {

@@ -39,6 +39,10 @@ const MAX_PACKAGE: u64 = 512 * 1024 * 1024;
 pub enum UpdateError {
     #[error("falha de rede: {0}")]
     Network(String),
+    #[error(
+        "nenhuma release pública encontrada no GitHub (se o repositório for privado, defina a variável CALANGO_GITHUB_TOKEN)"
+    )]
+    NotFound,
     #[error("resposta inesperada do GitHub: {0}")]
     Parse(String),
     #[error(
@@ -63,6 +67,8 @@ type Result<T, E = UpdateError> = std::result::Result<T, E>;
 pub struct Asset {
     pub name: String,
     pub url: String,
+    /// URL da API do GitHub (`https://api.github.com/.../assets/<id>`) usada com `CALANGO_GITHUB_TOKEN` em repos privados.
+    pub api_url: Option<String>,
     pub size: u64,
 }
 
@@ -72,6 +78,8 @@ pub struct Release {
     pub tag: String,
     /// Página da release (para baixar manualmente).
     pub page: String,
+    /// Notas da versão (changelog da release no GitHub), quando presentes.
+    pub notes: Option<String>,
     pub assets: Vec<Asset>,
 }
 
@@ -167,6 +175,8 @@ struct GithubRelease {
     tag_name: String,
     html_url: String,
     #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
     draft: bool,
     #[serde(default)]
     prerelease: bool,
@@ -178,6 +188,8 @@ struct GithubRelease {
 struct GithubAsset {
     name: String,
     browser_download_url: String,
+    #[serde(default)]
+    url: Option<String>,
     #[serde(default)]
     size: u64,
 }
@@ -194,10 +206,16 @@ fn parse_release(json: &str, current: &semver::Version) -> Result<Option<Release
     if &version <= current {
         return Ok(None);
     }
+    let notes = release
+        .body
+        .map(|b| b.trim().to_owned())
+        .filter(|b| !b.is_empty())
+        .map(|b| b.chars().take(16_384).collect());
     Ok(Some(Release {
         version,
         tag: release.tag_name,
         page: release.html_url,
+        notes,
         assets: release
             .assets
             .into_iter()
@@ -205,6 +223,7 @@ fn parse_release(json: &str, current: &semver::Version) -> Result<Option<Release
             .map(|a| Asset {
                 name: a.name,
                 url: a.browser_download_url,
+                api_url: a.url.filter(|u| u.starts_with("https://api.github.com/")),
                 size: a.size,
             })
             .collect(),
@@ -256,6 +275,8 @@ pub struct Updater {
     current: semver::Version,
     agent: ureq::Agent,
     installation: Installation,
+    /// Token opcional (`CALANGO_GITHUB_TOKEN`) para consultar/baixar de repositórios privados.
+    token: Option<String>,
 }
 
 impl fmt::Debug for Updater {
@@ -263,6 +284,7 @@ impl fmt::Debug for Updater {
         f.debug_struct("Updater")
             .field("current", &self.current)
             .field("installation", &self.installation)
+            .field("has_token", &self.token.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -281,10 +303,15 @@ impl Updater {
             .http_status_as_error(false)
             .build()
             .into();
+        let token = std::env::var("CALANGO_GITHUB_TOKEN")
+            .ok()
+            .map(|t| t.trim().to_owned())
+            .filter(|t| !t.is_empty());
         Ok(Self {
             current,
             agent,
             installation: Installation::detect()?,
+            token,
         })
     }
 
@@ -307,17 +334,25 @@ impl Updater {
         Ok(())
     }
 
-    fn get(&self, url: &str, limit: u64) -> Result<Vec<u8>> {
-        let mut response = self
-            .agent
-            .get(url)
-            .header("Accept", "application/vnd.github+json")
+    fn fetch_asset(&self, asset: &Asset, limit: u64) -> Result<Vec<u8>> {
+        let (url, accept) = match (&self.token, &asset.api_url) {
+            (Some(_), Some(api)) => (api.as_str(), "application/octet-stream"),
+            _ => (asset.url.as_str(), "application/octet-stream"),
+        };
+        let mut req = self.agent.get(url).header("Accept", accept);
+        if let Some(tok) = &self.token
+            && url.starts_with("https://api.github.com/")
+        {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let mut response = req
             .call()
             .map_err(|e| UpdateError::Network(e.to_string()))?;
         let status = response.status();
         if !status.is_success() {
             return Err(UpdateError::Network(format!(
-                "{url}: HTTP {}",
+                "{}: HTTP {}",
+                asset.name,
                 status.as_u16()
             )));
         }
@@ -331,14 +366,24 @@ impl Updater {
 
     /// Release mais nova que a atual, se houver.
     pub fn check(&self) -> Result<Option<Release>> {
-        let mut response = self
+        let mut req = self
             .agent
             .get(LATEST_URL)
-            .header("Accept", "application/vnd.github+json")
+            .header("Accept", "application/vnd.github+json");
+        if let Some(tok) = &self.token {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let mut response = req
             .call()
-            .map_err(|e| UpdateError::Network(e.to_string()))?;
+            .map_err(|e| UpdateError::Network(format!("sem conexão com o GitHub ({e})")))?;
         match response.status().as_u16() {
-            404 => return Ok(None), // nenhuma release publicada ainda
+            404 => return Err(UpdateError::NotFound),
+            401 | 403 => {
+                return Err(UpdateError::Network(format!(
+                    "acesso negado ou limite da API do GitHub atingido (HTTP {}); tente novamente mais tarde ou defina CALANGO_GITHUB_TOKEN",
+                    response.status().as_u16()
+                )));
+            }
             200 => {}
             code => {
                 return Err(UpdateError::Network(format!(
@@ -371,8 +416,8 @@ impl Updater {
         let name = asset_name(&release.version, &self.installation)
             .ok_or_else(|| UpdateError::MissingAsset("pacote para esta plataforma".into()))?;
 
-        let sums = self.get(&Self::asset(release, SUMS)?.url, MAX_SMALL)?;
-        let signature = self.get(&Self::asset(release, SUMS_SIGNATURE)?.url, MAX_SMALL)?;
+        let sums = self.fetch_asset(Self::asset(release, SUMS)?, MAX_SMALL)?;
+        let signature = self.fetch_asset(Self::asset(release, SUMS_SIGNATURE)?, MAX_SMALL)?;
         verify_sums(
             public_key,
             &sums,
@@ -428,9 +473,20 @@ impl Updater {
         expected: &str,
         progress: &dyn Fn(u64, u64),
     ) -> Result<()> {
-        let response = self
+        let url = match (&self.token, &asset.api_url) {
+            (Some(_), Some(api)) => api.as_str(),
+            _ => asset.url.as_str(),
+        };
+        let mut req = self
             .agent
-            .get(&asset.url)
+            .get(url)
+            .header("Accept", "application/octet-stream");
+        if let Some(tok) = &self.token
+            && url.starts_with("https://api.github.com/")
+        {
+            req = req.header("Authorization", &format!("Bearer {tok}"));
+        }
+        let response = req
             .call()
             .map_err(|e| UpdateError::Network(e.to_string()))?;
         if !response.status().is_success() {
@@ -601,9 +657,9 @@ mod tests {
 
     fn release_json(tag: &str) -> String {
         format!(
-            r#"{{"tag_name":"{tag}","html_url":"https://github.com/{REPOSITORY}/releases/tag/{tag}","draft":false,"prerelease":false,
-"assets":[{{"name":"SHA256SUMS","browser_download_url":"https://github.com/x/SHA256SUMS","size":10}},
-{{"name":"evil","browser_download_url":"http://insecure/evil","size":1}}]}}"#
+            r###"{{"tag_name":"{tag}","html_url":"https://github.com/{REPOSITORY}/releases/tag/{tag}","body":"## Novidades\n- Item A\n","draft":false,"prerelease":false,
+"assets":[{{"name":"SHA256SUMS","url":"https://api.github.com/repos/x/y/releases/assets/1","browser_download_url":"https://github.com/x/SHA256SUMS","size":10}},
+{{"name":"evil","browser_download_url":"http://insecure/evil","size":1}}]}}"###
         )
     }
 
@@ -624,7 +680,12 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(newer.version, semver::Version::parse("0.10.0").unwrap());
+        assert_eq!(newer.notes.as_deref(), Some("## Novidades\n- Item A"));
         assert_eq!(newer.assets.len(), 1, "links sem https são ignorados");
+        assert_eq!(
+            newer.assets[0].api_url.as_deref(),
+            Some("https://api.github.com/repos/x/y/releases/assets/1")
+        );
         let pre = release_json("v9.0.0").replace(r#""prerelease":false"#, r#""prerelease":true"#);
         assert!(parse_release(&pre, &current).unwrap().is_none());
     }

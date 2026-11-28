@@ -16,6 +16,7 @@ path = "src/main.rs"
 calango-core.workspace = true
 calango-updater.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 comfy-table.workspace = true
 anyhow.workspace = true
 serde.workspace = true

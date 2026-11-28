@@ -65,6 +65,10 @@ pub enum Command {
     Schedule(ScheduleArgs),
     /// Windows: limpa pacotes de driver antigos/órfãos do Driver Store (com backup obrigatório).
     Cleanup(CleanupArgs),
+    /// Valida (SHA-256) e restaura um Kit de Formatação exportado para pasta/pendrive.
+    RestoreKit(RestoreKitArgs),
+    /// Gera script de autocompletar para bash, zsh, fish, powershell ou elvish.
+    Completions(CompletionsArgs),
     /// Ferramentas disponíveis, privilégios e pastas usadas.
     Doctor(DoctorArgs),
     /// Procura uma versão nova do DriverCalango e a instala (assinatura conferida).
@@ -85,6 +89,9 @@ pub struct ScanArgs {
     /// Windows: incluir dispositivos de software (volumes, pontos de áudio…).
     #[arg(long)]
     pub all_devices: bool,
+    /// Exporta também um relatório HTML autocontido neste caminho.
+    #[arg(long, value_name = "ARQUIVO")]
+    pub html: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -433,6 +440,27 @@ pub struct RollbackArgs {
 }
 
 #[derive(Debug, Args)]
+pub struct RestoreKitArgs {
+    /// Pasta do Kit de Formatação exportado (`manifest.json` + `drivers/`).
+    #[arg(value_name = "PASTA")]
+    pub kit_dir: PathBuf,
+
+    #[command(flatten)]
+    pub apply: ApplyArgs,
+
+    /// Windows: seguir mesmo sem ponto de restauração novo.
+    #[arg(long)]
+    pub allow_without_restore_point: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct CompletionsArgs {
+    /// Shell alvo para gerar o script de autocompletar.
+    #[arg(value_enum)]
+    pub shell: clap_complete::Shell,
+}
+
+#[derive(Debug, Args)]
 pub struct DoctorArgs {
     /// Grava nesta pasta (nova) a saída de cada comando de leitura — scan e busca de
     /// atualizações — para anexar a um relato de problema. MachineGuid e números de série
@@ -528,5 +556,8 @@ mod tests {
             ])
             .is_ok()
         );
+        assert!(Cli::try_parse_from(["calango", "restore-kit", "/tmp/kit", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["calango", "completions", "bash"]).is_ok());
+        assert!(Cli::try_parse_from(["calango", "scan", "--html", "/tmp/report.html"]).is_ok());
     }
 }

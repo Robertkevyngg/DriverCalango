@@ -12,6 +12,7 @@ use egui_extras::{Column, TableBuilder};
 use tokio_util::sync::CancellationToken;
 
 use calango_core::backup::{BackupId, BackupSummary, RestorePointStatus};
+use calango_core::diagnostics;
 use calango_core::diff::ScanDiff;
 use calango_core::driver_lookup::{self, DriverLookup};
 use calango_core::engine::{ActionPreview, PlanPreview, UpdateOutcome, UpdateSearch};
@@ -180,6 +181,7 @@ pub struct App {
     log: Vec<String>,
     notice: Option<(bool, String, Instant)>,
     release: Option<calango_updater::Release>,
+    show_release_notes: bool,
     brand_icon: egui::TextureHandle,
 }
 
@@ -280,13 +282,22 @@ fn status_badge(
         DeviceStatus::Disabled => (tr(lang, "desativado", "disabled"), theme::TEXT_DIM),
         DeviceStatus::Error { code } => {
             let text = format!("{} {code}", tr(lang, "ERRO", "ERROR"));
-            theme::pill(
-                ui,
-                &text,
-                theme::HEAT_RED,
-                theme::HEAT_RED.gamma_multiply(0.18),
-                theme::HEAT_RED.gamma_multiply(0.75),
-            );
+            let resp = ui
+                .horizontal(|ui| {
+                    theme::pill(
+                        ui,
+                        &text,
+                        theme::HEAT_RED,
+                        theme::HEAT_RED.gamma_multiply(0.18),
+                        theme::HEAT_RED.gamma_multiply(0.75),
+                    );
+                })
+                .response;
+            if let Some(hint) =
+                diagnostics::windows_error_explanation(*code, lang == ResolvedLang::PtBr)
+            {
+                resp.on_hover_text(hint);
+            }
             return;
         }
         DeviceStatus::Unknown => ("?", theme::TEXT_MUTED),
@@ -484,6 +495,7 @@ impl App {
             log: Vec::new(),
             notice: None,
             release: None,
+            show_release_notes: false,
             brand_icon,
         };
         app.start("Lendo dispositivos e drivers…", tasks::scan);
@@ -556,6 +568,7 @@ impl App {
                 | Msg::History(_)
                 | Msg::Schedule(_)
                 | Msg::Diff(_)
+                | Msg::KitVerified(_)
         );
         if finished {
             self.busy = None;
@@ -663,6 +676,46 @@ impl App {
             }
             Msg::Diff(Ok(diff)) => self.diff_modal = Some(*diff),
             Msg::Diff(Err(err)) => self.set_notice(false, err),
+            Msg::KitVerified(Ok(None)) => {}
+            Msg::KitVerified(Ok(Some(kit))) => {
+                self.log.push(format!(
+                    "Kit de Formatação verificado (SHA-256 OK): {} ({} arquivo(s), {} driver(s))",
+                    kit.manifest.id, kit.verified_files, kit.exported_drivers
+                ));
+                if Platform::current() == Some(Platform::Windows)
+                    && let Some(drivers_dir) = &kit.drivers_dir
+                {
+                    self.settings.inf_dir = drivers_dir.to_string_lossy().into_owned();
+                    self.settings
+                        .save(self.user_paths.as_ref().map(|p| p.config.as_path()));
+                    self.set_notice(
+                        true,
+                        format!(
+                            "Kit verificado (SHA-256 OK): {} driver(s) pronto(s) em {}. Buscando correspondências WHQL…",
+                            kit.exported_drivers,
+                            drivers_dir.display()
+                        ),
+                    );
+                    self.start(
+                        "Analisando drivers do Kit de Formatação (WHQL)…",
+                        tasks::find_updates,
+                    );
+                } else {
+                    for entry in &kit.manifest.entries {
+                        self.log.push(format!("  • {}", entry.summary()));
+                    }
+                    self.set_notice(
+                        true,
+                        format!(
+                            "Kit verificado (SHA-256 OK): backup {} ({} arquivo(s), {} item(ns) íntegros — detalhes no Registro).",
+                            kit.manifest.id,
+                            kit.verified_files,
+                            kit.manifest.entries.len()
+                        ),
+                    );
+                }
+            }
+            Msg::KitVerified(Err(err)) => self.set_notice(false, err),
             Msg::SelfUpdateProgress(done, total) => {
                 self.self_update_progress = Some((done, total));
             }
@@ -762,6 +815,20 @@ impl App {
                             p.accent_secondary.gamma_multiply(0.45),
                         );
                     }
+                    if report.capabilities.reboot_required == Some(true) {
+                        let amber = if p.is_light {
+                            Color32::from_rgb(186, 108, 0)
+                        } else {
+                            theme::SUNSET_GOLD
+                        };
+                        theme::pill(
+                            ui,
+                            tr(lang, "⚠ REINÍCIO PENDENTE", "⚠ REBOOT REQUIRED"),
+                            amber,
+                            amber.gamma_multiply(0.16),
+                            amber.gamma_multiply(0.70),
+                        );
+                    }
                 } else {
                     ui.label(os_label);
                 }
@@ -841,6 +908,18 @@ impl App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.small_button(tr(lang, "Depois", "Later")).clicked() {
                                 self.release = None;
+                                self.show_release_notes = false;
+                            }
+                            if release.notes.is_some()
+                                && ui
+                                    .small_button(if self.show_release_notes {
+                                        tr(lang, "Ocultar notas", "Hide notes")
+                                    } else {
+                                        tr(lang, "Notas da versão", "Release notes")
+                                    })
+                                    .clicked()
+                            {
+                                self.show_release_notes = !self.show_release_notes;
                             }
                             if theme::gradient_button(
                                 ui,
@@ -851,6 +930,7 @@ impl App {
                             .clicked()
                             {
                                 self.release = None;
+                                self.show_release_notes = false;
                                 self.self_update_progress = Some((0, 0));
                                 self.log
                                     .push("— Instalando a versão nova do DriverCalango…".into());
@@ -860,6 +940,17 @@ impl App {
                             }
                         });
                     });
+                    if self.show_release_notes
+                        && let Some(notes) = &self.release.as_ref().and_then(|r| r.notes.as_ref())
+                    {
+                        ui.add_space(6.0);
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .max_height(130.0)
+                            .show(ui, |ui| {
+                                ui.label(RichText::new(*notes).small().color(p.text_muted));
+                            });
+                    }
                 });
         }
 
@@ -1023,6 +1114,13 @@ impl App {
         if report.capabilities.power.is_some_and(|p| !p.on_ac) {
             badges.push((tr(lang, "NA BATERIA", "ON BATTERY"), theme::SUNSET_GOLD));
         }
+        if report.capabilities.reboot_required == Some(true) {
+            badges.push((
+                tr(lang, "REINÍCIO PENDENTE", "REBOOT REQUIRED"),
+                theme::SUNSET_CORAL,
+            ));
+        }
+        let old_drivers = diagnostics::find_old_drivers(report, diagnostics::current_utc_date(), 2);
         let cta = (self.search.is_none() && self.busy.is_none()).then_some(tr(
             lang,
             "Buscar atualizações agora",
@@ -1033,6 +1131,7 @@ impl App {
         let mut jump_to_problems = false;
         let mut jump_tab: Option<Tab> = None;
         let mut export_report = false;
+        let mut export_html = false;
         let mut compare_prev = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
             if theme::paint_hero_banner(ui, mode, &headline, &subtitle, &badges, cta) {
@@ -1292,6 +1391,39 @@ impl App {
                                     },
                                 ));
                                 ui.end_row();
+                                if report.capabilities.reboot_required == Some(true) {
+                                    key(ui, tr(lang, "Reinício", "Reboot"));
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "Pendente — reinicie o computador para concluir atualizações anteriores",
+                                            "Pending — restart your computer to finish previous updates",
+                                        ))
+                                        .color(theme::SUNSET_CORAL),
+                                    );
+                                    ui.end_row();
+                                }
+                                if !old_drivers.is_empty() {
+                                    key(ui, tr(lang, "Drivers antigos (>2a)", "Old drivers (>2y)"));
+                                    let preview = old_drivers
+                                        .iter()
+                                        .take(2)
+                                        .map(|d| format!("{} ({}a)", d.driver_name, d.age_years))
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "{} ({preview})",
+                                            old_drivers.len()
+                                        ))
+                                        .color(if p.is_light {
+                                            Color32::from_rgb(186, 108, 0)
+                                        } else {
+                                            theme::SUNSET_GOLD
+                                        }),
+                                    );
+                                    ui.end_row();
+                                }
                             });
                     },
                     |ui| {
@@ -1331,6 +1463,12 @@ impl App {
                         .clicked()
                     {
                         export_report = true;
+                    }
+                    if ui
+                        .button(tr(lang, "Exportar HTML (.html)", "Export HTML (.html)"))
+                        .clicked()
+                    {
+                        export_html = true;
                     }
                     if ui
                         .button(tr(
@@ -1405,6 +1543,12 @@ impl App {
             let search = self.search.clone();
             self.tasks
                 .spawn_blocking(move || tasks::export_markdown_report(paths, report, search));
+        }
+        if export_html && let Some(report) = self.report.clone() {
+            let paths = self.user_paths.clone();
+            let search = self.search.clone();
+            self.tasks
+                .spawn_blocking(move || tasks::export_html_report(paths, report, search));
         }
         if compare_prev && let Some(report) = self.report.clone() {
             let paths = self.user_paths.clone();
@@ -2415,6 +2559,20 @@ impl App {
                     if theme::cyan_button(ui, tr(lang, "Recarregar", "Reload"), vice).clicked() {
                         self.tasks.spawn_blocking(tasks::list_backups);
                     }
+                    if theme::cyan_button(
+                        ui,
+                        tr(lang, "Restaurar Kit…", "Restore Kit…"),
+                        vice,
+                    )
+                    .on_hover_text(tr(
+                        lang,
+                        "Valida o SHA-256 de um Kit de Formatação exportado e restaura os drivers",
+                        "Verifies SHA-256 of an exported Formatting Kit and restores drivers",
+                    ))
+                    .clicked()
+                    {
+                        self.tasks.spawn_blocking(tasks::pick_and_verify_kit);
+                    }
                     let can_prune = !old_backups.is_empty() && self.busy.is_none();
                     let prune_label = if old_backups.is_empty() {
                         tr(lang, "Apagar antigos", "Delete old").to_owned()
@@ -3201,6 +3359,7 @@ impl App {
         let before = self.settings.clone();
         let mut sched_action: Option<Option<ScheduleInterval>> = None;
         let mut check_update_now = false;
+        let mut clear_caches = false;
         let mut open_path: Option<PathBuf> = None;
 
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -3570,6 +3729,22 @@ impl App {
                         }
                     });
                 ui.add_space(8.0);
+                if ui
+                    .button(tr(
+                        lang,
+                        "Limpar caches temporários",
+                        "Clear temporary caches",
+                    ))
+                    .on_hover_text(tr(
+                        lang,
+                        "Remove pacotes temporários arrastados (.zip/.cab) e arquivos extraídos",
+                        "Removes temporary dropped packages (.zip/.cab) and extracted files",
+                    ))
+                    .clicked()
+                {
+                    clear_caches = true;
+                }
+                ui.add_space(6.0);
                 ui.label(
                     RichText::new(format!(
                         "DriverCalango {} · MIT OR Apache-2.0 · {}",
@@ -3601,6 +3776,11 @@ impl App {
         }
         if check_update_now {
             self.tasks.spawn_blocking(|| tasks::check_self_update(true));
+        }
+        if clear_caches {
+            let paths = self.user_paths.clone();
+            self.tasks
+                .spawn_blocking(move || tasks::clear_temp_caches(paths));
         }
         if let Some(path) = open_path {
             self.tasks.spawn_blocking(move || tasks::open_folder(path));

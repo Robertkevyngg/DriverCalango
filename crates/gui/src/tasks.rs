@@ -10,7 +10,10 @@ use anyhow::{Context as _, Result};
 use tokio_util::sync::CancellationToken;
 
 use calango_core::audit::{AuditSink, JsonlAuditSink};
-use calango_core::backup::{BackupId, BackupStore, BackupSummary, FsBackupStore, export_kit};
+use calango_core::backup::{
+    BackupId, BackupStore, BackupSummary, FsBackupStore, VerifiedKit, export_kit, verify_kit,
+};
+use calango_core::diagnostics;
 use calango_core::diff::{ScanDiff, diff_scans};
 use calango_core::engine::{
     Engine, EngineConfig, UpdateOutcome, UpdatePlan, UpdatePreview, UpdateSearch,
@@ -74,6 +77,7 @@ pub enum Msg {
     Schedule(Result<ScheduleStatus, String>),
     DriverStore(Result<Vec<DriverStorePackage>, String>),
     Diff(Result<Box<ScanDiff>, String>),
+    KitVerified(Result<Option<Box<VerifiedKit>>, String>),
 }
 
 /// Progresso das operações → canal da interface.
@@ -860,34 +864,194 @@ pub fn export_backup_kit(id: BackupId, dest: PathBuf, report: Option<ScanReport>
     Msg::Info(res.map_err(|e| text(&e)))
 }
 
-/// Prepara arquivos ou pastas arrastados para a janela (Drag & Drop de `.zip`/`.cab`/`.inf`).
+pub fn export_html_report(
+    user_paths: Option<UserPaths>,
+    report: ScanReport,
+    search: Option<UpdateSearch>,
+) -> Msg {
+    let res: Result<String> = (|| {
+        let base = user_paths
+            .map(|p| p.data.join("reports"))
+            .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-reports"));
+        calango_core::fsutil::create_dir_checked(&base, false)?;
+        let ts = report.finished_at.strftime("%Y%m%d-%H%M%SZ");
+        let path = base.join(format!("relatorio-{ts}.html"));
+        let html = diagnostics::render_html_report(&report, search.as_ref());
+        calango_core::fsutil::write_nofollow(&path, html.as_bytes())?;
+        Ok(format!("Relatório HTML salvo em {}", path.display()))
+    })();
+    Msg::Info(res.map_err(|e| text(&e)))
+}
+
+pub fn clear_temp_caches(user_paths: Option<UserPaths>) -> Msg {
+    let res: Result<String> = (|| {
+        let mut dirs = Vec::new();
+        if let Some(paths) = &user_paths {
+            dirs.push(paths.cache.join("dropped-drivers"));
+            dirs.push(paths.cache.join(".calango-extracted"));
+        }
+        dirs.push(std::env::temp_dir().join("drivercalango-dropped"));
+
+        let mut removed_dirs = 0usize;
+        let mut freed_bytes = 0u64;
+        for dir in dirs {
+            if !dir.exists() {
+                continue;
+            }
+            freed_bytes = freed_bytes.saturating_add(dir_size_bytes(&dir));
+            calango_core::fsutil::remove_tree(&dir)?;
+            removed_dirs += 1;
+        }
+        if removed_dirs == 0 {
+            Ok("Nenhum cache temporário pendente para limpar.".into())
+        } else {
+            let mib = freed_bytes as f64 / (1024.0 * 1024.0);
+            Ok(format!(
+                "Caches temporários limpos ({removed_dirs} pasta(s), {mib:.1} MiB liberados)."
+            ))
+        }
+    })();
+    Msg::Info(res.map_err(|e| text(&e)))
+}
+
+fn dir_size_bytes(root: &std::path::Path) -> u64 {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if calango_core::fsutil::is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+#[cfg(windows)]
+fn pick_kit_folder() -> Option<PathBuf> {
+    use std::process::Command;
+    let ps = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = "Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+        $d.Description = 'Selecione a pasta do Kit de Formatação (contendo manifest.json)'; \
+        if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }";
+    Command::new(ps)
+        .args(["-NoLogo", "-NoProfile", "-STA", "-Command", script])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(not(windows))]
+fn pick_kit_folder() -> Option<PathBuf> {
+    use std::process::Command;
+    let out = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--directory",
+            "--title=Selecione a pasta do Kit de Formatação (contendo manifest.json)",
+        ])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+pub fn pick_and_verify_kit() -> Msg {
+    let Some(dir) = pick_kit_folder() else {
+        return Msg::KitVerified(Ok(None));
+    };
+    Msg::KitVerified(
+        verify_kit(&dir)
+            .map(|kit| Some(Box::new(kit)))
+            .map_err(|e| text(&e.into())),
+    )
+}
+
+/// Prepara arquivos ou pastas arrastados para a janela (Drag & Drop de `.zip`/`.cab`/`.inf`),
+/// com limites de quantidade/tamanho e recusa de links simbólicos.
 pub fn stage_dropped_drivers(
     user_paths: Option<&UserPaths>,
     dropped: &[PathBuf],
 ) -> std::result::Result<PathBuf, String> {
+    const MAX_ARCHIVES: usize = 20;
+    const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+
     if dropped.is_empty() {
         return Err("nenhum arquivo recebido".into());
     }
-    if dropped.len() == 1 && dropped[0].is_dir() {
-        return Ok(dropped[0].clone());
-    }
-    if dropped.len() == 1
-        && dropped[0]
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("inf"))
-        && let Some(parent) = dropped[0].parent()
-    {
-        return Ok(parent.to_path_buf());
+    if dropped.len() == 1 {
+        let meta = std::fs::symlink_metadata(&dropped[0])
+            .map_err(|e| format!("não foi possível inspecionar {}: {e}", dropped[0].display()))?;
+        if calango_core::fsutil::is_link(&meta) {
+            return Err("links simbólicos e junções são recusados por segurança".into());
+        }
+        if meta.is_dir() {
+            return Ok(dropped[0].clone());
+        }
+        if meta.is_file()
+            && dropped[0]
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("inf"))
+            && let Some(parent) = dropped[0].parent()
+        {
+            return Ok(parent.to_path_buf());
+        }
     }
 
     let mut archives = Vec::new();
+    let mut total_bytes = 0u64;
     for path in dropped {
-        if path.is_file()
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            continue;
+        };
+        if calango_core::fsutil::is_link(&meta) {
+            return Err(format!(
+                "link simbólico recusado por segurança: {}",
+                path.display()
+            ));
+        }
+        if meta.is_file()
             && path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("cab"))
         {
+            if meta.len() > MAX_ARCHIVE_BYTES {
+                return Err(format!(
+                    "{} excede o limite de 512 MiB por arquivo",
+                    path.display()
+                ));
+            }
+            total_bytes = total_bytes.saturating_add(meta.len());
+            if total_bytes > MAX_TOTAL_BYTES {
+                return Err("conjunto de arquivos arrastados excede o limite de 1 GiB".into());
+            }
             archives.push(path);
+            if archives.len() > MAX_ARCHIVES {
+                return Err(format!(
+                    "muitos arquivos arrastados de uma vez (máximo {MAX_ARCHIVES})"
+                ));
+            }
         }
     }
     if archives.is_empty() {
@@ -900,14 +1064,18 @@ pub fn stage_dropped_drivers(
         .map(|p| p.cache.join("dropped-drivers"))
         .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-dropped"));
     let _ = calango_core::fsutil::remove_tree(&base);
-    std::fs::create_dir_all(&base)
+    calango_core::fsutil::create_dir_checked(&base, true)
         .map_err(|e| format!("falha ao preparar pasta temporária: {e}"))?;
     for src in archives {
         let Some(name) = src.file_name() else {
             continue;
         };
         let dst = base.join(name);
-        std::fs::copy(src, &dst)
+        let mut input = calango_core::fsutil::open_nofollow(src)
+            .map_err(|e| format!("não foi possível ler {}: {e}", src.display()))?;
+        let mut output = calango_core::fsutil::create_file_nofollow(&dst)
+            .map_err(|e| format!("não foi possível criar {}: {e}", dst.display()))?;
+        std::io::copy(&mut input, &mut output)
             .map_err(|e| format!("não foi possível copiar {}: {e}", src.display()))?;
     }
     Ok(base)

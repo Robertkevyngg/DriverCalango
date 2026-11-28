@@ -165,6 +165,13 @@ async fn run(cli: Cli) -> ExitCode {
         Command::Ignore(args) => session.ignore(args),
         Command::Schedule(args) => session.schedule(args).await,
         Command::Cleanup(args) => session.cleanup(args).await,
+        Command::RestoreKit(args) => session.restore_kit(args).await,
+        Command::Completions(args) => {
+            use clap::CommandFactory;
+            let mut cmd = Cli::command();
+            clap_complete::generate(args.shell, &mut cmd, "calango", &mut std::io::stdout());
+            Ok(Outcome::Success)
+        }
         Command::Doctor(args) if args.collect_fixtures.is_some() => {
             session.collect_fixtures(args).await
         }

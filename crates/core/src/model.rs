@@ -166,6 +166,11 @@ pub struct Capabilities {
     /// Windows: fabricante do computador (`Win32_ComputerSystem.Manufacturer`, ex.: Dell, Lenovo, HP).
     #[serde(default)]
     pub hardware_vendor: Option<String>,
+    /// O sistema operacional sinaliza que há um reinício pendente?
+    /// Linux: `/var/run/reboot-required` ou `/run/reboot-required`;
+    /// Windows: chaves `CBS\RebootPending` / `WindowsUpdate\Auto Update\RebootRequired`.
+    #[serde(default)]
+    pub reboot_required: Option<bool>,
 }
 
 impl Capabilities {

@@ -23,6 +23,7 @@ pub(super) struct SystemData {
     pub windows_update_managed: Option<bool>,
     pub hardware_vendor: Option<String>,
     pub power: Option<PowerData>,
+    pub reboot_required: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -115,6 +116,7 @@ pub(super) fn apply_capabilities(data: &SystemData, caps: &mut Capabilities) {
         on_ac: p.on_ac,
         battery_percent: p.battery_percent,
     });
+    caps.reboot_required = data.reboot_required;
 }
 
 /// Dispositivos presentes, com o driver assinado de cada um. Sem `include_virtual`, ficam de

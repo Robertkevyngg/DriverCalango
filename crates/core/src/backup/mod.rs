@@ -14,7 +14,7 @@
 mod export;
 mod fs_store;
 
-pub use export::{ExportSummary, export_kit};
+pub use export::{ExportSummary, VerifiedKit, export_kit, verify_kit};
 pub use fs_store::FsBackupStore;
 
 use std::fmt;

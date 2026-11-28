@@ -33,6 +33,7 @@
 pub mod audit;
 pub mod backup;
 pub mod config;
+pub mod diagnostics;
 pub mod diff;
 pub mod driver_lookup;
 pub mod engine;

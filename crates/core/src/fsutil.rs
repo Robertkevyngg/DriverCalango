@@ -68,6 +68,48 @@ pub fn open_nofollow(path: &Path) -> Result<File> {
     Ok(file)
 }
 
+/// Abre para escrita (criando ou truncando) **sem seguir** links/junções no último componente.
+pub fn create_file_nofollow(path: &Path) -> Result<File> {
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && is_link(&meta)
+    {
+        return Err(refuse_link(path));
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return refuse_link(path);
+        }
+        io_error(path)(err)
+    })?;
+    let meta = file.metadata().map_err(io_error(path))?;
+    if is_link(&meta) {
+        return Err(refuse_link(path));
+    }
+    Ok(file)
+}
+
+/// Grava `bytes` em `path` sem seguir links simbólicos ou junções.
+pub fn write_nofollow(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut file = create_file_nofollow(path)?;
+    file.write_all(bytes).map_err(io_error(path))?;
+    file.sync_all().map_err(io_error(path))?;
+    Ok(())
+}
+
 fn refuse_link(path: &Path) -> CoreError {
     CoreError::Policy(format!(
         "{} é um link simbólico ou junção; por segurança o DriverCalango não o segue",

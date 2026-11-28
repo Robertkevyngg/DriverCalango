@@ -127,8 +127,28 @@ fn win_query_spec() -> CommandSpec {
     .exit_code(1, ExitMeaning::NothingToDo)
 }
 
-fn win_create_spec(cli_exe: &Path, interval: ScheduleInterval) -> CommandSpec {
-    let command = format!("\"{}\" check --notify", cli_exe.display());
+fn validate_cli_exe(cli_exe: &Path, forbid_quotes: bool) -> Result<String> {
+    let text = cli_exe.to_string_lossy();
+    if text.is_empty()
+        || text
+            .chars()
+            .any(|c| c == '\0' || c == '\r' || c == '\n' || c.is_control())
+    {
+        return Err(CoreError::Policy(
+            "caminho do executável contém caracteres de controle inválidos".into(),
+        ));
+    }
+    if forbid_quotes && text.contains('"') {
+        return Err(CoreError::Policy(
+            "caminho do executável contém aspas inválidas para o Agendador de Tarefas".into(),
+        ));
+    }
+    Ok(text.into_owned())
+}
+
+fn win_create_spec(cli_exe: &Path, interval: ScheduleInterval) -> Result<CommandSpec> {
+    let exe = validate_cli_exe(cli_exe, true)?;
+    let command = format!("\"{exe}\" check --notify");
     let mut spec = CommandSpec {
         effect: Effect::Mutating,
         ..CommandSpec::read_only(
@@ -148,7 +168,7 @@ fn win_create_spec(cli_exe: &Path, interval: ScheduleInterval) -> CommandSpec {
     if interval == ScheduleInterval::Weekly {
         spec = spec.args(["/D", "MON"]);
     }
-    spec.args(["/ST", "10:00", "/TR", &command])
+    Ok(spec.args(["/ST", "10:00", "/TR", &command]))
 }
 
 fn win_delete_spec() -> CommandSpec {
@@ -206,7 +226,7 @@ pub async fn enable_windows(
     interval: ScheduleInterval,
     ctx: &OpContext,
 ) -> Result<ScheduleStatus> {
-    let spec = win_create_spec(cli_exe, interval);
+    let spec = win_create_spec(cli_exe, interval)?;
     let output = runner.run(&spec, ctx).await?;
     if !output.succeeded() {
         return Err(ExecError::failed(&spec, &output).into());
@@ -259,9 +279,10 @@ fn escape_systemd_exec(path: &Path) -> String {
     out
 }
 
-fn render_service_unit(cli_exe: &Path) -> String {
+fn render_service_unit(cli_exe: &Path) -> Result<String> {
+    validate_cli_exe(cli_exe, false)?;
     let exec = escape_systemd_exec(cli_exe);
-    format!(
+    Ok(format!(
         "[Unit]\n\
 Description=DriverCalango — verificação periódica de atualizações\n\
 After=network-online.target\n\
@@ -269,7 +290,7 @@ After=network-online.target\n\
 [Service]\n\
 Type=oneshot\n\
 ExecStart=\"{exec}\" check --notify\n"
-    )
+    ))
 }
 
 fn render_timer_unit(interval: ScheduleInterval) -> String {
@@ -387,12 +408,12 @@ pub async fn enable_linux(
     interval: ScheduleInterval,
     ctx: &OpContext,
 ) -> Result<ScheduleStatus> {
-    fs::create_dir_all(unit_dir).map_err(fsutil::io_error(unit_dir))?;
+    let service_body = render_service_unit(cli_exe)?;
+    fsutil::create_dir_checked(unit_dir, false)?;
     let service_path = unit_dir.join(LINUX_SERVICE_UNIT);
     let timer_path = unit_dir.join(LINUX_TIMER_UNIT);
-    fs::write(&service_path, render_service_unit(cli_exe))
-        .map_err(fsutil::io_error(&service_path))?;
-    fs::write(&timer_path, render_timer_unit(interval)).map_err(fsutil::io_error(&timer_path))?;
+    fsutil::write_nofollow(&service_path, service_body.as_bytes())?;
+    fsutil::write_nofollow(&timer_path, render_timer_unit(interval).as_bytes())?;
 
     let reload = systemctl_daemon_reload_spec();
     let out = runner.run(&reload, ctx).await?;
@@ -548,5 +569,24 @@ mod tests {
         assert!(!off.enabled);
         assert!(!tmp.path().join(LINUX_SERVICE_UNIT).exists());
         assert!(!tmp.path().join(LINUX_TIMER_UNIT).exists());
+    }
+
+    #[test]
+    fn rejects_control_chars_and_quotes_in_scheduled_binary_path() {
+        assert!(
+            win_create_spec(
+                Path::new("C:\\bad\"path\\calango.exe"),
+                ScheduleInterval::Daily
+            )
+            .is_err()
+        );
+        assert!(
+            win_create_spec(
+                Path::new("C:\\bad\npath\\calango.exe"),
+                ScheduleInterval::Daily
+            )
+            .is_err()
+        );
+        assert!(render_service_unit(Path::new("/tmp/calango\nExecStartPre=/bin/evil")).is_err());
     }
 }

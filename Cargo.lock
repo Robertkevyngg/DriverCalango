@@ -576,12 +576,13 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "calango-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "calango-core",
  "calango-updater",
  "clap",
+ "clap_complete",
  "comfy-table",
  "serde",
  "serde_json",
@@ -592,7 +593,7 @@ dependencies = [
 
 [[package]]
 name = "calango-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -618,7 +619,7 @@ dependencies = [
 
 [[package]]
 name = "calango-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "calango-core",
@@ -636,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "calango-updater"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "flate2",
  "hex",
@@ -758,6 +759,15 @@ dependencies = [
  "clap_lex",
  "strsim",
  "terminal_size",
+]
+
+[[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
 ]
 
 [[package]]
