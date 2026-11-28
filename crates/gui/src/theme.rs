@@ -949,6 +949,51 @@ pub fn paint_sidebar_footer(ui: &mut Ui, version: &str, vice: bool) {
     }
 }
 
+/// Barra de progresso estilizada Vice Sunset (ciano → rosa → ouro).
+pub fn progress_bar(ui: &mut Ui, fraction: f32, label: &str, vice: bool) {
+    let frac = fraction.clamp(0.0, 1.0);
+    if !vice {
+        ui.add(egui::ProgressBar::new(frac).text(label));
+        return;
+    }
+    let width = ui.available_width().max(120.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter_at(rect);
+        let radius = CornerRadius::same(99);
+        painter.rect_filled(rect, radius, BG_WELL);
+        let fill_w = (rect.width() * frac).max(if frac > 0.0 { 10.0 } else { 0.0 });
+        if fill_w > 0.0 {
+            let fill_rect = Rect::from_min_max(
+                Pos2::new(rect.left() + 1.0, rect.top() + 1.0),
+                Pos2::new(
+                    (rect.left() + fill_w).min(rect.right() - 1.0),
+                    rect.bottom() - 1.0,
+                ),
+            );
+            let clipped = ui.painter_at(fill_rect);
+            paint_h_gradient(
+                &clipped,
+                fill_rect,
+                &[(0.0, VICE_CYAN), (0.55, VICE_PINK), (1.0, SUNSET_GOLD)],
+            );
+        }
+        painter.rect_stroke(
+            rect,
+            radius,
+            Stroke::new(1.0, BORDER_SUBTLE),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(11.5),
+            Color32::WHITE,
+        );
+    }
+}
+
 /// Título de seção estilizado com pequeno marcador neon à esquerda.
 pub fn section_heading(ui: &mut Ui, title: &str, accent: Color32, vice: bool) {
     ui.horizontal(|ui| {

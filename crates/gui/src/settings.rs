@@ -1,17 +1,20 @@
 //! Preferências da interface, em `<config>/gui.json`.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
+use calango_core::backup::RetentionPolicy;
 use serde::{Deserialize, Serialize};
 
+use crate::i18n::Language;
 use crate::theme::ThemeMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// Mostrar e atualizar aplicativos (winget, Chocolatey, Snap, Flatpak, Homebrew, pacotes do sistema).
+    /// Mostrar e atualizar aplicativos (winget, Chocolatey, Scoop, Snap, Flatpak, Homebrew, pacotes do sistema).
     pub include_apps: bool,
-    /// Windows: pasta com pacotes `.inf` baixados do fabricante.
+    /// Windows: pasta com pacotes `.inf`/`.zip`/`.cab` baixados do fabricante.
     pub inf_dir: String,
     /// Windows: oferecer a ferramenta oficial de drivers da GPU (winget).
     pub vendor_tools: bool,
@@ -25,6 +28,14 @@ pub struct Settings {
     pub check_self_update: bool,
     /// Tema visual da interface.
     pub theme: ThemeMode,
+    /// Idioma da interface.
+    pub language: Language,
+    /// IDs de candidatos ignorados pelo usuário na aba Atualizações.
+    pub ignored_updates: BTreeSet<String>,
+    /// Quantos backups recentes manter na limpeza automática (mínimo 1).
+    pub backup_keep_last: usize,
+    /// Limite aproximado de espaço total dos backups em GiB (0 = sem limite).
+    pub backup_max_gib: u64,
 }
 
 impl Default for Settings {
@@ -38,11 +49,23 @@ impl Default for Settings {
             winget_include_unknown: true,
             check_self_update: true,
             theme: ThemeMode::ViceSunset,
+            language: Language::Auto,
+            ignored_updates: BTreeSet::new(),
+            backup_keep_last: 10,
+            backup_max_gib: 20,
         }
     }
 }
 
 impl Settings {
+    pub fn retention_policy(&self) -> RetentionPolicy {
+        RetentionPolicy {
+            keep_last: self.backup_keep_last.max(1),
+            max_total_bytes: (self.backup_max_gib > 0)
+                .then(|| self.backup_max_gib.saturating_mul(1024 * 1024 * 1024)),
+        }
+    }
+
     fn file(config_dir: &Path) -> PathBuf {
         config_dir.join("gui.json")
     }

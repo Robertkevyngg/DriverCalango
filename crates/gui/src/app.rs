@@ -23,6 +23,7 @@ use calango_core::plan::{
 use calango_core::platform::Availability;
 use calango_core::progress::ProgressEvent;
 
+use crate::i18n::{Language, ResolvedLang, tr};
 use crate::settings::Settings;
 use crate::tasks::{self, Msg, PlanKind, Planned, Services, Tasks};
 use crate::theme::{self, ThemeMode};
@@ -37,15 +38,31 @@ enum Tab {
     Settings,
 }
 
+enum CandidateRowAction {
+    ToggleDetails(String),
+    ToggleIgnore(String),
+}
+
 impl Tab {
-    const ALL: [(Self, &'static str); 6] = [
-        (Self::Overview, "Visão geral"),
-        (Self::Devices, "Dispositivos"),
-        (Self::Updates, "Atualizações"),
-        (Self::Backups, "Backups"),
-        (Self::Log, "Registro"),
-        (Self::Settings, "Configurações"),
+    const ALL: [Self; 6] = [
+        Self::Overview,
+        Self::Devices,
+        Self::Updates,
+        Self::Backups,
+        Self::Log,
+        Self::Settings,
     ];
+
+    const fn label(self, lang: ResolvedLang) -> &'static str {
+        match self {
+            Self::Overview => tr(lang, "Visão geral", "Overview"),
+            Self::Devices => tr(lang, "Dispositivos", "Devices"),
+            Self::Updates => tr(lang, "Atualizações", "Updates"),
+            Self::Backups => tr(lang, "Backups", "Backups"),
+            Self::Log => tr(lang, "Registro", "Log"),
+            Self::Settings => tr(lang, "Configurações", "Settings"),
+        }
+    }
 }
 
 pub struct App {
@@ -56,14 +73,20 @@ pub struct App {
     tab: Tab,
     /// Operação em andamento (rótulo) e como cancelá-la.
     busy: Option<(String, CancellationToken)>,
+    /// Progresso de ações concluídas / total no plano em execução.
+    progress_steps: Option<(usize, usize)>,
     report: Option<ScanReport>,
     search: Option<UpdateSearch>,
     selected: BTreeSet<String>,
     updates_filter: String,
+    show_ignored: bool,
+    detail_candidate: Option<String>,
     devices_filter: String,
     devices_only_problems: bool,
+    devices_include_optional: bool,
     lookup_modal: Option<DriverLookup>,
     lookup_copied: bool,
+    log_copied: bool,
     planned: Option<Planned>,
     outcome: Option<UpdateOutcome>,
     backups: Vec<BackupSummary>,
@@ -110,9 +133,10 @@ fn class_name(class: &DeviceClass) -> String {
     }
 }
 
-fn status_badge(ui: &mut Ui, status: &DeviceStatus, vice: bool) {
+fn status_badge(ui: &mut Ui, status: &DeviceStatus, optional: bool, vice: bool) {
     let (label, color) = match status {
         DeviceStatus::Ok => ("OK", theme::PALM_MINT),
+        DeviceStatus::NoDriver if optional => ("AUXILIAR", theme::VICE_CYAN),
         DeviceStatus::NoDriver => ("SEM DRIVER", theme::SUNSET_GOLD),
         DeviceStatus::Disabled => ("desativado", theme::TEXT_DIM),
         DeviceStatus::Error { code } => {
@@ -284,14 +308,19 @@ impl App {
             settings,
             tab: Tab::Overview,
             busy: None,
+            progress_steps: None,
             report: None,
             search: None,
             selected: BTreeSet::new(),
             updates_filter: String::new(),
+            show_ignored: false,
+            detail_candidate: None,
             devices_filter: String::new(),
             devices_only_problems: false,
+            devices_include_optional: false,
             lookup_modal: None,
             lookup_copied: false,
+            log_copied: false,
             planned: None,
             outcome: None,
             backups: Vec::new(),
@@ -309,6 +338,10 @@ impl App {
 
     const fn is_vice(&self) -> bool {
         matches!(self.settings.theme, ThemeMode::ViceSunset)
+    }
+
+    fn lang(&self) -> ResolvedLang {
+        self.settings.language.resolve()
     }
 
     fn services(&self) -> Services {
@@ -342,9 +375,12 @@ impl App {
                 | Msg::Verified(_)
                 | Msg::SelfUpdate(_)
                 | Msg::SelfUpdateInstalled(_)
+                | Msg::Info(_)
+                | Msg::FolderPicked(_)
         );
         if finished {
             self.busy = None;
+            self.progress_steps = None;
         }
         match msg {
             Msg::Scanned(Ok(report)) => {
@@ -361,7 +397,9 @@ impl App {
                 self.selected = search
                     .candidates
                     .iter()
-                    .filter(|c| c.risk != RiskLevel::High)
+                    .filter(|c| {
+                        c.risk != RiskLevel::High && !self.settings.ignored_updates.contains(&c.id)
+                    })
                     .map(|c| c.id.clone())
                     .collect();
                 self.log.push(format!(
@@ -384,6 +422,9 @@ impl App {
                 }
                 ProgressEvent::Output { line, .. } => self.log.push(format!("      │ {line}")),
                 ProgressEvent::ActionFinished { action_id, status } => {
+                    if let Some((done, total)) = &mut self.progress_steps {
+                        *done = (*done + 1).min(*total);
+                    }
                     self.log
                         .push(format!("  {:>3}  {}", action_id + 1, status_label(status)));
                 }
@@ -406,9 +447,15 @@ impl App {
                 self.start("Atualizando o inventário…", tasks::scan);
             }
             Msg::Backups(Ok(list)) => self.backups = list,
-            Msg::Verified(result) | Msg::SelfUpdateInstalled(result) => {
+            Msg::Verified(result) | Msg::SelfUpdateInstalled(result) | Msg::Info(result) => {
                 self.notice = Some((result.is_ok(), result.unwrap_or_else(|e| e)));
             }
+            Msg::FolderPicked(Some(path)) => {
+                self.settings.inf_dir = path;
+                self.settings
+                    .save(self.user_paths.as_ref().map(|p| p.config.as_path()));
+            }
+            Msg::FolderPicked(None) => {}
             Msg::SelfUpdate(Ok(release)) => self.release = release,
             Msg::SelfUpdate(Err(err)) => {
                 tracing::info!(error = %err, "verificação de versão nova falhou")
@@ -430,6 +477,7 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         let vice = self.is_vice();
+        let lang = self.lang();
         ui.horizontal(|ui| {
             theme::brand_logo(ui, vice);
             ui.add_space(12.0);
@@ -459,8 +507,17 @@ impl App {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some((label, cancel)) = &self.busy {
-                    if ui.button("Cancelar").clicked() {
+                    if ui.button(tr(lang, "Cancelar", "Cancel")).clicked() {
                         cancel.cancel();
+                    }
+                    if let Some((done, total)) = self.progress_steps
+                        && total > 0
+                    {
+                        let frac = done as f32 / total as f32;
+                        let step_label = format!("{done}/{total}");
+                        ui.allocate_ui(egui::vec2(140.0, 22.0), |ui| {
+                            theme::progress_bar(ui, frac, &step_label, vice);
+                        });
                     }
                     ui.label(RichText::new(label.as_str()).color(if vice {
                         theme::SUNSET_GOLD
@@ -469,14 +526,32 @@ impl App {
                     }));
                     ui.spinner();
                 } else {
-                    if theme::gradient_button(ui, "Buscar atualizações", true, vice).clicked() {
+                    if theme::gradient_button(
+                        ui,
+                        tr(lang, "Buscar atualizações", "Check updates"),
+                        true,
+                        vice,
+                    )
+                    .clicked()
+                    {
                         self.start(
-                            "Buscando atualizações nas fontes oficiais…",
+                            tr(
+                                lang,
+                                "Buscando atualizações nas fontes oficiais…",
+                                "Checking official update sources…",
+                            ),
                             tasks::find_updates,
                         );
                     }
-                    if theme::cyan_button(ui, "Escanear", vice).clicked() {
-                        self.start("Lendo dispositivos e drivers…", tasks::scan);
+                    if theme::cyan_button(ui, tr(lang, "Escanear", "Scan"), vice).clicked() {
+                        self.start(
+                            tr(
+                                lang,
+                                "Lendo dispositivos e drivers…",
+                                "Scanning devices and drivers…",
+                            ),
+                            tasks::scan,
+                        );
                     }
                 }
             });
@@ -493,18 +568,24 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "✦ DriverCalango {} disponível!",
-                                release.version
+                                "✦ DriverCalango {} {}!",
+                                release.version,
+                                tr(lang, "disponível", "available")
                             ))
                             .strong()
                             .color(theme::VICE_CYAN),
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Depois").clicked() {
+                            if ui.small_button(tr(lang, "Depois", "Later")).clicked() {
                                 self.release = None;
                             }
-                            if theme::gradient_button(ui, "Instalar atualização", true, vice)
-                                .clicked()
+                            if theme::gradient_button(
+                                ui,
+                                tr(lang, "Instalar atualização", "Install update"),
+                                true,
+                                vice,
+                            )
+                            .clicked()
                             {
                                 self.release = None;
                                 self.log
@@ -533,7 +614,7 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(text).strong().color(accent));
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("Fechar").clicked() {
+                            if ui.small_button(tr(lang, "Fechar", "Close")).clicked() {
                                 self.notice = None;
                             }
                         });
@@ -544,36 +625,66 @@ impl App {
 
     fn overview(&mut self, ui: &mut Ui) {
         let vice = self.is_vice();
+        let lang = self.lang();
         let Some(report) = &self.report else {
             theme::card_frame(vice).show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spinner();
-                    ui.label(RichText::new("Lendo hardware, drivers e aplicativos…").strong());
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "Lendo hardware, drivers e aplicativos…",
+                            "Scanning hardware, drivers, and apps…",
+                        ))
+                        .strong(),
+                    );
                 });
             });
             return;
         };
 
+        let platform = report.system.platform;
         let devices = &report.inventory.devices;
-        let without_driver = devices
-            .iter()
-            .filter(|d| d.status == DeviceStatus::NoDriver)
-            .count();
-        let errors = devices
-            .iter()
-            .filter(|d| matches!(d.status, DeviceStatus::Error { .. }))
-            .count();
+        let mut without_driver = 0usize;
+        let mut optional_helpers = 0usize;
+        let mut errors = 0usize;
+        for d in devices {
+            match d.status {
+                DeviceStatus::NoDriver => {
+                    if driver_lookup::lookup(platform, d).likely_optional {
+                        optional_helpers += 1;
+                    } else {
+                        without_driver += 1;
+                    }
+                }
+                DeviceStatus::Error { .. } => errors += 1,
+                _ => {}
+            }
+        }
         let problems = without_driver + errors;
 
         let headline = format!("{} {}", report.system.os_name, report.system.os_version);
         let subtitle = match &report.system.kernel {
             Some(k) => format!(
-                "Arquitetura {} · kernel {} · canais oficiais com backup obrigatório",
-                report.system.arch, k
+                "{} {} · kernel {} · {}",
+                tr(lang, "Arquitetura", "Arch"),
+                report.system.arch,
+                k,
+                tr(
+                    lang,
+                    "canais oficiais com backup obrigatório",
+                    "official channels with mandatory backup"
+                )
             ),
             None => format!(
-                "Arquitetura {} · canais oficiais com backup obrigatório",
-                report.system.arch
+                "{} {} · {}",
+                tr(lang, "Arquitetura", "Arch"),
+                report.system.arch,
+                tr(
+                    lang,
+                    "canais oficiais com backup obrigatório",
+                    "official channels with mandatory backup"
+                )
             ),
         };
         let sb_badge = report.capabilities.secure_boot.map(|sb| {
@@ -584,19 +695,29 @@ impl App {
             }
         });
         let priv_badge = if report.system.elevated {
-            ("ADMINISTRADOR", theme::SUNSET_CORAL)
+            (
+                tr(lang, "ADMINISTRADOR", "ADMINISTRATOR"),
+                theme::SUNSET_CORAL,
+            )
         } else {
-            ("MODO SEGURO (SEM ROOT)", theme::PALM_MINT)
+            (
+                tr(lang, "MODO SEGURO (SEM ROOT)", "SAFE MODE (NON-ROOT)"),
+                theme::PALM_MINT,
+            )
         };
         let mut badges: Vec<(&str, Color32)> = vec![priv_badge];
         if let Some(sb) = sb_badge {
             badges.push(sb);
         }
-        let cta =
-            (self.search.is_none() && self.busy.is_none()).then_some("Buscar atualizações agora");
+        let cta = (self.search.is_none() && self.busy.is_none()).then_some(tr(
+            lang,
+            "Buscar atualizações agora",
+            "Check updates now",
+        ));
 
         let mut trigger_search = false;
         let mut jump_to_problems = false;
+        let mut export_report = false;
         egui::ScrollArea::vertical().show(ui, |ui| {
             if theme::paint_hero_banner(ui, vice, &headline, &subtitle, &badges, cta) {
                 trigger_search = true;
@@ -608,14 +729,19 @@ impl App {
                 report.inventory.system_packages.len() + report.inventory.applications.len();
             let (updates_val, updates_sub, updates_color) = match &self.search {
                 Some(search) => {
-                    let (apps, drivers): (Vec<&UpdateCandidate>, Vec<&UpdateCandidate>) = search
+                    let visible: Vec<&UpdateCandidate> = search
                         .candidates
                         .iter()
+                        .filter(|c| !self.settings.ignored_updates.contains(&c.id))
+                        .collect();
+                    let (apps, drivers): (Vec<&UpdateCandidate>, Vec<&UpdateCandidate>) = visible
+                        .iter()
+                        .copied()
                         .partition(|c| c.locator.kind().is_app_source());
                     (
-                        search.candidates.len().to_string(),
+                        visible.len().to_string(),
                         format!("{} driver(s) · {} app(s)", drivers.len(), apps.len()),
-                        if search.candidates.is_empty() {
+                        if visible.is_empty() {
                             theme::PALM_MINT
                         } else {
                             theme::VICE_PINK
@@ -624,7 +750,7 @@ impl App {
                 }
                 None => (
                     "—".into(),
-                    "clique em Buscar atualizações".into(),
+                    tr(lang, "clique em Buscar atualizações", "click Check updates").into(),
                     theme::LEONIDA_VIOLET,
                 ),
             };
@@ -636,10 +762,25 @@ impl App {
             } else {
                 theme::PALM_MINT
             };
-            let problem_sub = if problems == 0 {
-                "todos os dispositivos ok".into()
+            let problem_sub = if problems == 0 && optional_helpers == 0 {
+                tr(lang, "todos os dispositivos ok", "all devices ok").into()
+            } else if problems == 0 {
+                format!(
+                    "ok · {optional_helpers} {}",
+                    tr(lang, "auxiliar(es) Linux", "Linux helper(s)")
+                )
+            } else if optional_helpers > 0 {
+                format!(
+                    "{without_driver} {} · {errors} {} (+{optional_helpers} aux)",
+                    tr(lang, "sem driver", "no driver"),
+                    tr(lang, "com erro", "error")
+                )
             } else {
-                format!("{without_driver} sem driver · {errors} com erro")
+                format!(
+                    "{without_driver} {} · {errors} {}",
+                    tr(lang, "sem driver", "no driver"),
+                    tr(lang, "com erro", "error")
+                )
             };
 
             ui.horizontal_wrapped(|ui| {
@@ -647,7 +788,7 @@ impl App {
                 theme::kpi_card(
                     ui,
                     theme::VICE_CYAN,
-                    "Dispositivos",
+                    tr(lang, "Dispositivos", "Devices"),
                     &devices.len().to_string(),
                     &format!("{} firmware(s) LVFS", report.inventory.firmware.len()),
                     vice,
@@ -655,7 +796,7 @@ impl App {
                 theme::kpi_card(
                     ui,
                     problem_color,
-                    "Atenção",
+                    tr(lang, "Atenção", "Attention"),
                     &problems.to_string(),
                     &problem_sub,
                     vice,
@@ -663,11 +804,12 @@ impl App {
                 theme::kpi_card(
                     ui,
                     theme::LEONIDA_VIOLET,
-                    "Apps inventariados",
+                    tr(lang, "Apps inventariados", "Inventoried apps"),
                     &total_apps.to_string(),
                     &format!(
-                        "{} pacotes · {} Snap/Flatpak",
+                        "{} {} · {} Snap/Flatpak",
                         report.inventory.system_packages.len(),
+                        tr(lang, "pacotes", "packages"),
                         report.inventory.applications.len()
                     ),
                     vice,
@@ -675,7 +817,7 @@ impl App {
                 theme::kpi_card(
                     ui,
                     updates_color,
-                    "Atualizações",
+                    tr(lang, "Atualizações", "Updates"),
                     &updates_val,
                     &updates_sub,
                     vice,
@@ -686,7 +828,12 @@ impl App {
 
             // Cartão de resumo técnico + último backup.
             theme::card_frame(vice).show(ui, |ui| {
-                theme::section_heading(ui, "Resumo do sistema", theme::VICE_CYAN, vice);
+                theme::section_heading(
+                    ui,
+                    tr(lang, "Resumo do sistema", "System summary"),
+                    theme::VICE_CYAN,
+                    vice,
+                );
                 ui.add_space(8.0);
                 egui::Grid::new("overview-details")
                     .num_columns(2)
@@ -699,7 +846,7 @@ impl App {
                                 Color32::GRAY
                             }));
                         };
-                        key(ui, "Sistema operacional");
+                        key(ui, tr(lang, "Sistema operacional", "Operating system"));
                         ui.label(format!(
                             "{} {}",
                             report.system.os_name, report.system.os_version
@@ -708,18 +855,32 @@ impl App {
                         if let Some(sb) = report.capabilities.secure_boot {
                             key(ui, "Secure Boot (UEFI)");
                             ui.label(if sb {
-                                "ativo (módulos DKMS precisam de assinatura MOK)"
+                                tr(
+                                    lang,
+                                    "ativo (módulos DKMS precisam de assinatura MOK)",
+                                    "enabled (DKMS modules require MOK signing)",
+                                )
                             } else {
-                                "desativado"
+                                tr(lang, "desativado", "disabled")
                             });
                             ui.end_row();
                         }
-                        key(ui, "Pacotes de driver/kernel");
+                        key(
+                            ui,
+                            tr(lang, "Pacotes de driver/kernel", "Driver/kernel packages"),
+                        );
                         ui.label(report.inventory.driver_packages.len().to_string());
                         ui.end_row();
-                        key(ui, "Último backup");
+                        key(ui, tr(lang, "Último backup", "Latest backup"));
                         ui.label(self.backups.first().map_or_else(
-                            || "nenhum (criado automaticamente antes de atualizar)".into(),
+                            || {
+                                tr(
+                                    lang,
+                                    "nenhum (criado automaticamente antes de atualizar)",
+                                    "none (created automatically before updating)",
+                                )
+                                .into()
+                            },
                             |b| {
                                 format!(
                                     "{} · {}",
@@ -730,18 +891,33 @@ impl App {
                         ));
                         ui.end_row();
                     });
-                if problems > 0 {
-                    ui.add_space(10.0);
-                    if theme::cyan_button(
-                        ui,
-                        &format!("Ver {problems} dispositivo(s) sem driver / encontrar download →"),
-                        vice,
-                    )
-                    .clicked()
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    if problems > 0
+                        && theme::cyan_button(
+                            ui,
+                            &format!(
+                                "{} {problems} {}",
+                                tr(lang, "Ver", "View"),
+                                tr(
+                                    lang,
+                                    "dispositivo(s) sem driver / encontrar download →",
+                                    "device(s) needing drivers / find download →"
+                                )
+                            ),
+                            vice,
+                        )
+                        .clicked()
                     {
                         jump_to_problems = true;
                     }
-                }
+                    if ui
+                        .button(tr(lang, "Exportar relatório (.md)", "Export report (.md)"))
+                        .clicked()
+                    {
+                        export_report = true;
+                    }
+                });
             });
 
             if !report.warnings.is_empty() {
@@ -752,7 +928,12 @@ impl App {
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
-                        theme::section_heading(ui, "Avisos do scan", theme::SUNSET_GOLD, vice);
+                        theme::section_heading(
+                            ui,
+                            tr(lang, "Avisos do scan", "Scan warnings"),
+                            theme::SUNSET_GOLD,
+                            vice,
+                        );
                         ui.add_space(6.0);
                         for warning in &report.warnings {
                             ui.label(
@@ -769,44 +950,75 @@ impl App {
 
         if trigger_search {
             self.start(
-                "Buscando atualizações nas fontes oficiais…",
+                tr(
+                    lang,
+                    "Buscando atualizações nas fontes oficiais…",
+                    "Checking official update sources…",
+                ),
                 tasks::find_updates,
             );
         }
         if jump_to_problems {
             self.devices_only_problems = true;
+            self.devices_include_optional = false;
             self.tab = Tab::Devices;
+        }
+        if export_report && let Some(report) = self.report.clone() {
+            let paths = self.user_paths.clone();
+            let search = self.search.clone();
+            self.tasks
+                .spawn_blocking(move || tasks::export_markdown_report(paths, report, search));
         }
     }
 
     fn devices(&mut self, ui: &mut Ui) {
         let vice = self.is_vice();
+        let lang = self.lang();
         if self.report.is_none() {
-            ui.label("Faça um scan primeiro.");
+            ui.label(tr(lang, "Faça um scan primeiro.", "Run a scan first."));
             return;
         }
         let mut filter = std::mem::take(&mut self.devices_filter);
         let mut only_problems = self.devices_only_problems;
+        let mut include_optional = self.devices_include_optional;
 
         theme::card_frame(vice)
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("Filtrar dispositivos:").color(if vice {
-                        theme::TEXT_MUTED
-                    } else {
-                        Color32::GRAY
-                    }));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(tr(lang, "Filtrar dispositivos:", "Filter devices:")).color(
+                            if vice {
+                                theme::TEXT_MUTED
+                            } else {
+                                Color32::GRAY
+                            },
+                        ),
+                    );
                     ui.add(
                         egui::TextEdit::singleline(&mut filter)
                             .hint_text("GPU, rede, USB, driver…")
                             .desired_width(240.0),
                     );
-                    if !filter.is_empty() && ui.small_button("Limpar").clicked() {
+                    if !filter.is_empty() && ui.small_button(tr(lang, "Limpar", "Clear")).clicked()
+                    {
                         filter.clear();
                     }
                     ui.separator();
-                    ui.checkbox(&mut only_problems, "Só com problema / sem driver");
+                    ui.checkbox(
+                        &mut only_problems,
+                        tr(
+                            lang,
+                            "Só com problema / sem driver",
+                            "Only issues / missing driver",
+                        ),
+                    );
+                    if only_problems {
+                        ui.checkbox(
+                            &mut include_optional,
+                            tr(lang, "Incluir auxiliares Linux", "Include Linux helpers"),
+                        );
+                    }
                 });
             });
         ui.add_space(10.0);
@@ -815,22 +1027,35 @@ impl App {
         let mut open_lookup: Option<DriverLookup> = None;
         if let Some(report) = &self.report {
             let platform = report.system.platform;
-            let filtered: Vec<_> = report
+            let filtered: Vec<(_, bool)> = report
                 .inventory
                 .devices
                 .iter()
-                .filter(|d| {
-                    if only_problems && matches!(d.status, DeviceStatus::Ok) {
-                        return false;
+                .filter_map(|d| {
+                    let optional = d.status == DeviceStatus::NoDriver
+                        && driver_lookup::lookup(platform, d).likely_optional;
+                    if only_problems {
+                        if matches!(
+                            d.status,
+                            DeviceStatus::Ok | DeviceStatus::Disabled | DeviceStatus::Unknown
+                        ) {
+                            return None;
+                        }
+                        if optional && !include_optional {
+                            return None;
+                        }
                     }
-                    if needle.is_empty() {
-                        return true;
+                    if !needle.is_empty() {
+                        let matches = d.name.to_ascii_lowercase().contains(&needle)
+                            || class_name(&d.class).to_ascii_lowercase().contains(&needle)
+                            || d.driver
+                                .as_ref()
+                                .is_some_and(|drv| drv.name.to_ascii_lowercase().contains(&needle));
+                        if !matches {
+                            return None;
+                        }
                     }
-                    d.name.to_ascii_lowercase().contains(&needle)
-                        || class_name(&d.class).to_ascii_lowercase().contains(&needle)
-                        || d.driver
-                            .as_ref()
-                            .is_some_and(|drv| drv.name.to_ascii_lowercase().contains(&needle))
+                    Some((d, optional))
                 })
                 .collect();
 
@@ -850,14 +1075,14 @@ impl App {
                         .column(Column::remainder())
                         .header(24.0, |mut header| {
                             for title in [
-                                "Classe",
-                                "Dispositivo",
+                                tr(lang, "Classe", "Class"),
+                                tr(lang, "Dispositivo", "Device"),
                                 "Driver",
-                                "Origem",
-                                "Versão",
-                                "Data",
+                                tr(lang, "Origem", "Origin"),
+                                tr(lang, "Versão", "Version"),
+                                tr(lang, "Data", "Date"),
                                 "Status",
-                                "Download / Ajuda",
+                                tr(lang, "Download / Ajuda", "Download / Help"),
                             ] {
                                 header.col(|ui| {
                                     ui.label(RichText::new(title).strong().color(if vice {
@@ -869,12 +1094,13 @@ impl App {
                             }
                         })
                         .body(|mut body| {
-                            for device in filtered {
+                            for (device, optional) in filtered {
                                 let driver = device.driver.as_ref();
-                                let needs_attention = matches!(
-                                    device.status,
-                                    DeviceStatus::NoDriver | DeviceStatus::Error { .. }
-                                );
+                                let needs_attention = !optional
+                                    && matches!(
+                                        device.status,
+                                        DeviceStatus::NoDriver | DeviceStatus::Error { .. }
+                                    );
                                 body.row(28.0, |mut row| {
                                     row.col(|ui| {
                                         ui.label(RichText::new(class_name(&device.class)).color(
@@ -920,13 +1146,17 @@ impl App {
                                         );
                                     });
                                     row.col(|ui| {
-                                        status_badge(ui, &device.status, vice);
+                                        status_badge(ui, &device.status, optional, vice);
                                     });
                                     row.col(|ui| {
                                         let btn_text = if needs_attention {
-                                            RichText::new("Encontrar driver ↗")
-                                                .strong()
-                                                .color(theme::VICE_PINK)
+                                            RichText::new(tr(
+                                                lang,
+                                                "Encontrar driver ↗",
+                                                "Find driver ↗",
+                                            ))
+                                            .strong()
+                                            .color(theme::VICE_PINK)
                                         } else {
                                             RichText::new("Links ↗").color(if vice {
                                                 theme::TEXT_MUTED
@@ -936,9 +1166,11 @@ impl App {
                                         };
                                         if ui
                                             .add(egui::Button::new(btn_text).small())
-                                            .on_hover_text(
+                                            .on_hover_text(tr(
+                                                lang,
                                                 "Abre diagnóstico e links oficiais de download por Hardware ID",
-                                            )
+                                                "Opens diagnostics and official download links by Hardware ID",
+                                            ))
                                             .clicked()
                                         {
                                             open_lookup = Some(driver_lookup::lookup(platform, device));
@@ -956,6 +1188,7 @@ impl App {
         }
         self.devices_filter = filter;
         self.devices_only_problems = only_problems;
+        self.devices_include_optional = include_optional;
     }
 
     fn candidates_table(
@@ -963,27 +1196,32 @@ impl App {
         id: &str,
         candidates: &[&UpdateCandidate],
         selected: &mut BTreeSet<String>,
+        ignored: &BTreeSet<String>,
         vice: bool,
-    ) {
+        lang: ResolvedLang,
+    ) -> Option<CandidateRowAction> {
+        let mut row_action = None;
         ui.push_id(id, |ui| {
             TableBuilder::new(ui)
                 .striped(true)
                 .resizable(true)
                 .max_scroll_height(310.0)
                 .column(Column::auto())
-                .column(Column::initial(290.0).clip(true))
-                .column(Column::initial(135.0).clip(true))
-                .column(Column::initial(230.0).clip(true))
+                .column(Column::initial(260.0).clip(true))
+                .column(Column::initial(125.0).clip(true))
+                .column(Column::initial(200.0).clip(true))
+                .column(Column::auto())
                 .column(Column::auto())
                 .column(Column::remainder())
                 .header(24.0, |mut header| {
                     for title in [
                         "",
-                        "Atualização",
-                        "Fonte",
-                        "Atual → nova",
-                        "Risco",
-                        "Reinício",
+                        tr(lang, "Atualização", "Update"),
+                        tr(lang, "Fonte", "Source"),
+                        tr(lang, "Atual → nova", "Current → new"),
+                        tr(lang, "Risco", "Risk"),
+                        tr(lang, "Reinício", "Reboot"),
+                        tr(lang, "Ações", "Actions"),
                     ] {
                         header.col(|ui| {
                             ui.label(RichText::new(title).strong().color(if vice {
@@ -996,7 +1234,8 @@ impl App {
                 })
                 .body(|mut body| {
                     for candidate in candidates {
-                        body.row(24.0, |mut row| {
+                        let is_ignored = ignored.contains(&candidate.id);
+                        body.row(26.0, |mut row| {
                             row.col(|ui| {
                                 let mut checked = selected.contains(&candidate.id);
                                 if ui.checkbox(&mut checked, "").changed() {
@@ -1008,7 +1247,11 @@ impl App {
                                 }
                             });
                             row.col(|ui| {
-                                let response = ui.label(&candidate.title);
+                                let mut label = RichText::new(&candidate.title);
+                                if is_ignored {
+                                    label = label.strikethrough().color(theme::TEXT_DIM);
+                                }
+                                let response = ui.label(label);
                                 if let Some(description) = &candidate.description {
                                     response
                                         .on_hover_text(format!("{}\n{description}", candidate.id));
@@ -1043,40 +1286,105 @@ impl App {
                             row.col(|ui| {
                                 reboot_badge(ui, candidate.reboot, vice);
                             });
+                            row.col(|ui| {
+                                ui.horizontal(|ui| {
+                                    if ui.small_button("Info").clicked() {
+                                        row_action = Some(CandidateRowAction::ToggleDetails(
+                                            candidate.id.clone(),
+                                        ));
+                                    }
+                                    let ignore_label = if is_ignored {
+                                        tr(lang, "Reexibir", "Unhide")
+                                    } else {
+                                        tr(lang, "Ignorar", "Ignore")
+                                    };
+                                    if ui.small_button(ignore_label).clicked() {
+                                        row_action = Some(CandidateRowAction::ToggleIgnore(
+                                            candidate.id.clone(),
+                                        ));
+                                    }
+                                });
+                            });
                         });
                     }
                 });
         });
+        row_action
     }
 
     fn updates(&mut self, ui: &mut Ui) {
         let vice = self.is_vice();
+        let lang = self.lang();
         let Some(search) = &self.search else {
             theme::card_frame(vice).show(ui, |ui| {
                 ui.vertical(|ui| {
                     theme::section_heading(
                         ui,
-                        "Nenhuma busca executada ainda",
+                        tr(
+                            lang,
+                            "Nenhuma busca executada ainda",
+                            "No update check run yet",
+                        ),
                         theme::VICE_PINK,
                         vice,
                     );
                     ui.add_space(4.0);
                     ui.label(
-                        RichText::new("Consulte os canais oficiais de drivers, firmware e aplicativos para ver o que há disponível.")
-                            .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                        RichText::new(tr(
+                            lang,
+                            "Consulte os canais oficiais de drivers, firmware e aplicativos para ver o que há disponível.",
+                            "Query official channels for drivers, firmware, and applications.",
+                        ))
+                        .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
                     );
                     ui.add_space(8.0);
-                    if theme::gradient_button(ui, "Buscar atualizações", true, vice).clicked() {
-                        self.start(
-                            "Buscando atualizações nas fontes oficiais…",
-                            tasks::find_updates,
-                        );
-                    }
+                    ui.horizontal(|ui| {
+                        if theme::gradient_button(
+                            ui,
+                            tr(lang, "Buscar atualizações", "Check updates"),
+                            true,
+                            vice,
+                        )
+                        .clicked()
+                        {
+                            self.start(
+                                tr(
+                                    lang,
+                                    "Buscando atualizações nas fontes oficiais…",
+                                    "Checking official update sources…",
+                                ),
+                                tasks::find_updates,
+                            );
+                        }
+                        if Platform::current() == Some(Platform::Linux)
+                            && theme::cyan_button(
+                                ui,
+                                tr(lang, "Atualizar índices…", "Refresh indexes…"),
+                                vice,
+                            )
+                            .on_hover_text(tr(
+                                lang,
+                                "Executa apt/dnf/pacman/zypper update e fwupdmgr refresh com revisão prévia",
+                                "Runs package manager & fwupd metadata refresh with review",
+                            ))
+                            .clicked()
+                        {
+                            self.start(
+                                tr(
+                                    lang,
+                                    "Montando plano de atualização de índices…",
+                                    "Building index refresh plan…",
+                                ),
+                                tasks::plan_refresh,
+                            );
+                        }
+                    });
                 });
             });
             return;
         };
 
+        let mut trigger_refresh = false;
         // Faixa visual de status das fontes consultadas.
         theme::card_frame(vice)
             .inner_margin(Margin::symmetric(14, 10))
@@ -1117,15 +1425,32 @@ impl App {
                             color.gamma_multiply(0.55),
                         );
                     }
+                    if Platform::current() == Some(Platform::Linux)
+                        && self.busy.is_none()
+                        && ui
+                            .small_button(tr(lang, "↻ Atualizar índices…", "↻ Refresh indexes…"))
+                            .on_hover_text(tr(
+                                lang,
+                                "Atualiza metadados dos repositórios da distro e do LVFS/fwupd",
+                                "Refreshes distro package lists and LVFS/fwupd metadata",
+                            ))
+                            .clicked()
+                    {
+                        trigger_refresh = true;
+                    }
                 });
                 ui.collapsing(
-                    RichText::new(format!("Detalhes das {} fontes", search.sources.len()))
-                        .small()
-                        .color(if vice {
-                            theme::TEXT_MUTED
-                        } else {
-                            Color32::GRAY
-                        }),
+                    RichText::new(format!(
+                        "{} ({})",
+                        tr(lang, "Detalhes das fontes", "Source details"),
+                        search.sources.len()
+                    ))
+                    .small()
+                    .color(if vice {
+                        theme::TEXT_MUTED
+                    } else {
+                        Color32::GRAY
+                    }),
                     |ui| {
                         for source in &search.sources {
                             let state = match (&source.error, &source.availability) {
@@ -1145,6 +1470,17 @@ impl App {
                     },
                 );
             });
+        if trigger_refresh {
+            self.start(
+                tr(
+                    lang,
+                    "Montando plano de atualização de índices…",
+                    "Building index refresh plan…",
+                ),
+                tasks::plan_refresh,
+            );
+            return;
+        }
 
         let source_warnings: Vec<String> = search
             .sources
@@ -1173,9 +1509,13 @@ impl App {
             ui.add_space(12.0);
             theme::card_frame(vice).show(ui, |ui| {
                 ui.label(
-                    RichText::new("✓ Tudo em dia: nenhuma atualização disponível.")
-                        .strong()
-                        .color(theme::PALM_MINT),
+                    RichText::new(tr(
+                        lang,
+                        "✓ Tudo em dia: nenhuma atualização disponível.",
+                        "✓ Everything up to date: no updates available.",
+                    ))
+                    .strong()
+                    .color(theme::PALM_MINT),
                 );
             });
             return;
@@ -1183,25 +1523,47 @@ impl App {
 
         ui.add_space(10.0);
         let mut filter = std::mem::take(&mut self.updates_filter);
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("Filtrar:").color(if vice {
-                theme::TEXT_MUTED
-            } else {
-                Color32::GRAY
-            }));
+        let mut show_ignored = self.show_ignored;
+        let ignored_in_search = search
+            .candidates
+            .iter()
+            .filter(|c| self.settings.ignored_updates.contains(&c.id))
+            .count();
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new(tr(lang, "Filtrar:", "Filter:")).color(if vice {
+                    theme::TEXT_MUTED
+                } else {
+                    Color32::GRAY
+                }),
+            );
             ui.add(
                 egui::TextEdit::singleline(&mut filter)
-                    .hint_text("nome, ID ou fonte (snap, winget, choco, apt…) ")
+                    .hint_text("nome, ID ou fonte (snap, winget, choco, scoop, apt…)")
                     .desired_width(300.0),
             );
-            if !filter.is_empty() && ui.small_button("Limpar").clicked() {
+            if !filter.is_empty() && ui.small_button(tr(lang, "Limpar", "Clear")).clicked() {
                 filter.clear();
+            }
+            if ignored_in_search > 0 || !self.settings.ignored_updates.is_empty() {
+                ui.separator();
+                ui.checkbox(
+                    &mut show_ignored,
+                    format!(
+                        "{} ({ignored_in_search})",
+                        tr(lang, "Mostrar ignorados", "Show ignored")
+                    ),
+                );
             }
         });
         ui.add_space(8.0);
 
         let needle = filter.trim().to_ascii_lowercase();
+        let ignored_set = &self.settings.ignored_updates;
         let matches_filter = |c: &&UpdateCandidate| {
+            if !show_ignored && ignored_set.contains(&c.id) {
+                return false;
+            }
             needle.is_empty()
                 || c.title.to_ascii_lowercase().contains(&needle)
                 || c.id.to_ascii_lowercase().contains(&needle)
@@ -1215,28 +1577,103 @@ impl App {
             .filter(matches_filter)
             .partition(|c| c.locator.kind().is_app_source());
         let mut selected = std::mem::take(&mut self.selected);
+        let mut row_action: Option<CandidateRowAction> = None;
+        let mut close_details = false;
+        let detail_item = self
+            .detail_candidate
+            .as_deref()
+            .and_then(|id| search.candidates.iter().find(|c| c.id == id));
 
         let dock_height = 56.0;
         let scroll_h = (ui.available_height() - dock_height).max(160.0);
         egui::ScrollArea::vertical()
             .max_height(scroll_h)
             .show(ui, |ui| {
+                if let Some(c) = detail_item {
+                    Frame::new()
+                        .fill(theme::VICE_CYAN.gamma_multiply(0.08))
+                        .stroke(Stroke::new(1.0, theme::VICE_CYAN.gamma_multiply(0.50)))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::same(12))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("ℹ {}", c.title))
+                                        .strong()
+                                        .color(theme::VICE_CYAN),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button(tr(lang, "Fechar", "Close")).clicked() {
+                                            close_details = true;
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.monospace(&c.id);
+                                ui.label("·");
+                                ui.label(source_name(c.locator.kind()));
+                                ui.label("·");
+                                ui.monospace(format!(
+                                    "{} → {}",
+                                    c.current_version.as_deref().unwrap_or("?"),
+                                    c.available_version.as_deref().unwrap_or("?")
+                                ));
+                                if let Some(bytes) = c.download_size {
+                                    ui.label("·");
+                                    ui.label(size_text(bytes));
+                                }
+                                if let Some(date) = c.release_date {
+                                    ui.label("·");
+                                    ui.label(date.to_string());
+                                }
+                                if let Some(urgency) = c.urgency {
+                                    ui.label("·");
+                                    ui.label(format!("{urgency:?}"));
+                                }
+                            });
+                            if let Some(desc) = &c.description {
+                                ui.add_space(4.0);
+                                ui.label(desc);
+                            }
+                        });
+                    ui.add_space(10.0);
+                }
                 if !drivers.is_empty() {
                     theme::card_frame(vice).show(ui, |ui| {
                         theme::section_heading(
                             ui,
-                            &format!("Drivers e firmware ({})", drivers.len()),
+                            &format!(
+                                "{} ({})",
+                                tr(lang, "Drivers e firmware", "Drivers & firmware"),
+                                drivers.len()
+                            ),
                             theme::SUNSET_CORAL,
                             vice,
                         );
                         ui.add_space(6.0);
-                        Self::candidates_table(ui, "drivers", &drivers, &mut selected, vice);
+                        if let Some(act) = Self::candidates_table(
+                            ui,
+                            "drivers",
+                            &drivers,
+                            &mut selected,
+                            ignored_set,
+                            vice,
+                            lang,
+                        ) {
+                            row_action = Some(act);
+                        }
                         if drivers.iter().any(|c| c.risk == RiskLevel::High) {
                             ui.add_space(4.0);
                             ui.label(
-                                RichText::new(
+                                RichText::new(tr(
+                                    lang,
                                     "⚠ Itens de risco ALTO (firmware de sistema) ficam desmarcados por padrão.",
-                                )
+                                    "⚠ HIGH risk items (system firmware) stay unchecked by default.",
+                                ))
                                 .small()
                                 .color(theme::SUNSET_GOLD),
                             );
@@ -1248,17 +1685,35 @@ impl App {
                     theme::card_frame(vice).show(ui, |ui| {
                         theme::section_heading(
                             ui,
-                            &format!("Aplicativos ({})", apps.len()),
+                            &format!(
+                                "{} ({})",
+                                tr(lang, "Aplicativos", "Applications"),
+                                apps.len()
+                            ),
                             theme::VICE_CYAN,
                             vice,
                         );
                         ui.add_space(6.0);
-                        Self::candidates_table(ui, "apps", &apps, &mut selected, vice);
+                        if let Some(act) = Self::candidates_table(
+                            ui,
+                            "apps",
+                            &apps,
+                            &mut selected,
+                            ignored_set,
+                            vice,
+                            lang,
+                        ) {
+                            row_action = Some(act);
+                        }
                     });
                 }
                 if drivers.is_empty() && apps.is_empty() {
                     theme::card_frame(vice).show(ui, |ui| {
-                        ui.label("Nenhuma atualização corresponde ao filtro.");
+                        ui.label(tr(
+                            lang,
+                            "Nenhuma atualização corresponde ao filtro.",
+                            "No updates match the current filter.",
+                        ));
                     });
                 }
             });
@@ -1266,19 +1721,27 @@ impl App {
         let all_safe: Vec<String> = search
             .candidates
             .iter()
-            .filter(|c| c.risk != RiskLevel::High)
+            .filter(|c| c.risk != RiskLevel::High && !ignored_set.contains(&c.id))
             .map(|c| c.id.clone())
             .collect();
         let drivers_safe: Vec<String> = search
             .candidates
             .iter()
-            .filter(|c| !c.locator.kind().is_app_source() && c.risk != RiskLevel::High)
+            .filter(|c| {
+                !c.locator.kind().is_app_source()
+                    && c.risk != RiskLevel::High
+                    && !ignored_set.contains(&c.id)
+            })
             .map(|c| c.id.clone())
             .collect();
         let apps_safe: Vec<String> = search
             .candidates
             .iter()
-            .filter(|c| c.locator.kind().is_app_source() && c.risk != RiskLevel::High)
+            .filter(|c| {
+                c.locator.kind().is_app_source()
+                    && c.risk != RiskLevel::High
+                    && !ignored_set.contains(&c.id)
+            })
             .map(|c| c.id.clone())
             .collect();
         let chosen: Vec<UpdateCandidate> = search
@@ -1288,7 +1751,32 @@ impl App {
             .cloned()
             .collect();
         self.updates_filter = filter;
+        self.show_ignored = show_ignored;
         self.selected = selected;
+
+        if close_details {
+            self.detail_candidate = None;
+        }
+        match row_action {
+            Some(CandidateRowAction::ToggleDetails(id)) => {
+                if self.detail_candidate.as_deref() == Some(id.as_str()) {
+                    self.detail_candidate = None;
+                } else {
+                    self.detail_candidate = Some(id);
+                }
+            }
+            Some(CandidateRowAction::ToggleIgnore(id)) => {
+                if self.settings.ignored_updates.contains(&id) {
+                    self.settings.ignored_updates.remove(&id);
+                } else {
+                    self.settings.ignored_updates.insert(id.clone());
+                    self.selected.remove(&id);
+                }
+                self.settings
+                    .save(self.user_paths.as_ref().map(|p| p.config.as_path()));
+            }
+            None => {}
+        }
 
         ui.add_space(8.0);
         // Barra inferior de ações em destaque.
@@ -1296,26 +1784,37 @@ impl App {
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if ui.button("Marcar todos (seguros)").clicked() {
+                    if ui
+                        .button(tr(lang, "Marcar todos (seguros)", "Select all (safe)"))
+                        .clicked()
+                    {
                         self.selected = all_safe.into_iter().collect();
                     }
-                    if ui.button("Só drivers").clicked() {
+                    if ui.button(tr(lang, "Só drivers", "Drivers only")).clicked() {
                         self.selected = drivers_safe.into_iter().collect();
                     }
-                    if ui.button("Só apps").clicked() {
+                    if ui.button(tr(lang, "Só apps", "Apps only")).clicked() {
                         self.selected = apps_safe.into_iter().collect();
                     }
-                    if ui.button("Desmarcar").clicked() {
+                    if ui.button(tr(lang, "Desmarcar", "Clear")).clicked() {
                         self.selected.clear();
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let enabled = !chosen.is_empty() && self.busy.is_none();
-                        let label = format!("Revisar e atualizar ({})…", chosen.len());
+                        let label = format!(
+                            "{} ({})…",
+                            tr(lang, "Revisar e atualizar", "Review & update"),
+                            chosen.len()
+                        );
                         if theme::gradient_button(ui, &label, enabled, vice).clicked()
                             && let Some(report) = self.report.clone()
                         {
                             self.start(
-                                "Montando o plano (backup + atualização)…",
+                                tr(
+                                    lang,
+                                    "Montando o plano (backup + atualização)…",
+                                    "Building plan (backup + update)…",
+                                ),
                                 move |services, ctx| {
                                     tasks::plan_update(services, report, chosen, ctx)
                                 },
@@ -1512,9 +2011,58 @@ impl App {
         }
     }
 
-    fn log_tab(&self, ui: &mut Ui) {
+    fn log_tab(&mut self, ui: &mut Ui) {
         let vice = self.is_vice();
-        theme::section_heading(ui, "Registro de execução", theme::VICE_CYAN, vice);
+        let lang = self.lang();
+        ui.horizontal(|ui| {
+            theme::section_heading(
+                ui,
+                tr(lang, "Registro de execução", "Execution log"),
+                theme::VICE_CYAN,
+                vice,
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(
+                        !self.log.is_empty(),
+                        egui::Button::new(tr(lang, "Limpar", "Clear")).small(),
+                    )
+                    .clicked()
+                {
+                    self.log.clear();
+                    self.log_copied = false;
+                }
+                if ui
+                    .add_enabled(
+                        !self.log.is_empty(),
+                        egui::Button::new(tr(lang, "Copiar log", "Copy log")).small(),
+                    )
+                    .clicked()
+                {
+                    ui.ctx().copy_text(self.log.join("\n"));
+                    self.log_copied = true;
+                }
+                if self.log_copied {
+                    ui.label(
+                        RichText::new(tr(lang, "Copiado ✓", "Copied ✓"))
+                            .small()
+                            .color(theme::PALM_MINT),
+                    );
+                }
+            });
+        });
+        if let Some((done, total)) = self.progress_steps
+            && total > 0
+        {
+            ui.add_space(6.0);
+            let frac = done as f32 / total as f32;
+            let pct = (frac * 100.0).round() as u32;
+            let label = format!(
+                "{} {done}/{total} ({pct}%)",
+                tr(lang, "Progresso:", "Progress:")
+            );
+            theme::progress_bar(ui, frac, &label, vice);
+        }
         ui.add_space(8.0);
         theme::terminal_frame(vice).show(ui, |ui| {
             egui::ScrollArea::vertical()
@@ -1522,7 +2070,10 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     if self.log.is_empty() {
-                        ui.monospace(RichText::new("Aguardando eventos…").color(theme::TEXT_DIM));
+                        ui.monospace(
+                            RichText::new(tr(lang, "Aguardando eventos…", "Waiting for events…"))
+                                .color(theme::TEXT_DIM),
+                        );
                     }
                     for line in &self.log {
                         let color = if !vice {
@@ -1551,17 +2102,30 @@ impl App {
 
     fn settings_tab(&mut self, ui: &mut Ui) {
         let vice = self.is_vice();
+        let lang = self.lang();
         let before = self.settings.clone();
 
         egui::ScrollArea::vertical().show(ui, |ui| {
-            // Cartão de Aparência / Tema.
+            // Cartão de Aparência / Tema / Idioma.
             theme::card_frame(vice).show(ui, |ui| {
-                theme::section_heading(ui, "Aparência", theme::VICE_PINK, vice);
+                theme::section_heading(
+                    ui,
+                    tr(lang, "Aparência e idioma", "Appearance & language"),
+                    theme::VICE_PINK,
+                    vice,
+                );
                 ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Tema da interface:");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr(lang, "Tema da interface:", "Interface theme:"));
                     for mode in [ThemeMode::ViceSunset, ThemeMode::Classic] {
                         ui.selectable_value(&mut self.settings.theme, mode, mode.label());
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr(lang, "Idioma:", "Language:"));
+                    for choice in [Language::Auto, Language::PtBr, Language::EnUs] {
+                        ui.selectable_value(&mut self.settings.language, choice, choice.label());
                     }
                 });
             });
@@ -1569,17 +2133,104 @@ impl App {
 
             // Cartão Geral.
             theme::card_frame(vice).show(ui, |ui| {
-                theme::section_heading(ui, "Geral", theme::VICE_CYAN, vice);
+                theme::section_heading(ui, tr(lang, "Geral", "General"), theme::VICE_CYAN, vice);
                 ui.add_space(6.0);
                 ui.checkbox(
                     &mut self.settings.include_apps,
-                    "Mostrar e atualizar aplicativos (winget, Chocolatey, Snap, Flatpak, Homebrew, pacotes do sistema)",
+                    tr(
+                        lang,
+                        "Mostrar e atualizar aplicativos (winget, Chocolatey, Scoop, Snap, Flatpak, Homebrew, pacotes do sistema)",
+                        "Show and update applications (winget, Chocolatey, Scoop, Snap, Flatpak, Homebrew, system packages)",
+                    ),
                 );
                 ui.checkbox(
                     &mut self.settings.check_self_update,
-                    "Procurar versão nova do DriverCalango ao abrir",
+                    tr(
+                        lang,
+                        "Procurar versão nova do DriverCalango ao abrir",
+                        "Check for new DriverCalango releases on startup",
+                    ),
                 );
+                if !self.settings.ignored_updates.is_empty() {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "{}: {}",
+                            tr(lang, "Atualizações ignoradas", "Ignored updates"),
+                            self.settings.ignored_updates.len()
+                        ));
+                        if ui
+                            .small_button(tr(lang, "Restaurar todas", "Restore all"))
+                            .clicked()
+                        {
+                            self.settings.ignored_updates.clear();
+                        }
+                    });
+                }
             });
+            ui.add_space(10.0);
+
+            // Cartão de Retenção de backups.
+            theme::card_frame(vice).show(ui, |ui| {
+                theme::section_heading(
+                    ui,
+                    tr(lang, "Retenção de backups", "Backup retention"),
+                    theme::SUNSET_GOLD,
+                    vice,
+                );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(tr(lang, "Manter últimos:", "Keep latest:"));
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.backup_keep_last)
+                            .range(1..=100)
+                            .suffix(" backup(s)"),
+                    );
+                    ui.separator();
+                    ui.label(tr(lang, "Limite de espaço:", "Size limit:"));
+                    ui.add(
+                        egui::DragValue::new(&mut self.settings.backup_max_gib)
+                            .range(0..=500)
+                            .suffix(" GiB"),
+                    );
+                    ui.label(
+                        RichText::new(tr(lang, "(0 = sem limite)", "(0 = unlimited)"))
+                            .small()
+                            .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                    );
+                });
+            });
+
+            if Platform::current() == Some(Platform::Linux) {
+                ui.add_space(10.0);
+                theme::card_frame(vice).show(ui, |ui| {
+                    theme::section_heading(ui, "Linux", theme::PALM_MINT, vice);
+                    ui.add_space(6.0);
+                    if theme::cyan_button(
+                        ui,
+                        tr(
+                            lang,
+                            "Instalar atalho no menu de aplicativos",
+                            "Install desktop application shortcut",
+                        ),
+                        vice,
+                    )
+                    .clicked()
+                    {
+                        self.tasks
+                            .spawn_blocking(tasks::install_linux_desktop_shortcut);
+                    }
+                    ui.label(
+                        RichText::new(tr(
+                            lang,
+                            "Cria ~/.local/share/applications/drivercalango.desktop e o ícone SVG para abrir pelo menu do sistema.",
+                            "Creates ~/.local/share/applications/drivercalango.desktop and SVG icon.",
+                        ))
+                        .small()
+                        .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
+                    );
+                });
+            }
 
             if Platform::current() == Some(Platform::Windows) {
                 ui.add_space(10.0);
@@ -1587,11 +2238,21 @@ impl App {
                     theme::section_heading(ui, "Windows", theme::SUNSET_CORAL, vice);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
-                        ui.label("Pasta de drivers baixados do fabricante (.inf):");
+                        ui.label(tr(
+                            lang,
+                            "Pasta de drivers baixados (.inf, .zip ou .cab):",
+                            "Local driver folder (.inf, .zip, or .cab):",
+                        ));
                         ui.text_edit_singleline(&mut self.settings.inf_dir);
+                        if ui
+                            .button(tr(lang, "Escolher pasta…", "Browse…"))
+                            .clicked()
+                        {
+                            self.tasks.spawn_blocking(tasks::pick_folder_windows);
+                        }
                     });
                     ui.label(
-                        RichText::new("Só pacotes com assinatura WHQL/atestação da Microsoft são instalados; o DriverCalango copia o pacote para uma pasta protegida e verifica a cópia.")
+                        RichText::new("Só pacotes com assinatura WHQL/atestação da Microsoft são instalados; arquivos .zip/.cab são extraídos em área temporária e o catálogo .cat é verificado contra os arquivos do pacote.")
                             .small()
                             .color(if vice { theme::TEXT_MUTED } else { Color32::GRAY }),
                     );
@@ -1616,7 +2277,12 @@ impl App {
 
             ui.add_space(10.0);
             theme::card_frame(vice).show(ui, |ui| {
-                theme::section_heading(ui, "Pastas e versão", theme::LEONIDA_VIOLET, vice);
+                theme::section_heading(
+                    ui,
+                    tr(lang, "Pastas e versão", "Paths & version"),
+                    theme::LEONIDA_VIOLET,
+                    vice,
+                );
                 ui.add_space(6.0);
                 if let Some(paths) = &self.user_paths {
                     ui.label(format!("Logs: {}", paths.logs.display()));
@@ -1657,20 +2323,39 @@ impl App {
     /// Janela de revisão: exatamente o que será executado, antes de pedir a elevação.
     fn review(&mut self, ctx: &egui::Context) {
         let vice = self.is_vice();
+        let lang = self.lang();
         let Some(planned) = &self.planned else {
             return;
         };
         let mut decision: Option<bool> = None;
         let is_delete = matches!(planned.kind, PlanKind::DeleteBackups(_));
         let title = match &planned.kind {
-            PlanKind::Update => "Revisar a atualização".to_owned(),
-            PlanKind::Backup => "Revisar o backup".to_owned(),
-            PlanKind::Rollback(id) => format!("Revisar a restauração do backup {id}"),
+            PlanKind::Update => tr(lang, "Revisar a atualização", "Review update").to_owned(),
+            PlanKind::Backup => tr(lang, "Revisar o backup", "Review backup").to_owned(),
+            PlanKind::Refresh => tr(
+                lang,
+                "Atualizar índices e metadados",
+                "Refresh package & firmware indexes",
+            )
+            .to_owned(),
+            PlanKind::Rollback(id) => format!(
+                "{} {id}",
+                tr(
+                    lang,
+                    "Revisar a restauração do backup",
+                    "Review backup restore"
+                )
+            ),
             PlanKind::DeleteBackups(ids) => {
                 if ids.len() == 1 {
-                    format!("Apagar backup {}", ids[0])
+                    format!("{} {}", tr(lang, "Apagar backup", "Delete backup"), ids[0])
                 } else {
-                    format!("Apagar {} backups antigos", ids.len())
+                    format!(
+                        "{} {} {}",
+                        tr(lang, "Apagar", "Delete"),
+                        ids.len(),
+                        tr(lang, "backups antigos", "old backups")
+                    )
                 }
             }
         };
@@ -1795,11 +2480,26 @@ impl App {
         match decision {
             Some(true) => {
                 if let Some(planned) = self.planned.take() {
-                    let busy_label = if matches!(planned.kind, PlanKind::DeleteBackups(_)) {
-                        "Apagando backup(s)…"
-                    } else {
-                        "Aplicando (backup primeiro)…"
+                    let busy_label = match planned.kind {
+                        PlanKind::DeleteBackups(_) => {
+                            tr(lang, "Apagando backup(s)…", "Deleting backup(s)…")
+                        }
+                        PlanKind::Refresh => {
+                            tr(lang, "Atualizando índices…", "Refreshing indexes…")
+                        }
+                        _ => tr(
+                            lang,
+                            "Aplicando (backup primeiro)…",
+                            "Applying (backup first)…",
+                        ),
                     };
+                    let total_actions = planned
+                        .plan
+                        .elevated
+                        .as_ref()
+                        .map_or(0, |p| p.actions.len())
+                        + planned.plan.user.as_ref().map_or(0, |p| p.actions.len());
+                    self.progress_steps = (total_actions > 0).then_some((0, total_actions));
                     self.tab = Tab::Log;
                     self.start(busy_label, move |services, ctx| {
                         tasks::apply(services, planned, ctx)
@@ -2030,30 +2730,34 @@ impl App {
     fn tab_badge(&self, tab: Tab) -> Option<(String, Color32)> {
         match tab {
             Tab::Devices => {
-                let problems = self
-                    .report
-                    .as_ref()?
+                let report = self.report.as_ref()?;
+                let platform = report.system.platform;
+                let problems = report
                     .inventory
                     .devices
                     .iter()
-                    .filter(|d| {
-                        matches!(
-                            d.status,
-                            DeviceStatus::NoDriver | DeviceStatus::Error { .. }
-                        )
+                    .filter(|d| match d.status {
+                        DeviceStatus::Error { .. } => true,
+                        DeviceStatus::NoDriver => {
+                            !driver_lookup::lookup(platform, d).likely_optional
+                        }
+                        _ => false,
                     })
                     .count();
                 if problems > 0 {
                     Some((problems.to_string(), theme::SUNSET_GOLD))
                 } else {
-                    Some((
-                        self.report.as_ref()?.inventory.devices.len().to_string(),
-                        theme::VICE_CYAN,
-                    ))
+                    Some((report.inventory.devices.len().to_string(), theme::VICE_CYAN))
                 }
             }
             Tab::Updates => {
-                let count = self.search.as_ref()?.candidates.len();
+                let count = self
+                    .search
+                    .as_ref()?
+                    .candidates
+                    .iter()
+                    .filter(|c| !self.settings.ignored_updates.contains(&c.id))
+                    .count();
                 Some((
                     count.to_string(),
                     if count > 0 {
@@ -2251,7 +2955,9 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
-                    for (tab, label) in Tab::ALL {
+                    let lang = self.lang();
+                    for tab in Tab::ALL {
+                        let label = tab.label(lang);
                         let badge = self.tab_badge(tab);
                         let badge_ref = badge.as_ref().map(|(s, c)| (s.as_str(), *c));
                         if theme::sidebar_tab(ui, self.tab == tab, label, badge_ref, vice).clicked()

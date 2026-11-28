@@ -42,6 +42,7 @@ pub enum PlanKind {
     Backup,
     Rollback(BackupId),
     DeleteBackups(Vec<BackupId>),
+    Refresh,
 }
 
 #[derive(Debug)]
@@ -55,6 +56,8 @@ pub enum Msg {
     Verified(Result<String, String>),
     SelfUpdate(Result<Option<calango_updater::Release>, String>),
     SelfUpdateInstalled(Result<String, String>),
+    Info(Result<String, String>),
+    FolderPicked(Option<String>),
 }
 
 /// Progresso das operações → canal da interface.
@@ -170,6 +173,7 @@ impl Services {
             backend,
             EngineConfig {
                 allow_without_restore_point: settings.allow_without_restore_point,
+                retention: settings.retention_policy(),
                 ..EngineConfig::default()
             },
         );
@@ -432,6 +436,173 @@ pub fn verify_backup(id: BackupId) -> Msg {
             })
             .map_err(|e| format!("Backup {id}: {e}")),
     )
+}
+
+pub async fn plan_refresh(services: Services, ctx: OpContext) -> Msg {
+    let result = async {
+        let engine = services.engine()?;
+        let report = engine.probe(&ctx).await?.into_minimal_report();
+        let plan = engine.plan_refresh_index(&report)?;
+        let preview = engine.preview(&plan, &ctx).await?;
+        anyhow::Ok(Planned {
+            kind: PlanKind::Refresh,
+            plan: UpdatePlan {
+                elevated: Some(plan),
+                user: None,
+            },
+            preview: UpdatePreview {
+                elevated: Some(preview),
+                user: None,
+            },
+            report,
+        })
+    }
+    .await;
+    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
+}
+
+pub fn export_markdown_report(
+    user_paths: Option<UserPaths>,
+    report: ScanReport,
+    search: Option<UpdateSearch>,
+) -> Msg {
+    let res: Result<String> = (|| {
+        let base = user_paths
+            .map(|p| p.data.join("reports"))
+            .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-reports"));
+        std::fs::create_dir_all(&base).context("não foi possível criar pasta de relatórios")?;
+        let ts = report.finished_at.strftime("%Y%m%d-%H%M%SZ");
+        let path = base.join(format!("relatorio-{ts}.md"));
+        let mut md = String::new();
+        use std::fmt::Write as _;
+        let _ = writeln!(md, "# Relatório DriverCalango");
+        let _ = writeln!(md);
+        let _ = writeln!(
+            md,
+            "- **Sistema:** {} {} ({})",
+            report.system.os_name, report.system.os_version, report.system.arch
+        );
+        if let Some(k) = &report.system.kernel {
+            let _ = writeln!(md, "- **Kernel:** {k}");
+        }
+        if let Some(sb) = report.capabilities.secure_boot {
+            let _ = writeln!(
+                md,
+                "- **Secure Boot (UEFI):** {}",
+                if sb { "ativo" } else { "desativado" }
+            );
+        }
+        let _ = writeln!(
+            md,
+            "- **Dispositivos:** {} · **Firmware:** {} · **Apps inventariados:** {}",
+            report.inventory.devices.len(),
+            report.inventory.firmware.len(),
+            report.inventory.system_packages.len() + report.inventory.applications.len()
+        );
+        let _ = writeln!(md);
+        let _ = writeln!(md, "## Dispositivos");
+        let _ = writeln!(md, "| Classe | Dispositivo | Driver | Versão | Status |");
+        let _ = writeln!(md, "|---|---|---|---|---|");
+        for dev in &report.inventory.devices {
+            let drv = dev.driver.as_ref();
+            let _ = writeln!(
+                md,
+                "| {:?} | {} | {} | {} | {:?} |",
+                dev.class,
+                dev.name.replace('|', "/"),
+                drv.map(|d| d.name.as_str()).unwrap_or("-"),
+                drv.and_then(|d| d.version.as_deref()).unwrap_or("-"),
+                dev.status
+            );
+        }
+        if let Some(search) = search {
+            let _ = writeln!(md);
+            let _ = writeln!(md, "## Atualizações ({})", search.candidates.len());
+            if !search.candidates.is_empty() {
+                let _ = writeln!(md, "| ID | Título | Atual → Nova | Risco |");
+                let _ = writeln!(md, "|---|---|---|---|");
+                for c in &search.candidates {
+                    let _ = writeln!(
+                        md,
+                        "| `{}` | {} | {} → {} | {:?} |",
+                        c.id,
+                        c.title.replace('|', "/"),
+                        c.current_version.as_deref().unwrap_or("?"),
+                        c.available_version.as_deref().unwrap_or("?"),
+                        c.risk
+                    );
+                }
+            }
+        }
+        std::fs::write(&path, md).context("falha ao gravar relatório")?;
+        Ok(format!("Relatório salvo em: {}", path.display()))
+    })();
+    Msg::Info(res.map_err(|e| text(&e)))
+}
+
+pub fn install_linux_desktop_shortcut() -> Msg {
+    let res: Result<String> = (|| {
+        let exe = std::env::current_exe().context("executável atual não encontrado")?;
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .context("variável HOME indisponível")?;
+        let apps_dir = home.join(".local/share/applications");
+        let icons_dir = home.join(".local/share/icons/hicolor/scalable/apps");
+        std::fs::create_dir_all(&apps_dir)?;
+        std::fs::create_dir_all(&icons_dir)?;
+        let icon_path = icons_dir.join("drivercalango.svg");
+        std::fs::write(
+            &icon_path,
+            include_str!("../../../packaging/linux/drivercalango.svg"),
+        )?;
+        let desktop_path = apps_dir.join("drivercalango.desktop");
+        let exec_escaped = exe.to_string_lossy().replace('"', "\\\"");
+        let desktop = format!(
+            "[Desktop Entry]\n\
+Type=Application\n\
+Name=DriverCalango\n\
+GenericName=Atualizador de drivers e apps\n\
+Comment=Detecta, faz backup e atualiza drivers, firmware e aplicativos por canais oficiais\n\
+Exec=\"{exec_escaped}\"\n\
+Icon=drivercalango\n\
+Terminal=false\n\
+Categories=System;Settings;HardwareSettings;\n\
+Keywords=driver;firmware;fwupd;update;atualização;\n\
+StartupWMClass=drivercalango\n"
+        );
+        std::fs::write(&desktop_path, desktop)?;
+        Ok(format!(
+            "Atalho instalado no menu do sistema: {}",
+            desktop_path.display()
+        ))
+    })();
+    Msg::Info(res.map_err(|e| text(&e)))
+}
+
+#[cfg(windows)]
+pub fn pick_folder_windows() -> Msg {
+    use std::process::Command;
+    let ps = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = "Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+        $d.Description = 'Selecione a pasta com drivers (.inf, .zip ou .cab)'; \
+        if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }";
+    let picked = Command::new(ps)
+        .args(["-NoLogo", "-NoProfile", "-STA", "-Command", script])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Msg::FolderPicked(picked)
+}
+
+#[cfg(not(windows))]
+pub fn pick_folder_windows() -> Msg {
+    Msg::FolderPicked(None)
 }
 
 pub fn check_self_update() -> Msg {
