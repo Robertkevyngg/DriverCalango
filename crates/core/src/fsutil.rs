@@ -282,21 +282,30 @@ pub fn copy_tree(from: &Path, to: &Path, limits: CopyLimits) -> Result<u64> {
             if !meta.is_file() {
                 continue;
             }
-            bytes += meta.len();
-            if bytes > limits.max_bytes {
+            let remaining = limits.max_bytes.saturating_sub(bytes);
+            if meta.len() > remaining {
                 return Err(CoreError::Policy(format!(
                     "{} passa de {} bytes; coloque cada pacote de driver numa pasta própria",
                     from.display(),
                     limits.max_bytes
                 )));
             }
-            let mut input = open_nofollow(&source)?;
+            let input = open_nofollow(&source)?;
             let mut output = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&dest)
                 .map_err(io_error(&dest))?;
-            io::copy(&mut input, &mut output).map_err(io_error(&dest))?;
+            let copied = io::copy(&mut input.take(remaining.saturating_add(1)), &mut output)
+                .map_err(io_error(&dest))?;
+            if copied > remaining {
+                return Err(CoreError::Policy(format!(
+                    "{} cresceu além de {} bytes durante a cópia",
+                    from.display(),
+                    limits.max_bytes
+                )));
+            }
+            bytes = bytes.saturating_add(copied);
             output.sync_all().map_err(io_error(&dest))?;
         }
     }

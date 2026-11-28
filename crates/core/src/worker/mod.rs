@@ -36,6 +36,7 @@ use crate::paths::SystemPaths;
 use crate::plan::{ExecutionPlan, ExecutionReport, PlanId, PlanOutcome};
 use crate::platform::{BackendEnv, native_backend};
 use crate::progress::{OpContext, ProgressEvent, ProgressSink};
+use crate::validate::Sha256Digest;
 use protocol::{EVENTS_FILE, MAX_PLAN_BYTES, REPORT_FILE, exit};
 
 /// De onde vem o plano.
@@ -43,9 +44,13 @@ use protocol::{EVENTS_FILE, MAX_PLAN_BYTES, REPORT_FILE, exit};
 pub enum WorkerInput {
     /// Linux: stdin; eventos e relatório no stdout.
     Stdin,
-    /// Windows: arquivo do plano (pasta do usuário) e id da execução, que nomeia a pasta
-    /// `runs\<id>\` onde ficam eventos e relatório.
-    PlanFile { path: PathBuf, run_id: Uuid },
+    /// Windows: arquivo do plano (pasta do usuário), id da execução (que nomeia `runs\<id>\`)
+    /// e SHA-256 esperado do JSON (impede troca do arquivo enquanto o UAC aguarda aprovação).
+    PlanFile {
+        path: PathBuf,
+        run_id: Uuid,
+        plan_sha256: Sha256Digest,
+    },
 }
 
 impl WorkerInput {
@@ -54,13 +59,17 @@ impl WorkerInput {
         let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
         match args.as_slice() {
             ["--stdin"] => Ok(Self::Stdin),
-            ["--plan-file", path, "--run-id", id] => Ok(Self::PlanFile {
+            ["--plan-file", path, "--run-id", id, "--plan-sha256", digest] => Ok(Self::PlanFile {
                 path: PathBuf::from(path),
                 run_id: Uuid::parse_str(id).map_err(|_| "--run-id inválido".to_owned())?,
+                plan_sha256: digest
+                    .parse::<Sha256Digest>()
+                    .map_err(|_| "--plan-sha256 inválido".to_owned())?,
             }),
-            _ => {
-                Err("uso: __worker --stdin | __worker --plan-file <arquivo> --run-id <uuid>".into())
-            }
+            _ => Err(
+                "uso: __worker --stdin | __worker --plan-file <arquivo> --run-id <uuid> --plan-sha256 <hex>"
+                    .into(),
+            ),
         }
     }
 
@@ -68,12 +77,18 @@ impl WorkerInput {
     pub fn to_args(&self) -> Vec<String> {
         match self {
             Self::Stdin => vec![WORKER_ARG.into(), "--stdin".into()],
-            Self::PlanFile { path, run_id } => vec![
+            Self::PlanFile {
+                path,
+                run_id,
+                plan_sha256,
+            } => vec![
                 WORKER_ARG.into(),
                 "--plan-file".into(),
                 path.to_string_lossy().into_owned(),
                 "--run-id".into(),
                 run_id.to_string(),
+                "--plan-sha256".into(),
+                plan_sha256.to_string(),
             ],
         }
     }
@@ -503,6 +518,11 @@ fn prepare(
     backend: &dyn crate::platform::PlatformBackend,
     host: &crate::model::HostFingerprint,
 ) -> std::result::Result<ExecutionPlan, String> {
+    if let WorkerInput::PlanFile { plan_sha256, .. } = input
+        && Sha256Digest::of(bytes) != *plan_sha256
+    {
+        return Err("o arquivo do plano foi alterado depois da aprovação".into());
+    }
     let plan: ExecutionPlan = serde_json::from_slice(bytes).map_err(|err| {
         format!(
             "plano inválido (formato ou valor recusado na linha {}, coluna {})",
@@ -532,6 +552,7 @@ mod tests {
         let input = WorkerInput::PlanFile {
             path: PathBuf::from(r"C:\Users\João Silva\AppData\Roaming\plan.json"),
             run_id: Uuid::nil(),
+            plan_sha256: Sha256Digest::of(b"{}"),
         };
         let args: Vec<OsString> = input.to_args()[1..].iter().map(OsString::from).collect();
         assert_eq!(WorkerInput::parse(&args).unwrap(), input);
@@ -553,5 +574,35 @@ mod tests {
         );
         assert!(!message.contains("segredo"));
         assert!(!message.contains("conteudo"));
+    }
+
+    #[tokio::test]
+    async fn tampered_plan_file_hash_is_rejected_before_parsing() {
+        let fake = Arc::new(crate::testing::FakeRunner::new());
+        let backend = crate::platform::linux::tests::laptop_backend(
+            fake.clone(),
+            crate::testing::FixedToolLocator::all(),
+        );
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsBackupStore::new(tmp.path());
+        let paths = SystemPaths::linux();
+        let system = crate::platform::linux::tests::laptop_report(&backend)
+            .await
+            .system;
+        let executor = Executor {
+            backend: &backend,
+            runner: &*fake,
+            store: &store,
+            paths: &paths,
+            system: &system,
+            audit: None,
+        };
+        let input = WorkerInput::PlanFile {
+            path: tmp.path().join("plan.json"),
+            run_id: Uuid::nil(),
+            plan_sha256: Sha256Digest::of(b"original"),
+        };
+        let err = prepare(&input, b"adulterado", &executor, &backend, &system.host).unwrap_err();
+        assert!(err.contains("alterado"), "{err}");
     }
 }

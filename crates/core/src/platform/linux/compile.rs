@@ -468,6 +468,41 @@ mod tests {
     }
 
     #[test]
+    fn zypper_commands_are_privileged_pinned_and_safe() {
+        let actions = [
+            LinuxAction::RefreshPackageIndex {
+                manager: PackageManagerKind::Zypper,
+            },
+            LinuxAction::UpgradePackages {
+                manager: PackageManagerKind::Zypper,
+                packages: vec![spec("kernel-firmware", Some("20241110-1"))],
+            },
+            LinuxAction::InstallPackages {
+                manager: PackageManagerKind::Zypper,
+                packages: vec![spec("nvidia-driver", None)],
+            },
+            LinuxAction::RestorePackages {
+                manager: PackageManagerKind::Zypper,
+                packages: vec![spec("kernel-firmware", Some("20241001-1"))],
+            },
+        ];
+        for action in &actions {
+            let steps = compile(action).unwrap();
+            let StepKind::Run(spec) = &steps[0].kind else {
+                panic!("esperado comando zypper");
+            };
+            assert_eq!(spec.privilege, crate::exec::Privilege::Elevated);
+            assert!(!spec.cancellable);
+            assert!(
+                !spec
+                    .args
+                    .iter()
+                    .any(|a| a == "--no-gpg-checks" || a == "--force")
+            );
+        }
+    }
+
+    #[test]
     fn compiled_commands_snapshot() {
         let rendered: Vec<serde_json::Value> = sample_actions()
             .iter()

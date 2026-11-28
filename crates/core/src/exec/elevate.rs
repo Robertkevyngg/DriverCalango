@@ -14,6 +14,7 @@ use crate::model::Platform;
 use crate::paths::SystemPaths;
 use crate::plan::{ExecutionPlan, ExecutionReport};
 use crate::progress::OpContext;
+use crate::validate::Sha256Digest;
 use crate::worker::protocol::{EVENTS_FILE, MAX_REPORT_BYTES, REPORT_FILE, exit};
 use crate::worker::{WorkerInput, WorkerMessage};
 
@@ -208,16 +209,44 @@ async fn forward_events(path: &Path, offset: u64, ctx: &OpContext) -> u64 {
     offset + last_newline as u64 + 1
 }
 
-/// Linha de comando do Windows: argumentos com espaço entre aspas (caminhos não têm `"`).
+/// Linha de comando Win32 (`CommandLineToArgvW`): escapa aspas internas e barras invertidas
+/// precedendo aspas ou o fim do argumento citado.
+fn quote_win32_arg(arg: &str) -> String {
+    if !arg.is_empty() && !arg.chars().any(|c| matches!(c, ' ' | '\t' | '"')) {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => backslashes += 1,
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            _ => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(ch);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
+}
+
 fn command_line(args: &[String]) -> String {
     args.iter()
-        .map(|a| {
-            if a.is_empty() || a.contains(' ') {
-                format!("\"{a}\"")
-            } else {
-                a.clone()
-            }
-        })
+        .map(|a| quote_win32_arg(a))
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -239,10 +268,12 @@ impl Elevator for WindowsElevator {
             context: "plano".into(),
             source,
         })?;
-        std::fs::write(&plan_file, json).map_err(fsutil::io_error(&plan_file))?;
+        let plan_sha256 = Sha256Digest::of(&json);
+        std::fs::write(&plan_file, &json).map_err(fsutil::io_error(&plan_file))?;
         let input = WorkerInput::PlanFile {
             path: plan_file.clone(),
             run_id: plan.id.0,
+            plan_sha256,
         };
         let spec = crate::platform::windows::launch_worker_spec(
             &self.exe,
@@ -312,6 +343,8 @@ mod tests {
             line,
             r#"__worker --plan-file "C:\Users\João Silva\plan.json""#
         );
+        let tricky = command_line(&[r#"C:\Dir With Space\"#.into(), r#"arg"quote"#.into()]);
+        assert_eq!(tricky, r#""C:\Dir With Space\\" "arg\"quote""#);
     }
 
     /// Um "worker" de mentira (script) fala o protocolo: o elevador repassa o evento e devolve
@@ -353,8 +386,15 @@ mod tests {
         assert_eq!(got.outcome, crate::plan::PlanOutcome::Completed);
         assert_eq!(progress.events().len(), 1);
 
-        std::fs::write(&script, "#!/bin/sh\ncat > /dev/null\nexit 77\n").unwrap();
-        let err = elevator.run_worker(&plan, &ctx).await.unwrap_err();
+        let script_fail = tmp.path().join("worker_fail.sh");
+        std::fs::write(&script_fail, "#!/bin/sh\ncat > /dev/null\nexit 77\n").unwrap();
+        std::fs::set_permissions(&script_fail, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let elevator_fail = UnixElevator {
+            method: ElevationMethod::AlreadyElevated,
+            launcher: None,
+            exe: script_fail,
+        };
+        let err = elevator_fail.run_worker(&plan, &ctx).await.unwrap_err();
         assert!(err.to_string().contains("privilégios"), "{err}");
     }
 

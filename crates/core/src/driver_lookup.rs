@@ -303,6 +303,17 @@ fn percent_encode_query(input: &str) -> String {
     out
 }
 
+/// Verificação leve (sem alocações) para saber se o dispositivo é normalmente opcional neste SO
+/// (ex.: USB-C Billboard ou controlador auxiliar de chipset no Linux).
+pub fn is_likely_optional(platform: Platform, device: &Device) -> bool {
+    if platform != Platform::Linux {
+        return false;
+    }
+    let vid = device.vendor.as_ref().map(|v| v.id);
+    let pid = device.product.as_ref().map(|p| p.id);
+    is_usb_billboard(device) || is_chipset_aux_pci(device, vid, pid)
+}
+
 /// Monta o diagnóstico e os links oficiais de download para um dispositivo do inventário.
 pub fn lookup(platform: Platform, device: &Device) -> DriverLookup {
     let vid = device.vendor.as_ref().map(|v| v.id);

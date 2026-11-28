@@ -218,15 +218,21 @@ impl BackupStore for FsBackupStore {
         if let Some(first) = summaries.first() {
             protected.insert(first.id.clone());
         }
-        let mut total = 0_u64;
+        let mut kept_bytes = 0_u64;
+        let mut kept_count = 0_usize;
         let mut removed = Vec::new();
-        for (index, summary) in summaries.iter().enumerate() {
-            total = total.saturating_add(summary.total_bytes);
-            let over_count = index >= policy.keep_last.max(1);
-            let over_size = policy.max_total_bytes.is_some_and(|max| total > max);
+        for summary in &summaries {
+            let projected_bytes = kept_bytes.saturating_add(summary.total_bytes);
+            let over_count = kept_count >= policy.keep_last.max(1);
+            let over_size = policy
+                .max_total_bytes
+                .is_some_and(|max| projected_bytes > max);
             if (over_count || over_size) && !protected.contains(&summary.id) {
                 fsutil::remove_tree(&self.dir(&summary.id))?;
                 removed.push(summary.id.clone());
+            } else {
+                kept_bytes = projected_bytes;
+                kept_count += 1;
             }
         }
         Ok(removed)
@@ -354,6 +360,27 @@ mod tests {
         assert_eq!(removed, [old_b]);
         let left: Vec<BackupId> = store.list().unwrap().into_iter().map(|s| s.id).collect();
         assert_eq!(left, [new_b, only_a]);
+    }
+
+    #[test]
+    fn prune_size_limit_does_not_count_removed_backups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsBackupStore::new(tmp.path());
+        // Mais antigos primeiro (n=1, 2, 3); `list()` devolve do mais novo para o mais antigo:
+        // n=3 (6 bytes, protegido), n=2 (10 bytes, removível), n=1 (3 bytes, cabe no limite de 10!).
+        let small_old = make(&store, 1, "a", b"123");
+        let huge_mid = make(&store, 2, "a", b"0123456789");
+        let newest = make(&store, 3, "a", b"123456");
+
+        let removed = store
+            .prune(&RetentionPolicy {
+                keep_last: 10,
+                max_total_bytes: Some(10),
+            })
+            .unwrap();
+        assert_eq!(removed, [huge_mid]);
+        let left: Vec<BackupId> = store.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(left, [newest, small_old]);
     }
 
     #[test]

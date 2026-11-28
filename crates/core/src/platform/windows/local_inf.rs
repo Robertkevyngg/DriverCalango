@@ -109,7 +109,50 @@ fn extract_zip_safely(zip_path: &Path, cache_root: &Path) -> Result<PathBuf> {
     Ok(dest)
 }
 
-/// Extrai arquivos `.cab` baixados do Microsoft Update Catalog usando o `expand.exe` do Windows.
+/// Valida uma pasta extraída por ferramenta externa (`.cab`): sem symlinks/junções e dentro
+/// dos limites de quantidade de arquivos e bytes.
+fn validate_extracted_dir(root: &Path) -> Result<()> {
+    fsutil::ensure_no_links(root)?;
+    let mut pending = vec![root.to_path_buf()];
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).map_err(fsutil::io_error(&dir))? {
+            let entry = entry.map_err(fsutil::io_error(&dir))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).map_err(fsutil::io_error(&path))?;
+            if fsutil::is_link(&meta) {
+                return Err(CoreError::Policy(format!(
+                    "link simbólico recusado em {}",
+                    path.display()
+                )));
+            }
+            if meta.is_dir() {
+                pending.push(path);
+            } else if meta.is_file() {
+                files += 1;
+                if files > MAX_ARCHIVE_FILES {
+                    return Err(CoreError::Policy(format!(
+                        "{} excede o limite de {MAX_ARCHIVE_FILES} arquivos",
+                        root.display()
+                    )));
+                }
+                bytes = bytes.saturating_add(meta.len());
+                if bytes > MAX_ARCHIVE_BYTES {
+                    return Err(CoreError::Policy(format!(
+                        "{} excede o limite de {} MiB descompactados",
+                        root.display(),
+                        MAX_ARCHIVE_BYTES / (1024 * 1024)
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extrai arquivos `.cab` baixados do Microsoft Update Catalog usando o `expand.exe` do Windows
+/// em pasta temporária, validando links/limites antes de mover atomicamente para o cache.
 async fn extract_cabs(
     folder: &Path,
     runner: &dyn CommandRunner,
@@ -140,12 +183,15 @@ async fn extract_cabs(
         let Ok((digest, _)) = fsutil::sha256_file(&path) else {
             continue;
         };
-        let dest = cache_root.join(&digest.to_string()[..16]);
+        let hex = digest.to_string();
+        let dest = cache_root.join(&hex[..16]);
         if dest.is_dir() {
             continue;
         }
-        if let Err(err) = fs::create_dir_all(&dest) {
-            warnings.push(format!("{}: {err}", dest.display()));
+        let staging = cache_root.join(format!(".tmp-cab-{}", &hex[..16]));
+        let _ = fsutil::remove_tree(&staging);
+        if let Err(err) = fs::create_dir_all(&staging) {
+            warnings.push(format!("{}: {err}", staging.display()));
             continue;
         }
         let spec = CommandSpec::read_only(
@@ -153,12 +199,19 @@ async fn extract_cabs(
             Tool::Expand,
             format!("Extrair pacote .cab {}", path.display()),
         )
-        .args(["-F:*", &path.to_string_lossy(), &dest.to_string_lossy()])
+        .args(["-F:*", &path.to_string_lossy(), &staging.to_string_lossy()])
         .timeout(Duration::from_secs(180));
         match runner.run(&spec, ctx).await {
-            Ok(out) if out.succeeded() => {}
+            Ok(out) if out.succeeded() => {
+                if let Err(err) = validate_extracted_dir(&staging)
+                    .and_then(|()| fs::rename(&staging, &dest).map_err(fsutil::io_error(&dest)))
+                {
+                    let _ = fsutil::remove_tree(&staging);
+                    warnings.push(format!("{} recusado após extração: {err}", path.display()));
+                }
+            }
             Ok(out) => {
-                let _ = fsutil::remove_tree(&dest);
+                let _ = fsutil::remove_tree(&staging);
                 warnings.push(format!(
                     "não foi possível extrair {}: {}",
                     path.display(),
@@ -166,7 +219,7 @@ async fn extract_cabs(
                 ));
             }
             Err(err) => {
-                let _ = fsutil::remove_tree(&dest);
+                let _ = fsutil::remove_tree(&staging);
                 warnings.push(format!(
                     "não foi possível extrair {}: {err}",
                     path.display()

@@ -73,6 +73,51 @@ impl CommandRunner for ProcessRunner {
         })?;
 
         let mut command = Command::new(&program);
+        if self.inside_worker {
+            // Ambiente sanitizado dentro do worker elevado: impede herança de variáveis
+            // perigosas (PSModulePath, APT_CONFIG, DPKG_ADMINDIR, GNUPGHOME, PATH alterado…).
+            command.env_clear();
+            #[cfg(unix)]
+            {
+                command.env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin");
+                for key in ["LANG", "LC_ALL", "TZ", "TERM"] {
+                    if let Ok(val) = std::env::var(key) {
+                        command.env(key, val);
+                    }
+                }
+                command.env("HOME", "/root");
+                command.env("USER", "root");
+            }
+            #[cfg(windows)]
+            {
+                let sys_root = std::env::var_os("SystemRoot")
+                    .or_else(|| std::env::var_os("WINDIR"))
+                    .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+                let sys32 = std::path::PathBuf::from(&sys_root).join("System32");
+                let mut safe_path = std::ffi::OsString::new();
+                safe_path.push(&sys32);
+                safe_path.push(";");
+                safe_path.push(&sys_root);
+                command.env("PATH", safe_path);
+                for key in [
+                    "SystemRoot",
+                    "WINDIR",
+                    "ProgramData",
+                    "SystemDrive",
+                    "COMSPEC",
+                    "TEMP",
+                    "TMP",
+                    "PATHEXT",
+                    "PROCESSOR_ARCHITECTURE",
+                    "OS",
+                    "ChocolateyInstall",
+                ] {
+                    if let Some(val) = std::env::var_os(key) {
+                        command.env(key, val);
+                    }
+                }
+            }
+        }
         command
             .args(&spec.args)
             .envs(&spec.env)

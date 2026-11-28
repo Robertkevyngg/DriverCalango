@@ -5,17 +5,28 @@ $script:Data.signature = Invoke-Section 'Get-AuthenticodeSignature' {
     $pkgDir = [string]$script:Params.packageDir
     if ($script:Params.inf) {
         $inf = [string]$script:Params.inf
-        $folder = [System.IO.Path]::GetFullPath((Split-Path -Parent $inf))
-        $line = Select-String -LiteralPath $inf -Pattern '^\s*CatalogFile(\.[A-Za-z0-9._]+)?\s*=\s*([^;]+)' | Select-Object -First 1
-        if (-not $line) { throw 'o .inf nao declara CatalogFile' }
-        $cat = $line.Matches[0].Groups[2].Value.Trim().Trim('"')
+        $folder = [System.IO.Path]::GetFullPath((Split-Path -Parent $inf)).TrimEnd('\')
+        $inVer = $false; $cat = $null
+        foreach ($raw in (Get-Content -LiteralPath $inf)) {
+            $t = $raw.Trim()
+            if ($t -match '^\[([^\]]+)\]') { $inVer = ($Matches[1] -ieq 'Version'); continue }
+            if ($inVer -and $t -match '^CatalogFile(\.[A-Za-z0-9._]+)?\s*=\s*([^;]+)') {
+                $val = $Matches[2].Trim().Trim('"')
+                if ($Matches[1] -ieq '.NTamd64' -or -not $cat) { $cat = $val }
+                if ($Matches[1] -ieq '.NTamd64') { break }
+            }
+        }
+        if (-not $cat) { throw 'o .inf nao declara CatalogFile em [Version]' }
         $path = [System.IO.Path]::GetFullPath((Join-Path $folder $cat))
         # O catalogo precisa estar dentro da pasta do pacote (sem ..\ para fora).
         if (-not $path.StartsWith($folder + '\', [System.StringComparison]::OrdinalIgnoreCase)) { throw 'CatalogFile aponta para fora do pacote' }
         if (-not $pkgDir) { $pkgDir = $folder }
     }
     $sig = Get-AuthenticodeSignature -LiteralPath $path
-    if ($sig.Status -eq 'Valid' -and $pkgDir -and (Get-Command Test-FileCatalog -ErrorAction SilentlyContinue)) {
+    if ($sig.Status -eq 'Valid' -and $pkgDir) {
+        if (-not (Get-Command Test-FileCatalog -ErrorAction SilentlyContinue)) {
+            throw 'Test-FileCatalog indisponivel para validar os arquivos do pacote contra o catalogo'
+        }
         $catResult = Test-FileCatalog -CatalogFilePath $path -Path $pkgDir -Detailed
         if ($catResult.Status -ne 'Valid') {
             throw ('os arquivos do pacote nao conferem com o catalogo assinado: ' + $catResult.Status)
