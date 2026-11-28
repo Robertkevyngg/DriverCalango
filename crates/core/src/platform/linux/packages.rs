@@ -86,7 +86,7 @@ pub(super) fn list_spec(manager: PackageManagerKind) -> CommandSpec {
         )
         .args([
             "-W",
-            r"-f=${Package}\t${Version}\t${Architecture}\t${Status}\n",
+            r"-f=${binary:Package}\t${Version}\t${Architecture}\t${Status}\n",
         ]),
         PackageManagerKind::Dnf | PackageManagerKind::Zypper => {
             CommandSpec::read_only(LIST_KEY, Tool::Rpm, "Listar pacotes instalados (rpm)").args([
@@ -201,6 +201,7 @@ pub(super) fn check_spec(
             "Verificar atualizações (zypper list-updates)",
         )
         .args(["--non-interactive", "--no-refresh", "list-updates"])
+        .exit_code(106, ExitMeaning::Success)
         .timeout(Duration::from_secs(180)),
         PackageManagerKind::Pacman if has_checkupdates => CommandSpec::read_only(
             CHECK_KEY,
@@ -247,6 +248,7 @@ pub(super) fn check_all_spec(manager: PackageManagerKind, has_checkupdates: bool
             "Verificar atualizações de todos os pacotes (zypper list-updates)",
         )
         .args(["--non-interactive", "--no-refresh", "list-updates"])
+        .exit_code(106, ExitMeaning::Success)
         .timeout(Duration::from_secs(180)),
         PackageManagerKind::Pacman if has_checkupdates => CommandSpec::read_only(
             CHECK_ALL_KEY,
@@ -343,27 +345,48 @@ fn parse_apt_line(line: &str) -> Option<Change> {
     })
 }
 
-/// `nome.arch   versão-release   repositório`; para na seção "Obsoleting Packages".
+/// `nome.arch   versão-release   repositório`; suporta linhas quebradas (nome longo sozinho na
+/// linha seguido por `versão  repositório` na próxima) e para em "Obsoleting Packages".
 pub(super) fn parse_dnf_check_update(text: &str) -> Vec<Change> {
     let mut changes = Vec::new();
+    let mut pending_nevra: Option<&str> = None;
     for line in text.lines() {
         if line.starts_with("Obsoleting") {
             break;
         }
         let cols: Vec<&str> = line.split_whitespace().collect();
-        let [nevra, version, _repo] = cols.as_slice() else {
-            continue;
-        };
-        let Some((name, arch)) = nevra.rsplit_once('.') else {
-            continue;
-        };
-        changes.push(Change {
-            kind: ChangeKind::Install,
-            name: name.to_owned(),
-            current: None,
-            new: Some((*version).to_owned()),
-            arch: Some(arch.to_owned()),
-        });
+        match cols.as_slice() {
+            [nevra] if nevra.contains('.') && !line.starts_with(char::is_whitespace) => {
+                pending_nevra = Some(*nevra);
+            }
+            [version, _repo] if pending_nevra.is_some() => {
+                if let Some((name, arch)) = pending_nevra.take().and_then(|n| n.rsplit_once('.')) {
+                    changes.push(Change {
+                        kind: ChangeKind::Install,
+                        name: name.to_owned(),
+                        current: None,
+                        new: Some((*version).to_owned()),
+                        arch: Some(arch.to_owned()),
+                    });
+                }
+            }
+            [nevra, version, _repo] => {
+                pending_nevra = None;
+                let Some((name, arch)) = nevra.rsplit_once('.') else {
+                    continue;
+                };
+                changes.push(Change {
+                    kind: ChangeKind::Install,
+                    name: name.to_owned(),
+                    current: None,
+                    new: Some((*version).to_owned()),
+                    arch: Some(arch.to_owned()),
+                });
+            }
+            _ => {
+                pending_nevra = None;
+            }
+        }
     }
     changes
 }
@@ -494,9 +517,15 @@ impl UpdateSource for DistroPackagesSource {
     }
 
     fn availability(&self, report: &ScanReport) -> Availability {
+        if report.system.distro.as_ref().is_some_and(|d| d.immutable) {
+            return Availability::Unavailable {
+                reason: "distro Linux imutável: atualizações do sistema base são gerenciadas via rpm-ostree / transactional-update".into(),
+            };
+        }
         match manager_of(report) {
             None => Availability::Unavailable {
-                reason: "gerenciador de pacotes não identificado (apt, dnf ou pacman)".into(),
+                reason: "gerenciador de pacotes não identificado (apt, dnf, zypper ou pacman)"
+                    .into(),
             },
             Some(PackageManagerKind::Pacman) if !report.capabilities.has(Tool::Checkupdates) => {
                 Availability::Degraded {
@@ -621,9 +650,15 @@ impl UpdateSource for SystemPackagesSource {
     }
 
     fn availability(&self, report: &ScanReport) -> Availability {
+        if report.system.distro.as_ref().is_some_and(|d| d.immutable) {
+            return Availability::Unavailable {
+                reason: "distro Linux imutável: atualizações do sistema base são gerenciadas via rpm-ostree / transactional-update".into(),
+            };
+        }
         match manager_of(report) {
             None => Availability::Unavailable {
-                reason: "gerenciador de pacotes não identificado (apt, dnf ou pacman)".into(),
+                reason: "gerenciador de pacotes não identificado (apt, dnf, zypper ou pacman)"
+                    .into(),
             },
             Some(_) => Availability::Ready,
         }

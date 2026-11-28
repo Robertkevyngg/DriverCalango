@@ -1,11 +1,12 @@
 //! Registro de cada comando executado na trilha de auditoria.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 
 use super::{CommandOutput, CommandRunner, CommandSpec, ExecError};
 use crate::audit::{AuditEvent, AuditRecord, AuditSink};
+use crate::plan::PlanId;
 use crate::progress::OpContext;
 use crate::validate::Sha256Digest;
 
@@ -19,6 +20,7 @@ pub struct AuditingRunner {
     inner: Arc<dyn CommandRunner>,
     sink: Arc<dyn AuditSink>,
     elevated: bool,
+    plan_id: Mutex<Option<PlanId>>,
 }
 
 impl AuditingRunner {
@@ -27,6 +29,7 @@ impl AuditingRunner {
             inner,
             sink,
             elevated: false,
+            plan_id: Mutex::new(None),
         }
     }
 
@@ -36,9 +39,15 @@ impl AuditingRunner {
         self
     }
 
+    /// Vincula os próximos comandos registrados a um plano em execução (usado no histórico).
+    pub fn set_plan_id(&self, plan_id: Option<PlanId>) {
+        *self.plan_id.lock().unwrap_or_else(PoisonError::into_inner) = plan_id;
+    }
+
     fn emit(&self, event: AuditEvent) {
         let mut record = AuditRecord::now(event);
         record.elevated = self.elevated;
+        record.plan_id = *self.plan_id.lock().unwrap_or_else(PoisonError::into_inner);
         if let Err(err) = self.sink.record(&record) {
             tracing::warn!(error = %err, "não foi possível gravar a auditoria");
         }

@@ -97,6 +97,13 @@ fn driver_spec(package: &str) -> Option<String> {
         .map(|rest| format!("nvidia:{rest}"))
 }
 
+/// Extrai o número da série (`560` de `nvidia-driver-560-open`) para evitar sugerir downgrade.
+fn nvidia_series(package: &str) -> Option<u32> {
+    let rest = package.strip_prefix("nvidia-driver-")?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
 /// `/sys/devices/pci0000:00/0000:00:01.0/0000:01:00.0` → `pci/0000:01:00.0`.
 fn device_id(sysfs_path: &str) -> DeviceId {
     let last = sysfs_path.rsplit('/').next().unwrap_or(sysfs_path);
@@ -149,8 +156,18 @@ impl UpdateSource for UbuntuDriversSource {
                 .inventory
                 .driver_packages
                 .iter()
+                .chain(&report.inventory.system_packages)
                 .any(|p| p.name == package)
         };
+        // Evita sugerir downgrade de série NVIDIA (ex.: já tem `nvidia-driver-560` e o
+        // `ubuntu-drivers` recomenda `nvidia-driver-550`).
+        let max_installed_nvidia: Option<u32> = report
+            .inventory
+            .driver_packages
+            .iter()
+            .chain(&report.inventory.system_packages)
+            .filter_map(|p| nvidia_series(&p.name))
+            .max();
         let candidates: Vec<UpdateCandidate> = parse(&output.stdout_text())
             .into_iter()
             .filter_map(|device| {
@@ -160,6 +177,12 @@ impl UpdateSource for UbuntuDriversSource {
                     .find(|d| d.has("recommended") && !d.has("builtin"))?;
                 if installed(&recommended.package)
                     || PackageName::from_str(&recommended.package).is_err()
+                {
+                    return None;
+                }
+                if let (Some(cur), Some(rec)) =
+                    (max_installed_nvidia, nvidia_series(&recommended.package))
+                    && cur >= rec
                 {
                     return None;
                 }

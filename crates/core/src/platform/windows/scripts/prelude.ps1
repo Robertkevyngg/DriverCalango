@@ -18,11 +18,11 @@ function Invoke-Section([string]$Origin, [scriptblock]$Body) {
     }
 }
 
-# Data de driver em UTC + cultura invariante: sem "voltar um dia" em fuso negativo e sem
-# calendario nao gregoriano.
+# Data de driver em cultura invariante sem converter para UTC (Win32_PnPSignedDriver.DriverDate
+# ja chega em meia-noite local; chamar ToUniversalTime desloca -1 dia em fusos UTC+).
 function ConvertTo-IsoDate($Value) {
     if ($null -eq $Value) { return $null }
-    return ([datetime]$Value).ToUniversalTime().ToString('yyyy-MM-dd', $script:Invariant)
+    return ([datetime]$Value).ToString('yyyy-MM-dd', $script:Invariant)
 }
 
 function ConvertTo-Text($Value) {

@@ -238,6 +238,7 @@ impl PlatformBackend for WindowsBackend {
             sources.push(Arc::new(local_inf::LocalInfSource {
                 folder: folder.clone(),
                 runner: Arc::clone(&self.runner),
+                restore_mode: self.sources.restore_mode,
             }));
         }
         if self.sources.vendor_tools {
@@ -470,9 +471,13 @@ impl PlatformBackend for WindowsBackend {
                     serde_json::json!({
                         "path": catalog.to_string_lossy(),
                         "packageDir": pkg_dir,
+                        "infName": inf.file_name(),
                     })
                 } else {
-                    serde_json::json!({ "inf": inf })
+                    serde_json::json!({
+                        "inf": inf,
+                        "infName": inf.file_name(),
+                    })
                 };
                 (params, *policy, inf)
             }
@@ -511,7 +516,10 @@ impl PlatformBackend for WindowsBackend {
         }
         let signer = signature.signer.unwrap_or_default();
         let issuer = signature.issuer.unwrap_or_default();
-        let whql = signer.contains(WHQL_SIGNER) && issuer.contains("Microsoft");
+        let root_subject = signature.root_subject.unwrap_or_default();
+        let whql = has_exact_cn(&signer, WHQL_SIGNER)
+            && issuer.contains("CN=Microsoft")
+            && (root_subject.is_empty() || root_subject.contains("Microsoft"));
         if policy == SignaturePolicy::RequireWhql && !whql {
             return Err(IntegrityError::UntrustedSigner {
                 path: subject.as_path().to_path_buf(),
@@ -647,6 +655,16 @@ struct SignatureData {
     signature: Option<SignatureResult>,
 }
 
+/// Confere se o `Subject` X.509 contém exatamente `CN=<expected>` (delimitado por início/`,` e fim/`,`
+/// em vez de simples substring, evitando falsificações como `CN=Fake Microsoft ...`).
+fn has_exact_cn(subject: &str, expected: &str) -> bool {
+    subject.split(',').any(|rdn| {
+        rdn.trim()
+            .strip_prefix("CN=")
+            .is_some_and(|val| val.trim().trim_matches('"') == expected)
+    })
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 struct SignatureResult {
@@ -655,6 +673,7 @@ struct SignatureResult {
     signer: Option<String>,
     thumbprint: Option<String>,
     issuer: Option<String>,
+    root_subject: Option<String>,
 }
 
 /// Ponto de restauração: o número de sequência antes/depois diz se foi criado (o Windows só
@@ -749,7 +768,7 @@ fn windows_update_result(outputs: &[StepOutput]) -> Result<ActionNote> {
             origin: "Windows Update",
             message: format!(
                 "instalação falhou (ResultCode {code}, HRESULT 0x{:08X})",
-                install.hresult
+                install.hresult as u32
             ),
         }),
     }

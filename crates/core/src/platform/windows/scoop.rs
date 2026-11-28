@@ -115,7 +115,11 @@ pub(super) fn parse_status(text: &str) -> Vec<ScoopOutdated> {
                 String::new()
             };
             let valid_token = |v: &str| !v.is_empty() && !v.contains(' ');
-            if valid_token(&name) && valid_token(&installed) && valid_token(&latest) {
+            if valid_token(&name)
+                && valid_token(&installed)
+                && valid_token(&latest)
+                && installed != latest
+            {
                 let held = info.to_ascii_lowercase().contains("held");
                 out.push(ScoopOutdated {
                     name,

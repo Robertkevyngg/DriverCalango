@@ -102,6 +102,10 @@ pub struct DistroInfo {
     pub id_like: Vec<String>,
     pub version_id: Option<String>,
     pub package_manager: Option<PackageManagerKind>,
+    /// Sistema imutável (`rpm-ostree`, Silverblue/Bazzite, SteamOS, openSUSE MicroOS):
+    /// `/usr` é somente leitura e `dnf`/`zypper` tradicionais não se aplicam.
+    #[serde(default)]
+    pub immutable: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -141,10 +145,16 @@ pub struct DriverStorePackage {
     pub version: Option<String>,
     pub date: Option<Date>,
     pub size_bytes: u64,
-    /// Referenciado atualmente por algum dispositivo (`Win32_PnPSignedDriver`).
+    /// Referenciado atualmente por algum dispositivo ativo (`Win32_PnPSignedDriver` ou extensão DCH).
     pub in_use: bool,
     /// Outro pacote com o mesmo `.inf` original está em uso (versão antiga obsoleta).
     pub superseded: bool,
+    /// Pacote é uma extensão DCH (`DEVPKEY_Device_DriverExtendedInfs`) de um dispositivo ativo.
+    #[serde(default)]
+    pub dch_extension: bool,
+    /// Associado a um periférico desconectado no momento (ex.: impressora/dock/headset USB).
+    #[serde(default)]
+    pub disconnected: bool,
 }
 
 /// O que existe nesta máquina. O scan degrada graciosamente: ferramenta ausente vira aviso.
@@ -371,6 +381,10 @@ pub struct Inventory {
     /// Aplicativos fora do gerenciador da distro (snaps, Flatpaks).
     #[serde(default)]
     pub applications: Vec<InstalledApp>,
+    /// Linux: módulos DKMS (`modulo/versão`) que não estão compilados/instalados para o
+    /// kernel atualmente em execução (elegíveis para `calango repair-dkms`).
+    #[serde(default)]
+    pub broken_dkms_modules: Vec<String>,
 }
 
 /// Aplicativo instalado por um gerenciador de apps.
@@ -549,6 +563,10 @@ pub enum SourceLocator {
         device_id: String,
         version: String,
         remote_id: Option<String>,
+        /// `true` quando o host usa `fwupd 1.x` (Ubuntu 24.04/Debian 12), onde `fwupdmgr install`
+        /// só aceita arquivo local e a atualização oficial usa `fwupdmgr update <device_id>`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        legacy_fwupd: bool,
     },
     DistroPackages {
         manager: PackageManagerKind,

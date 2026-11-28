@@ -26,8 +26,9 @@ use crate::validate::{PackageName, PackageVersion};
 pub(super) const OUTDATED_KEY: &str = "choco.outdated";
 pub(super) const LIST_KEY: &str = "choco.list";
 
-/// Código de saída do Chocolatey quando não há nada desatualizado em algumas versões.
-const NOTHING_OUTDATED: i32 = 2;
+/// Com `useEnhancedExitCodes` ativo no Chocolatey, `choco outdated` retorna código `2`
+/// justamente quando **há** pacotes desatualizados (não quando está tudo em dia!).
+const OUTDATED_FOUND: i32 = 2;
 
 pub(super) fn outdated_spec() -> CommandSpec {
     CommandSpec::read_only(
@@ -36,7 +37,7 @@ pub(super) fn outdated_spec() -> CommandSpec {
         "Listar aplicativos desatualizados (choco outdated)",
     )
     .args(["outdated", "--limit-output", "--no-color"])
-    .exit_code(NOTHING_OUTDATED, ExitMeaning::NothingToDo)
+    .exit_code(OUTDATED_FOUND, ExitMeaning::Success)
     .timeout(Duration::from_secs(180))
 }
 
@@ -241,5 +242,23 @@ mod tests {
         assert_eq!(outcome.candidates[0].id, "choco:git");
         assert_eq!(outcome.warnings.len(), 1);
         assert!(outcome.warnings[0].message.contains("nodejs"));
+    }
+
+    #[tokio::test]
+    async fn enhanced_exit_code_2_reports_outdated_packages() {
+        let runner = FakeRunner::new().on(
+            OUTDATED_KEY,
+            FakeResponse::exit(2, "7zip|23.01|24.05|false\n"),
+        );
+        let source = ChocoSource {
+            runner: Arc::new(runner),
+        };
+        let report = crate::platform::windows::tests::empty_report();
+        let outcome = source
+            .find_updates(&report, &OpContext::detached())
+            .await
+            .unwrap();
+        assert_eq!(outcome.candidates.len(), 1);
+        assert_eq!(outcome.candidates[0].id, "choco:7zip");
     }
 }

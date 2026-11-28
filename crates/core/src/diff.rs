@@ -4,7 +4,7 @@
 //! kernel/SO, dispositivos adicionados ou removidos, drivers alterados, mudanças de status,
 //! versões de firmware e pacotes de driver.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
@@ -200,27 +200,41 @@ pub fn diff_scans(before: &ScanReport, after: &ScanReport) -> ScanDiff {
             });
         }
     }
-
-    let before_pkgs: BTreeMap<&str, &str> = before
-        .inventory
-        .driver_packages
-        .iter()
-        .map(|p| (p.name.as_str(), p.version.as_str()))
-        .collect();
-    let after_pkgs: BTreeMap<&str, &str> = after
-        .inventory
-        .driver_packages
-        .iter()
-        .map(|p| (p.name.as_str(), p.version.as_str()))
-        .collect();
-    let mut package_changes = Vec::new();
-    for (name, after_ver) in &after_pkgs {
-        let before_ver = before_pkgs.get(name).copied();
-        if before_ver != Some(*after_ver) {
-            package_changes.push(PackageChange {
+    for (id, (name, before_ver)) in &before_fw {
+        if !after_fw.contains_key(id) {
+            firmware_changes.push(FirmwareChange {
+                id: (*id).to_owned(),
                 name: (*name).to_owned(),
                 before_version: before_ver.map(str::to_owned),
-                after_version: Some((*after_ver).to_owned()),
+                after_version: None,
+            });
+        }
+    }
+
+    fn collect_pkgs(pkgs: &[crate::model::PackageRef]) -> BTreeMap<&str, String> {
+        let mut map: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for p in pkgs {
+            map.entry(p.name.as_str())
+                .or_default()
+                .insert(p.version.as_str());
+        }
+        map.into_iter()
+            .map(|(name, versions)| {
+                let joined = versions.into_iter().collect::<Vec<_>>().join(", ");
+                (name, joined)
+            })
+            .collect()
+    }
+    let before_pkgs = collect_pkgs(&before.inventory.driver_packages);
+    let after_pkgs = collect_pkgs(&after.inventory.driver_packages);
+    let mut package_changes = Vec::new();
+    for (name, after_ver) in &after_pkgs {
+        let before_ver = before_pkgs.get(name);
+        if before_ver != Some(after_ver) {
+            package_changes.push(PackageChange {
+                name: (*name).to_owned(),
+                before_version: before_ver.cloned(),
+                after_version: Some(after_ver.clone()),
             });
         }
     }
@@ -228,7 +242,7 @@ pub fn diff_scans(before: &ScanReport, after: &ScanReport) -> ScanDiff {
         if !after_pkgs.contains_key(name) {
             package_changes.push(PackageChange {
                 name: (*name).to_owned(),
-                before_version: Some((*before_ver).to_owned()),
+                before_version: Some(before_ver.clone()),
                 after_version: None,
             });
         }

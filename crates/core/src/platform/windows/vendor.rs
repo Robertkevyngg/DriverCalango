@@ -67,7 +67,7 @@ const OEM_VENDORS: [(&[&str], &str, &[&str], &str); 3] = [
         "https://pcsupport.lenovo.com/",
     ),
     (
-        &["hewlett-packard", "hp inc", "hp "],
+        &["hewlett-packard", "hp inc", "hp ", "hp"],
         "HP",
         &["HP.SupportAssistant"],
         "https://support.hp.com/",
@@ -120,9 +120,13 @@ fn oem_vendor(
     }
     let lower = raw.to_ascii_lowercase();
     OEM_VENDORS.iter().find_map(|(needles, name, ids, page)| {
-        let matched = needles
-            .iter()
-            .any(|needle| lower == *needle || lower.contains(needle));
+        let matched = needles.iter().any(|needle| {
+            if *needle == "hp" {
+                lower == "hp" || lower.starts_with("hp ") || lower.starts_with("hp-")
+            } else {
+                lower == *needle || lower.contains(needle)
+            }
+        });
         matched.then_some((*name, *ids, *page))
     })
 }

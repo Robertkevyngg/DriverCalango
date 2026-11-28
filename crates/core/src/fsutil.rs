@@ -170,8 +170,36 @@ pub fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
     Ok(data)
 }
 
+/// Garante que `path` exista como diretório do usuário sem seguir links nem alterar permissões
+/// de diretórios pré-existentes (evita `chmod 0755` em `/tmp`, `$HOME` ou pendrives FAT32/exFAT).
+pub fn ensure_user_dir_nolink(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if is_link(&meta) {
+                return Err(refuse_link(path));
+            }
+            if !meta.is_dir() {
+                return Err(CoreError::Policy(format!(
+                    "{} já existe e não é uma pasta",
+                    path.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(path).map_err(io_error(path))?;
+            let meta = fs::symlink_metadata(path).map_err(io_error(path))?;
+            if is_link(&meta) || !meta.is_dir() {
+                return Err(refuse_link(path));
+            }
+            Ok(())
+        }
+        Err(err) => Err(io_error(path)(err)),
+    }
+}
+
 /// Cria `path` (e os pais) e confere que o resultado é um diretório de verdade.
-/// No Unix aplica 0700 (`private`) ou 0755.
+/// No Unix aplica 0700 (`private`) ou 0755. Uso exclusivo para pastas protegidas do worker.
 pub fn create_dir_checked(path: &Path, private: bool) -> Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && is_link(&meta)
@@ -377,12 +405,32 @@ pub fn write_new(path: &Path, data: &[u8]) -> Result<()> {
     file.sync_all().map_err(io_error(path))
 }
 
-/// Grava atomicamente (temporário + rename) — usado para relatórios que outro processo lê.
+/// Grava atomicamente (temporário único + rename + sync_dir) — usado para relatórios e configs.
 pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
-    let tmp = path.with_extension("tmp");
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && is_link(&meta)
+    {
+        return Err(refuse_link(path));
+    }
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let tmp_name = format!(".{name}.{pid}.{seq}.tmp");
+    let tmp = path
+        .parent()
+        .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
     remove_tree(&tmp)?;
     write_new(&tmp, data)?;
-    fs::rename(&tmp, path).map_err(io_error(path))
+    fs::rename(&tmp, path).map_err(io_error(path))?;
+    if let Some(parent) = path.parent() {
+        sync_dir(parent);
+    }
+    Ok(())
 }
 
 /// `fsync` de um diretório (Unix), para que um rename sobreviva a queda de energia.

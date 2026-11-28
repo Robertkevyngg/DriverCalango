@@ -2,7 +2,9 @@
 //! pasta externa (ex.: pendrive), acompanhado do manifesto, relatório legível do hardware e
 //! instruções de restauração pós-formatação.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
+use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -11,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use super::{BackupContent, BackupId, BackupManifest, BackupStore, MANIFEST_FILE};
 use crate::error::{CoreError, Result};
 use crate::fsutil::{self, io_error};
-use crate::model::{Platform, ScanReport};
+use crate::model::{Platform, SCHEMA_VERSION, ScanReport};
 
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -38,18 +40,70 @@ pub struct VerifiedKit {
     pub exported_drivers: usize,
 }
 
-fn ensure_safe_relative(rel: &Path) -> Result<()> {
-    if rel.as_os_str().is_empty() || rel.is_absolute() {
+/// Normaliza `\` para `/` e valida que o caminho do manifesto é relativo, sem links ou traversal
+/// e nunca aponta para o próprio `manifest.json`.
+fn normalize_safe_relative(rel: &Path) -> Result<PathBuf> {
+    let raw = rel.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
         return Err(CoreError::Policy(format!(
             "caminho inválido no manifesto do kit: {}",
             rel.display()
         )));
     }
-    for comp in rel.components() {
+    let normalized = raw.replace('\\', "/");
+    if normalized.starts_with('/')
+        || normalized.contains(':')
+        || normalized.eq_ignore_ascii_case(MANIFEST_FILE)
+    {
+        return Err(CoreError::Policy(format!(
+            "caminho inválido no manifesto do kit: {}",
+            rel.display()
+        )));
+    }
+    let mut out = PathBuf::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(CoreError::Policy(format!(
+                "caminho fora da pasta do kit recusado: {}",
+                rel.display()
+            )));
+        }
+        out.push(segment);
+    }
+    for comp in out.components() {
         if !matches!(comp, Component::Normal(_)) {
             return Err(CoreError::Policy(format!(
                 "caminho fora da pasta do kit recusado: {}",
                 rel.display()
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn collect_disk_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let entries = fs::read_dir(dir).map_err(io_error(dir))?;
+    for entry in entries {
+        let entry = entry.map_err(io_error(dir))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(io_error(&path))?;
+        if fsutil::is_link(&meta) {
+            return Err(CoreError::Policy(format!(
+                "link simbólico recusado dentro do kit: {}",
+                path.display()
+            )));
+        }
+        if meta.is_dir() {
+            collect_disk_files(root, &path, out)?;
+        } else if meta.is_file() {
+            let rel = path.strip_prefix(root).map_err(|_| {
+                CoreError::Policy(format!("arquivo fora da raiz do kit: {}", path.display()))
+            })?;
+            out.push(rel.to_path_buf());
+        } else {
+            return Err(CoreError::Policy(format!(
+                "tipo de entrada não suportado dentro do kit: {}",
+                path.display()
             )));
         }
     }
@@ -66,7 +120,7 @@ pub fn export_kit(
 ) -> Result<ExportSummary> {
     let verified = store.verify(id)?;
     let manifest = verified.get();
-    fsutil::create_dir_checked(dest, false)?;
+    fsutil::ensure_user_dir_nolink(dest)?;
     fsutil::ensure_no_links(dest)?;
 
     let src_dir = store.root().join(id.0.as_str());
@@ -79,11 +133,11 @@ pub fn export_kit(
             exported_drivers += 1;
         }
         for file in &entry.files {
-            ensure_safe_relative(&file.path)?;
-            let src = src_dir.join(&file.path);
-            let dst = dest.join(&file.path);
+            let rel = normalize_safe_relative(&file.path)?;
+            let src = src_dir.join(&rel);
+            let dst = dest.join(&rel);
             if let Some(parent) = dst.parent() {
-                fsutil::create_dir_checked(parent, false)?;
+                fsutil::ensure_user_dir_nolink(parent)?;
             }
             let mut input = fsutil::open_nofollow(&src)?;
             let mut output = fsutil::create_file_nofollow(&dst)?;
@@ -122,7 +176,7 @@ pub fn export_kit(
 }
 
 /// Valida um Kit de Formatação exportado (`manifest.json` + SHA-256 de cada arquivo,
-/// recusando symlinks e path traversal) antes de restaurar drivers.
+/// recusando symlinks, path traversal e arquivos extras não listados em `drivers/`) antes de restaurar drivers.
 pub fn verify_kit(kit_dir: &Path) -> Result<VerifiedKit> {
     if !kit_dir.is_dir() {
         return Err(CoreError::Policy(format!(
@@ -139,32 +193,56 @@ pub fn verify_kit(kit_dir: &Path) -> Result<VerifiedKit> {
             context: format!("manifesto do kit em {}", manifest_path.display()),
             source,
         })?;
+    if manifest.schema_version != SCHEMA_VERSION {
+        return Err(CoreError::Policy(format!(
+            "versão de esquema do kit não suportada: {} (esperado {SCHEMA_VERSION})",
+            manifest.schema_version
+        )));
+    }
 
     let mut verified_files = 0usize;
     let mut total_bytes = 0u64;
     let mut exported_drivers = 0usize;
+    let mut expected_files: BTreeSet<PathBuf> = BTreeSet::new();
 
     for entry in &manifest.entries {
         if matches!(entry.content, BackupContent::ExportedDriver { .. }) {
             exported_drivers += 1;
         }
         for file in &entry.files {
-            ensure_safe_relative(&file.path)?;
-            let path = kit_dir.join(&file.path);
+            let rel = normalize_safe_relative(&file.path)?;
+            let path = kit_dir.join(&rel);
             let (digest, size) = fsutil::sha256_file(&path)?;
             if digest != file.sha256 || size != file.size {
                 return Err(CoreError::Policy(format!(
                     "arquivo do kit alterado ou corrompido: {} (SHA-256 não confere com manifest.json)",
-                    file.path.display()
+                    rel.display()
                 )));
             }
+            expected_files.insert(rel);
             verified_files += 1;
             total_bytes = total_bytes.saturating_add(size);
         }
     }
 
     let candidate_drivers = kit_dir.join("drivers");
-    let drivers_dir = candidate_drivers.is_dir().then_some(candidate_drivers);
+    let drivers_dir = if candidate_drivers.is_dir() {
+        // Recusa qualquer arquivo extra plantado em `drivers/` fora do manifesto selado.
+        let mut on_disk = Vec::new();
+        collect_disk_files(kit_dir, &candidate_drivers, &mut on_disk)?;
+        for rel in on_disk {
+            let norm = normalize_safe_relative(&rel)?;
+            if !expected_files.contains(&norm) {
+                return Err(CoreError::Policy(format!(
+                    "arquivo extra não listado no manifest.json do kit: {}",
+                    norm.display()
+                )));
+            }
+        }
+        Some(candidate_drivers)
+    } else {
+        None
+    };
 
     Ok(VerifiedKit {
         root: kit_dir.to_path_buf(),
@@ -243,15 +321,15 @@ fn render_restore_guide(manifest: &BackupManifest, dest: &Path) -> String {
              Esta pasta contém a cópia verificada (SHA-256) dos drivers exportados.\r\n\
              Depois de reinstalar o Windows:\r\n\
              \r\n\
-             1. Abra o DriverCalango (GUI) e arraste a pasta `drivers` para dentro da janela,\r\n\
-                OU selecione-a em Configurações → Pasta de drivers baixados.\r\n\
-             2. Pela linha de comando:\r\n\
-                calango update --all --inf-dir \"{drivers}\" --dry-run\r\n\
+             1. Abra o DriverCalango (GUI) → Backups → clique em \"Restaurar Kit…\" e escolha esta pasta,\r\n\
+                OU arraste a pasta `drivers` para dentro da janela.\r\n\
+             2. Pela linha de comando (verifica SHA-256 do kit + assinatura WHQL antes de instalar):\r\n\
+                calango restore-kit \"{kit}\" --dry-run\r\n\
                 (remova `--dry-run` após revisar o plano).\r\n\
              \r\n\
-             Todos os pacotes são conferidos por assinatura WHQL da Microsoft antes de instalar.\r\n",
+             Todos os pacotes são conferidos por integridade SHA-256 e assinatura WHQL da Microsoft.\r\n",
             id = manifest.id,
-            drivers = dest.join("drivers").display(),
+            kit = dest.display(),
         ),
         Platform::Linux => format!(
             "DriverCalango — Kit de Formatação (backup {id})\n\
@@ -334,6 +412,12 @@ mod tests {
             kit.drivers_dir.as_deref(),
             Some(out_dir.join("drivers").as_path())
         );
+
+        // Arquivo extra plantado em `drivers/` fora do manifesto deve ser recusado.
+        let extra = out_dir.join("drivers/oem42.inf/extra.inf");
+        std::fs::write(&extra, b"unlisted").unwrap();
+        assert!(verify_kit(&out_dir).is_err());
+        std::fs::remove_file(&extra).unwrap();
 
         // Adulterar qualquer byte deve falhar na conferência SHA-256.
         std::fs::write(out_dir.join("drivers/oem42.inf/net.inf"), b"tampered").unwrap();

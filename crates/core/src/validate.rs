@@ -100,10 +100,17 @@ validated_string!(
 );
 
 validated_string!(
-    /// Nome de pacote (interseção segura das regras de Debian/multiarch, RPM, Arch, Brew e Choco).
+    /// Nome de pacote (interseção segura das regras de Debian/multiarch, RPM, Arch, Scoop e Choco).
     PackageName,
     "nome de pacote",
     check_package_name
+);
+
+validated_string!(
+    /// Nome de fórmula ou cask do Homebrew (`ripgrep`, `python@3.12`, `user/tap/pkg`).
+    BrewName,
+    "fórmula/cask do Homebrew",
+    check_brew_name
 );
 
 validated_string!(
@@ -361,6 +368,23 @@ fn check_package_name(s: &str) -> Result<(), &'static str> {
     }
 }
 
+/// Nome de fórmula/cask do Homebrew: `<pkg>` ou `<user>/<tap>/<pkg>`.
+fn check_brew_name(s: &str) -> Result<(), &'static str> {
+    if s.len() > 192 {
+        return Err("comprimento fora do limite");
+    }
+    let parts: Vec<&str> = s.split('/').collect();
+    match parts.as_slice() {
+        [name] => check_token(name, 128, package_name_char),
+        [user, tap, name] => {
+            check_token(user, 64, package_name_char)?;
+            check_token(tap, 64, package_name_char)?;
+            check_token(name, 128, package_name_char)
+        }
+        _ => Err("esperado <nome> ou <user>/<tap>/<nome>"),
+    }
+}
+
 fn package_version_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || "+-._:~^".contains(c)
 }
@@ -457,12 +481,21 @@ fn check_safe_path(s: &str) -> Result<(), &'static str> {
         return Err("caracteres de controle não são permitidos");
     }
     let b = s.as_bytes();
+    // Bloqueia UNC (`\\host`, `//host`, `/\host`, `\/host`) e namespaces de dispositivo (`\\?\`, `//?/`, `\\.\`).
+    if b.len() >= 2 && matches!(b[0], b'/' | b'\\') && matches!(b[1], b'/' | b'\\') {
+        return Err("caminhos UNC ou de dispositivo não são permitidos");
+    }
     let posix_abs = b.first() == Some(&b'/');
     let windows_abs =
         b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
     if !(posix_abs || windows_abs) {
         // Caminhos UNC (`\\servidor\…`) e relativos ficam de fora na v1.
         return Err("deve ser absoluto e local (`/…` ou `C:\\…`)");
+    }
+    // Bloqueia NTFS Alternate Data Streams (`C:\dir\file.inf:stream`) ou `:` extra em caminhos Windows.
+    let colon_check_start = if windows_abs { 2 } else { 0 };
+    if windows_abs && s[colon_check_start..].contains(':') {
+        return Err("caractere `:` inválido fora da letra de unidade");
     }
     if s.split(['/', '\\']).any(|part| part == "." || part == "..") {
         return Err("`.` e `..` não são permitidos");
@@ -503,6 +536,11 @@ mod tests {
         assert!(SafePath::from_str("relativo/arquivo.inf").is_err());
         assert!(SafePath::from_str("C:\\dados\\..\\Windows\\x.inf").is_err());
         assert!(SafePath::from_str("\\\\servidor\\share\\x.inf").is_err());
+        assert!(SafePath::from_str("//servidor/share/x.inf").is_err());
+        assert!(SafePath::from_str("/\\servidor\\share\\x.inf").is_err());
+        assert!(SafePath::from_str("\\/servidor/share/x.inf").is_err());
+        assert!(SafePath::from_str("//?/C:/Windows/x.inf").is_err());
+        assert!(SafePath::from_str("C:\\dados\\x.inf:ads").is_err());
     }
 
     #[test]

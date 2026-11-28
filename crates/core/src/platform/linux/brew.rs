@@ -19,7 +19,7 @@ use crate::platform::{
     Availability, PlannedInstall, SourceOutcome, TrustModel, UpdateSource, warning,
 };
 use crate::progress::OpContext;
-use crate::validate::PackageName;
+use crate::validate::BrewName;
 
 pub(super) const OUTDATED_KEY: &str = "brew.outdated";
 
@@ -35,7 +35,7 @@ pub(super) fn outdated_spec() -> CommandSpec {
     .timeout(Duration::from_secs(180))
 }
 
-pub(super) fn upgrade_spec(name: &PackageName, kind: BrewKind) -> CommandSpec {
+pub(super) fn upgrade_spec(name: &BrewName, kind: BrewKind) -> CommandSpec {
     let mut spec = CommandSpec {
         effect: Effect::Mutating,
         cancellable: false,
@@ -173,14 +173,14 @@ impl UpdateSource for BrewSource {
                 ));
                 continue;
             }
-            if PackageName::from_str(&row.name).is_err() {
+            if BrewName::from_str(&row.name).is_err() {
                 continue;
             }
-            let kind_label = match row.kind {
-                BrewKind::Formula => "Homebrew",
-                BrewKind::Cask => "Homebrew cask",
+            let (kind_label, prefix) = match row.kind {
+                BrewKind::Formula => ("Homebrew", "brew"),
+                BrewKind::Cask => ("Homebrew cask", "brew-cask"),
             };
-            let id = format!("brew:{}", row.name);
+            let id = format!("{prefix}:{}", row.name);
             candidates.push(UpdateCandidate {
                 id: id.clone(),
                 kind: UpdateKind::Application,
@@ -223,7 +223,7 @@ impl UpdateSource for BrewSource {
             if let SourceLocator::Brew { name, kind, .. } = &candidate.locator {
                 planned.push(PlannedInstall::user(
                     UserAction::BrewUpgrade {
-                        name: PackageName::from_str(name)?,
+                        name: BrewName::from_str(name)?,
                         kind: *kind,
                     },
                     vec![index],
@@ -284,10 +284,8 @@ mod tests {
         assert_eq!(outcome.candidates.len(), 1);
         assert_eq!(outcome.candidates[0].id, "brew:ripgrep");
         assert_eq!(outcome.warnings.len(), 1);
-        let spec = upgrade_spec(
-            &PackageName::from_str("ripgrep").unwrap(),
-            BrewKind::Formula,
-        );
+        let spec = upgrade_spec(&BrewName::from_str("ripgrep").unwrap(), BrewKind::Formula);
         assert_eq!(spec.privilege, crate::exec::Privilege::User);
+        assert!(BrewName::from_str("oven-sh/bun/bun").is_ok());
     }
 }

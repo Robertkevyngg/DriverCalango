@@ -19,8 +19,15 @@ $script:Data.systemRestore = Invoke-Section 'SystemRestore' {
     $policy = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows NT\SystemRestore' -ErrorAction SilentlyContinue
     if ($policy -and $policy.DisableSR -eq 1) { $false }
     else {
-        $sr = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -ErrorAction SilentlyContinue
-        if ($null -eq $sr -or $null -eq $sr.RPSessionInterval) { $null } else { [bool]($sr.RPSessionInterval -ne 0) }
+        # No Windows 10/11, volumes com Protecao do Sistema ativa ficam listados em SPP\Clients.
+        $spp = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SPP\Clients' -ErrorAction SilentlyContinue
+        $clients = if ($spp) { $spp.'{09F7EDC5-294E-4180-AFEF-FBBC99A0F131}' } else { $null }
+        if ($null -ne $clients) {
+            [bool](@($clients | Where-Object { $_ -and ([string]$_).Trim().Length -gt 0 }).Count -gt 0)
+        } else {
+            $sr = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\SystemRestore' -ErrorAction SilentlyContinue
+            if ($null -eq $sr -or $null -eq $sr.RPSessionInterval) { $null } else { [bool]($sr.RPSessionInterval -ne 0) }
+        }
     }
 }
 $script:Data.windowsUpdateManaged = Invoke-Section 'WindowsUpdatePolicy' {
@@ -35,22 +42,29 @@ $script:Data.power = Invoke-Section 'Win32_Battery' {
     $bats = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue)
     if ($bats.Count -eq 0) { return $null }
     $onAc = $false
-    $pct = $null
+    $pctSum = 0
+    $pctCount = 0
     foreach ($b in $bats) {
-        # BatteryStatus: 2 = AC conectado, 6/7/8/9 = carregando na tomada.
-        if ($b.BatteryStatus -in 2, 6, 7, 8, 9) { $onAc = $true }
+        # BatteryStatus: 2 = AC conectado, 3 = totalmente carregada na tomada, 6/7/8/9 = carregando.
+        if ($b.BatteryStatus -in 2, 3, 6, 7, 8, 9) { $onAc = $true }
         if ($null -ne $b.EstimatedChargeRemaining) {
             $v = [int]$b.EstimatedChargeRemaining
-            if ($v -ge 0 -and $v -le 100) { $pct = $v }
+            if ($v -ge 0 -and $v -le 100) {
+                $pctSum += $v
+                $pctCount += 1
+            }
         }
     }
+    $pct = if ($pctCount -gt 0) { [int][Math]::Round($pctSum / $pctCount) } else { $null }
     [ordered]@{
         onAc           = $onAc
         batteryPercent = $pct
     }
 }
 $script:Data.rebootRequired = Invoke-Section 'RebootPending' {
-    $cbs = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
-    $wu  = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
-    [bool]($cbs -or $wu)
+    $cbs     = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending'
+    $cbsProg = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootInProgress'
+    $cbsPkg  = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\PackagesPending'
+    $wu      = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
+    [bool]($cbs -or $cbsProg -or $cbsPkg -or $wu)
 }

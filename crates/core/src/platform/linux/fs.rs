@@ -14,6 +14,10 @@ pub trait HostFs: Send + Sync + fmt::Debug {
     fn read_bytes(&self, path: &Path) -> io::Result<Vec<u8>> {
         self.read_to_string(path).map(String::into_bytes)
     }
+    /// Verifica existência de arquivo ou diretório sem ler o conteúdo.
+    fn exists(&self, path: &Path) -> bool {
+        self.read_bytes(path).is_ok() || self.list_dir(path).is_ok() || self.read_link(path).is_ok()
+    }
     /// Nomes das entradas de um diretório, em ordem.
     fn list_dir(&self, path: &Path) -> io::Result<Vec<String>>;
     /// Destino de um link simbólico.
@@ -31,6 +35,10 @@ impl HostFs for RealFs {
 
     fn read_bytes(&self, path: &Path) -> io::Result<Vec<u8>> {
         std::fs::read(path)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        path.exists()
     }
 
     fn list_dir(&self, path: &Path) -> io::Result<Vec<String>> {

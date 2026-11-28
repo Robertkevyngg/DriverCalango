@@ -6,8 +6,8 @@ use std::path::Path;
 use super::fs::{HostFs, read_trimmed};
 use crate::exec::Tool;
 use crate::model::{
-    Capabilities, DistroInfo, HostFingerprint, PackageManagerKind, Platform, ScanWarning,
-    SystemInfo,
+    Capabilities, DistroInfo, HostFingerprint, PackageManagerKind, Platform, PowerStatus,
+    ScanWarning, SystemInfo,
 };
 use crate::platform::warning;
 
@@ -27,15 +27,21 @@ pub(super) fn read_system(fs: &dyn HostFs, caps: &Capabilities) -> (SystemInfo, 
         });
     let get = |key: &str| os_release.get(key).cloned();
 
+    let immutable = detect_immutable(fs);
     let distro = get("ID").map(|id| {
         let id_like: Vec<String> = get("ID_LIKE")
             .map(|v| v.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default();
         DistroInfo {
-            package_manager: detect_package_manager(&id, &id_like, caps),
+            package_manager: if immutable {
+                None
+            } else {
+                detect_package_manager(&id, &id_like, caps)
+            },
             id,
             id_like,
             version_id: get("VERSION_ID"),
+            immutable,
         }
     });
 
@@ -175,12 +181,103 @@ pub(super) fn detect_secure_boot(fs: &dyn HostFs) -> Option<bool> {
     }
 }
 
-/// Detecta sinalização padrão de reinício pendente no Linux (Debian/Ubuntu/derivadas).
-pub(super) fn detect_reboot_required(fs: &dyn HostFs) -> Option<bool> {
-    let pending = ["/var/run/reboot-required", "/run/reboot-required"]
-        .iter()
-        .any(|p| fs.read_bytes(Path::new(p)).is_ok());
-    Some(pending)
+/// Detecta distros Linux imutáveis (`/usr` somente leitura): Fedora Silverblue/Kinoite/Bazzite
+/// (`/run/ostree-booted`), openSUSE MicroOS/Aeon (`transactional-update`) e SteamOS.
+pub(super) fn detect_immutable(fs: &dyn HostFs) -> bool {
+    [
+        "/run/ostree-booted",
+        "/usr/sbin/transactional-update",
+        "/etc/steamos-release",
+    ]
+    .iter()
+    .any(|p| fs.exists(Path::new(p)))
+}
+
+/// Detecta bateria e alimentação AC no Linux lendo `/sys/class/power_supply/*` via [`HostFs`].
+/// Retorna `None` em desktops sem bateria (mesmo comportamento do Windows).
+pub(super) fn detect_power(fs: &dyn HostFs) -> Option<PowerStatus> {
+    let root = Path::new("/sys/class/power_supply");
+    let entries = fs.list_dir(root).ok()?;
+    let mut has_battery = false;
+    let mut mains_online = false;
+    let mut battery_charging_or_full = false;
+    let mut pct_sum: u32 = 0;
+    let mut pct_count: u32 = 0;
+
+    for name in entries {
+        let dir = root.join(&name);
+        let Some(kind) = read_trimmed(fs, &dir.join("type")) else {
+            continue;
+        };
+        if kind.eq_ignore_ascii_case("Mains") || kind.eq_ignore_ascii_case("USB") {
+            if read_trimmed(fs, &dir.join("online")).as_deref() == Some("1") {
+                mains_online = true;
+            }
+        } else if kind.eq_ignore_ascii_case("Battery") {
+            // Ignora baterias de periféricos (mouse/teclado/joystick): só considera baterias do sistema.
+            if let Some(scope) = read_trimmed(fs, &dir.join("scope"))
+                && !scope.eq_ignore_ascii_case("System")
+            {
+                continue;
+            }
+            has_battery = true;
+            if let Some(cap) = read_trimmed(fs, &dir.join("capacity"))
+                && let Ok(v) = cap.parse::<u8>()
+                && v <= 100
+            {
+                pct_sum += u32::from(v);
+                pct_count += 1;
+            }
+            if let Some(status) = read_trimmed(fs, &dir.join("status"))
+                && matches!(status.as_str(), "Charging" | "Full" | "Not charging")
+            {
+                battery_charging_or_full = true;
+            }
+        }
+    }
+
+    if !has_battery {
+        return None;
+    }
+    let battery_percent = (pct_count > 0).then(|| (pct_sum / pct_count) as u8);
+    Some(PowerStatus {
+        on_ac: mains_online || battery_charging_or_full,
+        battery_percent,
+    })
+}
+
+/// Detecta reinício pendente multi-distro no Linux:
+/// - Debian/Ubuntu/derivadas: `/var/run/reboot-required` ou `/run/reboot-required`
+/// - openSUSE: `/run/reboot-needed` ou `/boot/do_purge_kernels`
+/// - Universal (Arch, Fedora, Gentoo…): `/usr/lib/modules/<kernel-em-uso>` removido após upgrade do kernel
+pub(super) fn detect_reboot_required(
+    fs: &dyn HostFs,
+    running_kernel: Option<&str>,
+) -> Option<bool> {
+    let flag_file = [
+        "/var/run/reboot-required",
+        "/run/reboot-required",
+        "/run/reboot-needed",
+        "/boot/do_purge_kernels",
+    ]
+    .iter()
+    .any(|p| fs.exists(Path::new(p)));
+    if flag_file {
+        return Some(true);
+    }
+    if let Some(kernel) = running_kernel {
+        let roots = [Path::new("/usr/lib/modules"), Path::new("/lib/modules")];
+        let any_root_present = roots
+            .iter()
+            .any(|r| fs.list_dir(r).is_ok_and(|entries| !entries.is_empty()));
+        if any_root_present {
+            let current_exists = roots.iter().any(|r| fs.exists(&r.join(kernel)));
+            if !current_exists {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
 }
 
 #[cfg(test)]
@@ -235,5 +332,45 @@ mod tests {
         );
         // Ubuntu sem apt (container mínimo): nenhum.
         assert_eq!(detect_package_manager("ubuntu", &[], &caps(&[])), None);
+    }
+
+    #[test]
+    fn detects_linux_power_immutable_and_multidistro_reboot() {
+        use crate::platform::linux::FakeFs;
+
+        // Notebook na bateria a 62%.
+        let fs_bat = FakeFs::default()
+            .file("/sys/class/power_supply/AC/type", "Mains\n")
+            .file("/sys/class/power_supply/AC/online", "0\n")
+            .file("/sys/class/power_supply/BAT0/type", "Battery\n")
+            .file("/sys/class/power_supply/BAT0/capacity", "62\n")
+            .file("/sys/class/power_supply/BAT0/status", "Discharging\n");
+        let p = detect_power(&fs_bat).unwrap();
+        assert!(!p.on_ac);
+        assert_eq!(p.battery_percent, Some(62));
+
+        // Desktop sem bateria -> None.
+        let fs_desk = FakeFs::default()
+            .file("/sys/class/power_supply/AC/type", "Mains\n")
+            .file("/sys/class/power_supply/AC/online", "1\n");
+        assert!(detect_power(&fs_desk).is_none());
+
+        // Distro imutável (ostree).
+        let fs_imm = FakeFs::default().file("/run/ostree-booted", "");
+        assert!(detect_immutable(&fs_imm));
+
+        // Kernel em uso ausente de /usr/lib/modules enquanto outro existe -> reboot pendente.
+        let fs_arch = FakeFs::default().file("/usr/lib/modules/6.12.1-arch1-1/modules.dep", "");
+        assert_eq!(
+            detect_reboot_required(&fs_arch, Some("6.11.9-arch1-1")),
+            Some(true)
+        );
+        assert_eq!(
+            detect_reboot_required(&fs_arch, Some("6.12.1-arch1-1")),
+            Some(false)
+        );
+        // openSUSE /run/reboot-needed.
+        let fs_suse = FakeFs::default().file("/run/reboot-needed", "soft\n");
+        assert_eq!(detect_reboot_required(&fs_suse, None), Some(true));
     }
 }

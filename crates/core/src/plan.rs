@@ -29,9 +29,9 @@ use crate::model::{
     BrewKind, HostFingerprint, PackageManagerKind, Platform, SCHEMA_VERSION, WingetOrigin,
 };
 use crate::validate::{
-    BackupSlotName, DeviceInstanceId, FirmwareVersion, FlatpakCommit, FlatpakRef, FwupdDeviceId,
-    KernelRelease, OemInf, PackageName, PackageVersion, PacmanCacheFile, RestorePointLabel,
-    SafePath, Sha256Digest, SnapName, SnapRevision, UbuntuDriverName, WingetId,
+    BackupSlotName, BrewName, DeviceInstanceId, FirmwareVersion, FlatpakCommit, FlatpakRef,
+    FwupdDeviceId, KernelRelease, OemInf, PackageName, PackageVersion, PacmanCacheFile,
+    RestorePointLabel, SafePath, Sha256Digest, SnapName, SnapRevision, UbuntuDriverName, WingetId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -250,16 +250,21 @@ pub enum LinuxAction {
     UbuntuDriversInstall { driver: UbuntuDriverName },
     /// `dkms autoinstall -k <kernel>`.
     DkmsAutoinstall { kernel: KernelRelease },
-    /// `fwupdmgr install <device-id> <versão> --assume-yes --no-reboot-check`: versão fixada;
-    /// o fwupd verifica a assinatura do LVFS. `--force`/`--no-safety-check` nunca são gerados.
+    /// `fwupdmgr install <device-id> <versão> --assume-yes --no-reboot-check` (fwupd >= 2.0) ou
+    /// `fwupdmgr update <device-id> --assume-yes --no-reboot-check` (fwupd 1.x).
+    /// O fwupd verifica a assinatura do LVFS; `--force`/`--no-safety-check` nunca são gerados.
     FwupdUpdate {
         device_id: FwupdDeviceId,
         version: FirmwareVersion,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        legacy_fwupd: bool,
     },
-    /// Igual ao anterior com `--allow-older`: só se o LVFS ainda publicar a versão.
+    /// Igual ao anterior com `--allow-older` / `downgrade`: só se o LVFS ainda publicar a versão.
     FwupdDowngrade {
         device_id: FwupdDeviceId,
         version: FirmwareVersion,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        legacy_fwupd: bool,
     },
 }
 
@@ -327,7 +332,7 @@ pub enum UserAction {
         commit: Option<FlatpakCommit>,
     },
     /// `brew upgrade [--cask] <nome>` (Homebrew no Linux, sempre sem root).
-    BrewUpgrade { name: PackageName, kind: BrewKind },
+    BrewUpgrade { name: BrewName, kind: BrewKind },
     /// `scoop update <nome>` (Scoop no Windows, sempre sem elevação).
     ScoopUpdate { name: PackageName },
 }
@@ -601,11 +606,15 @@ impl PrivilegedAction {
                 LinuxAction::DkmsAutoinstall { kernel } => {
                     format!("Recompilar os módulos DKMS para o kernel {kernel}")
                 }
-                LinuxAction::FwupdUpdate { device_id, version } => format!(
+                LinuxAction::FwupdUpdate {
+                    device_id, version, ..
+                } => format!(
                     "Instalar o firmware {version} no dispositivo {}",
                     short_id(device_id.as_str())
                 ),
-                LinuxAction::FwupdDowngrade { device_id, version } => format!(
+                LinuxAction::FwupdDowngrade {
+                    device_id, version, ..
+                } => format!(
                     "Voltar o firmware do dispositivo {} para {version}",
                     short_id(device_id.as_str())
                 ),

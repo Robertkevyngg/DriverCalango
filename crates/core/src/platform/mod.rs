@@ -45,6 +45,10 @@ pub struct BackendEnv {
 pub struct SourceOptions {
     /// Windows: pasta com pacotes `.inf` baixados do site do fabricante.
     pub local_inf_dir: Option<std::path::PathBuf>,
+    /// Windows: modo restauração de Kit de Formatação — oferece drivers OEM do kit
+    /// mesmo quando o driver atual é `WindowsInbox` com número de versão maior (`10.0.x`),
+    /// ou quando o dispositivo está em erro/sem driver.
+    pub restore_mode: bool,
     /// Windows: oferecer a ferramenta oficial de drivers do fabricante da GPU (via winget).
     pub vendor_tools: bool,
     /// Windows: incluir aplicativos cuja versão instalada o winget não identifica
@@ -56,6 +60,7 @@ impl Default for SourceOptions {
     fn default() -> Self {
         Self {
             local_inf_dir: None,
+            restore_mode: false,
             vendor_tools: false,
             winget_include_unknown: true,
         }

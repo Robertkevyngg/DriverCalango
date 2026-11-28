@@ -7,8 +7,11 @@ use jiff::Timestamp;
 use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 
+use crate::diff::ScanDiff;
 use crate::engine::UpdateSearch;
-use crate::model::{DeviceClass, DeviceStatus, ScanReport};
+use crate::model::{
+    DeviceClass, DeviceId, DeviceStatus, DriverOrigin, RiskLevel, ScanReport, SourceKind,
+};
 
 /// Explicação amigável para códigos `ConfigManagerErrorCode` do Gerenciador de Dispositivos (Windows).
 pub const fn windows_error_explanation(code: u32, pt: bool) -> Option<&'static str> {
@@ -112,6 +115,11 @@ pub fn find_old_drivers(
         let Some(drv) = &dev.driver else {
             continue;
         };
+        // Drivers nativos do Windows (inbox) têm data fixa `2006-06-21` por design da Microsoft
+        // para que qualquer driver OEM ganhe no ranking PnP; nunca devem disparar falso positivo.
+        if drv.origin == DriverOrigin::WindowsInbox {
+            continue;
+        }
         let Some(date) = drv.date else {
             continue;
         };
@@ -139,6 +147,117 @@ pub fn find_old_drivers(
             .then_with(|| a.device_name.cmp(&b.device_name))
     });
     findings
+}
+
+/// Tipo de regressão detectada comparando um scan anterior com o estado atual.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum RegressionKind {
+    /// Dispositivo estava OK e passou a reportar erro (`ConfigManagerErrorCode` no Windows).
+    DeviceError { code: u32 },
+    /// Dispositivo estava OK e ficou sem driver vinculado.
+    LostDriver,
+    /// Hardware crítico (vídeo, rede, Wi-Fi, Bluetooth, áudio, armazenamento) desapareceu.
+    DeviceRemoved,
+}
+
+/// Alerta de regressão pós-atualização detectado entre dois scans.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegressionFinding {
+    pub device_id: DeviceId,
+    pub device_name: String,
+    pub class: DeviceClass,
+    pub kind: RegressionKind,
+}
+
+/// Detecta regressões graves entre dois scans (ex.: dispositivo que passou de `Ok` para
+/// `Error` / `NoDriver`, ou hardware crítico removido após uma atualização de driver).
+pub fn detect_regressions(diff: &ScanDiff, current: &ScanReport) -> Vec<RegressionFinding> {
+    let mut findings = Vec::new();
+    for change in &diff.status_changes {
+        if change.before != DeviceStatus::Ok {
+            continue;
+        }
+        let kind = match change.after {
+            DeviceStatus::Error { code } => RegressionKind::DeviceError { code },
+            DeviceStatus::NoDriver => RegressionKind::LostDriver,
+            _ => continue,
+        };
+        let class = current
+            .inventory
+            .device(&change.device_id)
+            .map_or(DeviceClass::Other("unknown".into()), |d| d.class.clone());
+        findings.push(RegressionFinding {
+            device_id: change.device_id.clone(),
+            device_name: change.device_name.clone(),
+            class,
+            kind,
+        });
+    }
+    for removed in &diff.devices_removed {
+        let critical = matches!(
+            removed.class,
+            DeviceClass::Display
+                | DeviceClass::Network
+                | DeviceClass::Wireless
+                | DeviceClass::Bluetooth
+                | DeviceClass::Audio
+                | DeviceClass::Storage
+        );
+        if critical {
+            findings.push(RegressionFinding {
+                device_id: removed.id.clone(),
+                device_name: removed.name.clone(),
+                class: removed.class.clone(),
+                kind: RegressionKind::DeviceRemoved,
+            });
+        }
+    }
+    findings
+}
+
+fn format_device_class(class: &DeviceClass) -> &str {
+    match class {
+        DeviceClass::Display => "Vídeo",
+        DeviceClass::Network => "Rede",
+        DeviceClass::Wireless => "Wi-Fi",
+        DeviceClass::Bluetooth => "Bluetooth",
+        DeviceClass::Audio => "Áudio",
+        DeviceClass::Storage => "Armazenamento",
+        DeviceClass::UsbController => "USB",
+        DeviceClass::Input => "Entrada",
+        DeviceClass::Camera => "Câmera",
+        DeviceClass::Printer => "Impressora",
+        DeviceClass::Firmware => "Firmware",
+        DeviceClass::System => "Sistema",
+        DeviceClass::Other(other) => other.as_str(),
+    }
+}
+
+fn format_source_kind(kind: SourceKind) -> &'static str {
+    match kind {
+        SourceKind::WindowsUpdate => "Windows Update",
+        SourceKind::LocalInfRepository => "Pasta local (.inf)",
+        SourceKind::Fwupd => "fwupd / LVFS",
+        SourceKind::DistroPackages => "Repositório da distro",
+        SourceKind::UbuntuDrivers => "Ubuntu Drivers",
+        SourceKind::SystemPackages => "Pacotes do sistema",
+        SourceKind::Snap => "Snap",
+        SourceKind::Flatpak => "Flatpak",
+        SourceKind::Winget => "winget",
+        SourceKind::Chocolatey => "Chocolatey",
+        SourceKind::Scoop => "Scoop",
+        SourceKind::Brew => "Homebrew",
+        SourceKind::VendorTools => "Fabricante (GPU)",
+    }
+}
+
+fn format_risk_level(risk: RiskLevel) -> &'static str {
+    match risk {
+        RiskLevel::Low => "Baixo",
+        RiskLevel::Medium => "Médio",
+        RiskLevel::High => "Alto",
+    }
 }
 
 fn escape_html(input: &str) -> String {
@@ -214,7 +333,7 @@ pub fn render_html_report(report: &ScanReport, search: Option<&UpdateSearch>) ->
         .iter()
         .filter(|d| d.status == DeviceStatus::NoDriver)
         .count();
-    let updates_count = search.map_or(0, |s| s.candidates.len());
+    let updates_label = search.map_or_else(|| "—".to_owned(), |s| s.candidates.len().to_string());
 
     let _ = writeln!(
         out,
@@ -228,7 +347,7 @@ pub fn render_html_report(report: &ScanReport, search: Option<&UpdateSearch>) ->
         report.inventory.firmware.len(),
         errors,
         no_driver,
-        updates_count,
+        updates_label,
     );
 
     // Diagnóstico inteligente
@@ -294,8 +413,8 @@ pub fn render_html_report(report: &ScanReport, search: Option<&UpdateSearch>) ->
         };
         let _ = writeln!(
             out,
-            "<tr><td>{:?}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td>{status_html}</td></tr>",
-            dev.class,
+            "<tr><td>{}</td><td>{}</td><td><code>{}</code></td><td><code>{}</code></td><td>{}</td><td>{status_html}</td></tr>",
+            escape_html(format_device_class(&dev.class)),
             escape_html(&dev.name),
             escape_html(drv.map_or("-", |d| d.name.as_str())),
             escape_html(drv.and_then(|d| d.version.as_deref()).unwrap_or("-")),
@@ -323,12 +442,12 @@ pub fn render_html_report(report: &ScanReport, search: Option<&UpdateSearch>) ->
             for c in &search.candidates {
                 let _ = writeln!(
                     out,
-                    "<tr><td>{}</td><td>{:?}</td><td><code>{} → {}</code></td><td>{:?}</td></tr>",
+                    "<tr><td>{}</td><td>{}</td><td><code>{} → {}</code></td><td>{}</td></tr>",
                     escape_html(&c.title),
-                    c.locator.kind(),
+                    escape_html(format_source_kind(c.locator.kind())),
                     escape_html(c.current_version.as_deref().unwrap_or("?")),
                     escape_html(c.available_version.as_deref().unwrap_or("?")),
-                    c.risk,
+                    escape_html(format_risk_level(c.risk)),
                 );
             }
             let _ = writeln!(out, "</tbody></table>");
@@ -444,5 +563,88 @@ mod tests {
         let html = render_html_report(&report, None);
         assert!(html.contains("RTX &lt;Test&gt;"), "HTML deve escapar < >");
         assert!(html.contains("Reinício pendente"));
+        assert!(html.contains(">—<"), "sem busca deve exibir travessão");
+    }
+
+    #[test]
+    fn skips_windows_inbox_2006_and_escapes_custom_class_xss() {
+        let mut before = ScanReport {
+            schema_version: SCHEMA_VERSION,
+            id: uuid::Uuid::nil(),
+            started_at: Timestamp::UNIX_EPOCH,
+            finished_at: Timestamp::UNIX_EPOCH,
+            system: SystemInfo {
+                platform: Platform::Windows,
+                os_name: "Windows 11".into(),
+                os_version: "10.0".into(),
+                kernel: None,
+                arch: "x86_64".into(),
+                distro: None,
+                elevated: false,
+                host: HostFingerprint::from_raw("m", "b"),
+            },
+            capabilities: Capabilities::default(),
+            inventory: Inventory {
+                devices: vec![
+                    Device {
+                        id: DeviceId("PCI\\STORAGE".into()),
+                        name: "Standard NVMe".into(),
+                        class: DeviceClass::Storage,
+                        bus: Bus::Pci,
+                        vendor: None,
+                        product: None,
+                        hardware_ids: vec![],
+                        compatible_ids: vec![],
+                        status: DeviceStatus::Ok,
+                        driver: Some(DriverInfo {
+                            name: "stornvme".into(),
+                            module: None,
+                            provider: Some("Microsoft".into()),
+                            version: Some("10.0.26100.1".into()),
+                            date: Some(Date::constant(2006, 6, 21)),
+                            inf_name: None,
+                            signer: None,
+                            origin: DriverOrigin::WindowsInbox,
+                            package: None,
+                        }),
+                    },
+                    Device {
+                        id: DeviceId("PCI\\XSS".into()),
+                        name: "Custom".into(),
+                        class: DeviceClass::Other("<script>alert(1)</script>".into()),
+                        bus: Bus::Pci,
+                        vendor: None,
+                        product: None,
+                        hardware_ids: vec![],
+                        compatible_ids: vec![],
+                        status: DeviceStatus::Ok,
+                        driver: None,
+                    },
+                ],
+                ..Inventory::default()
+            },
+            warnings: vec![],
+        };
+        assert!(
+            find_old_drivers(&before, Date::constant(2026, 11, 28), 2).is_empty(),
+            "driver WindowsInbox 2006-06-21 não deve gerar falso positivo"
+        );
+        let html = render_html_report(&before, None);
+        assert!(!html.contains("<script>alert(1)</script>"));
+        assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+
+        let mut after = before.clone();
+        after.inventory.devices[0].status = DeviceStatus::Error { code: 43 };
+        let diff = crate::diff::diff_scans(&before, &after);
+        let regs = detect_regressions(&diff, &after);
+        assert_eq!(regs.len(), 1);
+        assert_eq!(regs[0].kind, RegressionKind::DeviceError { code: 43 });
+
+        before.inventory.devices[0].status = DeviceStatus::Ok;
+        after.inventory.devices.remove(0);
+        let diff_removed = crate::diff::diff_scans(&before, &after);
+        let regs_removed = detect_regressions(&diff_removed, &after);
+        assert_eq!(regs_removed.len(), 1);
+        assert_eq!(regs_removed[0].kind, RegressionKind::DeviceRemoved);
     }
 }

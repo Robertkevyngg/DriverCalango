@@ -168,6 +168,7 @@ impl Session {
             },
             sources: SourceOptions {
                 local_inf_dir: opts.sources.and_then(|s| s.inf_dir.clone()),
+                restore_mode: false,
                 vendor_tools: opts.sources.is_some_and(|s| s.vendor_tools),
                 winget_include_unknown: !opts.sources.is_some_and(|s| s.no_unknown_apps),
             },
@@ -1258,10 +1259,10 @@ impl Session {
 impl Session {
     /// Procura versão nova no GitHub; instala só com assinatura minisign válida.
     pub async fn self_update(&self, args: &crate::args::SelfUpdateArgs) -> Result<Outcome> {
-        use calango_updater::Updater;
+        use calango_updater::{BinaryKind, Updater};
         let current = env!("CARGO_PKG_VERSION");
         let (updater, release) = tokio::task::spawn_blocking(move || {
-            let updater = Updater::new(current)?;
+            let updater = Updater::new(current, BinaryKind::Cli)?;
             let release = updater.check()?;
             Ok::<_, calango_updater::UpdateError>((updater, release))
         })

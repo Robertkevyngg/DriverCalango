@@ -209,15 +209,25 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
             )
             .args(["autoinstall", "-k", kernel.as_str()]),
         )],
-        LinuxAction::FwupdUpdate { device_id, version } => vec![Step::run(fwupd_install(
+        LinuxAction::FwupdUpdate {
+            device_id,
+            version,
+            legacy_fwupd,
+        } => vec![Step::run(fwupd_install(
             device_id.as_str(),
             version.as_str(),
             false,
+            *legacy_fwupd,
         ))],
-        LinuxAction::FwupdDowngrade { device_id, version } => vec![Step::run(fwupd_install(
+        LinuxAction::FwupdDowngrade {
+            device_id,
+            version,
+            legacy_fwupd,
+        } => vec![Step::run(fwupd_install(
             device_id.as_str(),
             version.as_str(),
             true,
+            *legacy_fwupd,
         ))],
     })
 }
@@ -253,7 +263,7 @@ fn snapshot_spec(manager: PackageManagerKind, names: &[PackageName]) -> CommandS
         )
         .args([
             "-W",
-            r"-f=${Package}\t${Version}\t${Architecture}\t${Status}\n",
+            r"-f=${binary:Package}\t${Version}\t${Architecture}\t${Status}\n",
         ])
         .args(names),
         PackageManagerKind::Dnf | PackageManagerKind::Zypper => CommandSpec::read_only(
@@ -279,13 +289,29 @@ fn snapshot_spec(manager: PackageManagerKind, names: &[PackageName]) -> CommandS
     spec.c_locale().exit_code(1, ExitMeaning::Success)
 }
 
-/// `fwupdmgr install <id> <versão>`: a versão fixada é a que o dry-run mostrou.
-fn fwupd_install(device_id: &str, version: &str, downgrade: bool) -> CommandSpec {
+/// `fwupd >= 2.0`: `fwupdmgr install <id> <versão>` (versão exata mostrada no dry-run).
+/// `fwupd 1.x` (Ubuntu 24.04/Debian 12/RHEL 9): `fwupdmgr update <id>` / `downgrade <id>`.
+fn fwupd_install(
+    device_id: &str,
+    version: &str,
+    downgrade: bool,
+    legacy_fwupd: bool,
+) -> CommandSpec {
     let purpose = if downgrade {
         format!("Voltar o firmware para {version} (fwupd)")
     } else {
         format!("Instalar o firmware {version} (fwupd)")
     };
+    if legacy_fwupd {
+        let subcmd = if downgrade { "downgrade" } else { "update" };
+        let mut spec = privileged("fwupd.install", Tool::Fwupdmgr, purpose)
+            .args([subcmd, device_id, "--assume-yes", "--no-reboot-check"])
+            .exit_code(2, ExitMeaning::NothingToDo);
+        if downgrade {
+            spec = spec.arg("--allow-older");
+        }
+        return spec;
+    }
     let mut spec = privileged("fwupd.install", Tool::Fwupdmgr, purpose)
         .args([
             "install",
@@ -364,10 +390,12 @@ mod tests {
             LinuxAction::FwupdUpdate {
                 device_id: fw.clone(),
                 version: FirmwareVersion::from_str("RQR12.11_B0032").unwrap(),
+                legacy_fwupd: false,
             },
             LinuxAction::FwupdDowngrade {
                 device_id: fw,
                 version: FirmwareVersion::from_str("RQR12.10_B0032").unwrap(),
+                legacy_fwupd: false,
             },
         ];
         for manager in [

@@ -30,6 +30,52 @@ use crate::validate::{FirmwareVersion, FwupdDeviceId};
 
 pub(super) const DEVICES_KEY: &str = "fwupd.get-devices";
 pub(super) const UPDATES_KEY: &str = "fwupd.get-updates";
+pub(super) const VERSION_KEY: &str = "fwupd.version";
+
+/// Consulta a versão do `fwupdmgr` para distinguir `fwupd 1.x` (Ubuntu 24.04/Debian 12) de `2.x`.
+pub(super) fn version_spec() -> CommandSpec {
+    CommandSpec::read_only(
+        VERSION_KEY,
+        Tool::Fwupdmgr,
+        "Ler versão instalada do fwupdmgr",
+    )
+    .arg("--version")
+    .c_locale()
+}
+
+/// Extrai a versão do daemon/cliente `fwupd` (ex.: `"2.1.6"` ou `"1.9.16"`) da saída de `fwupdmgr --version`.
+pub(super) fn parse_version(text: &str) -> Option<String> {
+    for line in text.lines() {
+        let lower = line.to_ascii_lowercase();
+        let matches_header = lower.contains("org.freedesktop.fwupd")
+            || lower.contains("client version")
+            || lower.contains("daemon version");
+        if matches_header
+            && let Some(tok) = line
+                .split_whitespace()
+                .rev()
+                .find(|t| t.chars().next().is_some_and(|c| c.is_ascii_digit()) && t.contains('.'))
+        {
+            return Some(tok.to_owned());
+        }
+    }
+    None
+}
+
+/// `true` quando a versão detectada do `fwupdmgr` é `1.x` (onde `fwupdmgr install <id> <ver>`
+/// não existe e deve ser usado `fwupdmgr update <id>` / `downgrade <id>`).
+pub(super) fn is_legacy_v1(report: &ScanReport) -> bool {
+    let Some(crate::model::ToolStatus::Available {
+        version: Some(ver), ..
+    }) = report.capabilities.tools.get(&Tool::Fwupdmgr)
+    else {
+        return false;
+    };
+    ver.split('.')
+        .next()
+        .and_then(|m| m.parse::<u32>().ok())
+        .is_some_and(|major| major < 2)
+}
 
 /// Consulta somente-leitura. `--no-unreported-check` evita a pergunta interativa sobre
 /// relatórios pendentes (o stdin é fechado: uma pergunta travaria o comando).
@@ -132,15 +178,15 @@ pub(super) fn parse_devices(text: &str) -> Result<Vec<FirmwareDevice>> {
         .collect())
 }
 
-pub(super) fn parse_updates(text: &str) -> Result<Vec<UpdateCandidate>> {
+pub(super) fn parse_updates(text: &str, legacy_fwupd: bool) -> Result<Vec<UpdateCandidate>> {
     Ok(parse_json(text)?
         .devices
         .into_iter()
-        .filter_map(candidate)
+        .filter_map(|d| candidate(d, legacy_fwupd))
         .collect())
 }
 
-fn candidate(device: DeviceJson) -> Option<UpdateCandidate> {
+fn candidate(device: DeviceJson, legacy_fwupd: bool) -> Option<UpdateCandidate> {
     let device_id = device.device_id.clone()?;
     // O fwupd lista as releases da mais nova para a mais antiga.
     let release = device
@@ -189,6 +235,7 @@ fn candidate(device: DeviceJson) -> Option<UpdateCandidate> {
             device_id,
             version,
             remote_id: release.remote_id.clone(),
+            legacy_fwupd,
         },
     })
 }
@@ -290,7 +337,7 @@ impl UpdateSource for FwupdSource {
         }
     }
 
-    async fn find_updates(&self, _report: &ScanReport, ctx: &OpContext) -> Result<SourceOutcome> {
+    async fn find_updates(&self, report: &ScanReport, ctx: &OpContext) -> Result<SourceOutcome> {
         let spec = updates_spec();
         let output = self.runner.run(&spec, ctx).await?;
         let stderr_lower = output.stderr_text().to_ascii_lowercase();
@@ -304,13 +351,14 @@ impl UpdateSource for FwupdSource {
                 "metadados do LVFS podem estar desatualizados; rode `fwupdmgr refresh` para conferir novas versões de firmware",
             ));
         }
+        let legacy = is_legacy_v1(report);
         match output.meaning {
             ExitMeaning::NothingToDo => Ok(SourceOutcome {
                 candidates: Vec::new(),
                 warnings,
             }),
             _ if output.succeeded() => Ok(SourceOutcome {
-                candidates: parse_updates(&output.stdout_text())?,
+                candidates: parse_updates(&output.stdout_text(), legacy)?,
                 warnings,
             }),
             _ => Err(ExecError::failed(&spec, &output).into()),
@@ -323,15 +371,19 @@ impl UpdateSource for FwupdSource {
             .enumerate()
             .filter_map(|(i, c)| match &c.locator {
                 SourceLocator::Fwupd {
-                    device_id, version, ..
-                } => Some((i, device_id, version)),
+                    device_id,
+                    version,
+                    legacy_fwupd,
+                    ..
+                } => Some((i, device_id, version, *legacy_fwupd)),
                 _ => None,
             })
-            .map(|(i, device_id, version)| {
+            .map(|(i, device_id, version, legacy_fwupd)| {
                 Ok(PlannedInstall::elevated(
                     PrivilegedAction::Linux(LinuxAction::FwupdUpdate {
                         device_id: FwupdDeviceId::from_str(device_id)?,
                         version: FirmwareVersion::from_str(version)?,
+                        legacy_fwupd,
                     }),
                     vec![i],
                 ))
@@ -357,7 +409,7 @@ mod tests {
 
     #[test]
     fn system_firmware_is_high_risk_and_needs_reboot() {
-        let candidates = parse_updates(UPDATES).unwrap();
+        let candidates = parse_updates(UPDATES, false).unwrap();
         assert_eq!(candidates.len(), 2);
         let uefi = &candidates[0];
         assert_eq!(uefi.risk, RiskLevel::High);
@@ -372,7 +424,7 @@ mod tests {
 
     #[test]
     fn plan_install_pins_the_shown_version() {
-        let candidates = parse_updates(UPDATES).unwrap();
+        let candidates = parse_updates(UPDATES, false).unwrap();
         let source = FwupdSource {
             runner: Arc::new(crate::testing::FakeRunner::new()),
         };
@@ -380,12 +432,24 @@ mod tests {
         assert_eq!(planned.len(), 2);
         assert!(matches!(
             &planned[0].action,
-            crate::platform::PlanAction::Elevated(PrivilegedAction::Linux(LinuxAction::FwupdUpdate { version, .. })) if version.as_str() == "0.1.33"
+            crate::platform::PlanAction::Elevated(PrivilegedAction::Linux(LinuxAction::FwupdUpdate { version, legacy_fwupd: false, .. })) if version.as_str() == "0.1.33"
         ));
     }
 
     #[test]
+    fn parses_fwupd_v1_and_v2_versions() {
+        assert_eq!(
+            parse_version("runtime   org.freedesktop.fwupd         2.1.6\n").as_deref(),
+            Some("2.1.6")
+        );
+        assert_eq!(
+            parse_version("client version:\t1.9.16\n").as_deref(),
+            Some("1.9.16")
+        );
+    }
+
+    #[test]
     fn empty_output_means_no_devices() {
-        assert!(parse_updates("").unwrap().is_empty());
+        assert!(parse_updates("", false).unwrap().is_empty());
     }
 }

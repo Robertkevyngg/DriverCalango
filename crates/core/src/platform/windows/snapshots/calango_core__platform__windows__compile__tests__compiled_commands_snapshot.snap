@@ -1,6 +1,6 @@
 ---
 source: crates/core/src/platform/windows/compile.rs
-assertion_line: 364
+assertion_line: 492
 expression: rendered
 ---
 [
@@ -115,6 +115,10 @@ expression: rendered
           [
             3010,
             "success-reboot-required"
+          ],
+          [
+            259,
+            "nothing-to-do"
           ]
         ],
         "run": "pnputil.exe /add-driver C:\\ProgramData\\DriverCalango\\runs\\packages\\e99270c4fa9f6ea7\\Netwtw10.inf /install"
@@ -168,6 +172,10 @@ expression: rendered
           [
             3010,
             "success-reboot-required"
+          ],
+          [
+            259,
+            "nothing-to-do"
           ]
         ],
         "run": "pnputil.exe /add-driver C:\\ProgramData\\DriverCalango\\backups\\20261127T120000Z-0193a3f2\\drivers\\oem42.inf\\*.inf /subdirs /install"
@@ -185,6 +193,20 @@ expression: rendered
           ]
         ],
         "run": "pnputil.exe /delete-driver oem57.inf /uninstall"
+      },
+      {
+        "env": {},
+        "exit_codes": [
+          [
+            0,
+            "success"
+          ],
+          [
+            3010,
+            "success-reboot-required"
+          ]
+        ],
+        "run": "pnputil.exe /scan-devices"
       }
     ]
   }

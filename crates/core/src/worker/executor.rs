@@ -274,6 +274,10 @@ impl Executor<'_> {
         let after = self
             .backend
             .after_action(&planned.action, &outputs, &mut state.draft)?;
+        // Limpa os pacotes copiados em `runs/packages/` também após sucesso para não acumular GBs.
+        for dir in &staged_dirs {
+            let _ = fsutil::remove_tree(dir.as_path());
+        }
         note.reboot_required |= after.reboot_required;
         note.warning = after.warning;
         Ok(ActionDone { note, committed })

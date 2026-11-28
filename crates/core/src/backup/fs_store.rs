@@ -218,16 +218,28 @@ impl BackupStore for FsBackupStore {
         if let Some(first) = summaries.first() {
             protected.insert(first.id.clone());
         }
-        let mut kept_bytes = 0_u64;
-        let mut kept_count = 0_usize;
+        // Reserva primeiro o orçamento ocupado pelos backups protegidos (mais novo geral +
+        // mais novo de cada alvo), evitando que um protegido antigo ultrapasse `max_total_bytes`
+        // depois que desprotegidos já foram mantidos.
+        let mut kept_bytes: u64 = summaries
+            .iter()
+            .filter(|s| protected.contains(&s.id))
+            .fold(0_u64, |acc, s| acc.saturating_add(s.total_bytes));
+        let mut kept_count: usize = summaries
+            .iter()
+            .filter(|s| protected.contains(&s.id))
+            .count();
         let mut removed = Vec::new();
         for summary in &summaries {
+            if protected.contains(&summary.id) {
+                continue;
+            }
             let projected_bytes = kept_bytes.saturating_add(summary.total_bytes);
             let over_count = kept_count >= policy.keep_last.max(1);
             let over_size = policy
                 .max_total_bytes
                 .is_some_and(|max| projected_bytes > max);
-            if (over_count || over_size) && !protected.contains(&summary.id) {
+            if over_count || over_size {
                 fsutil::remove_tree(&self.dir(&summary.id))?;
                 removed.push(summary.id.clone());
             } else {

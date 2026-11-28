@@ -22,7 +22,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use jiff::{SignedDuration, Timestamp};
+use jiff::Timestamp;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -244,50 +244,42 @@ impl AuditSink for DeferredAudit {
     }
 }
 
-/// Um plano por vez. O arquivo fica na pasta protegida (só o worker cria).
+/// Um plano por vez, usando lock exclusivo gerenciado pelo kernel (`File::try_lock`):
+/// se o worker cair (SIGKILL/BSOD/queda de energia), o SO libera o lock na hora sem travar 6 h.
 #[derive(Debug)]
-struct RunLock(PathBuf);
-
-impl RunLock {
-    const STALE: SignedDuration = SignedDuration::from_hours(6);
-
-    fn acquire(root: &str) -> Result<Self> {
-        let path = PathBuf::from(root).join("worker.lock");
-        for _ in 0..2 {
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-            {
-                Ok(mut file) => {
-                    let _ = writeln!(file, "{}", std::process::id());
-                    return Ok(Self(path));
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let stale = std::fs::symlink_metadata(&path)
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .and_then(|t| Timestamp::try_from(t).ok())
-                        .is_some_and(|t| Timestamp::now().duration_since(t) > Self::STALE);
-                    if !stale {
-                        return Err(CoreError::Policy(
-                            "outro plano do DriverCalango está em execução".into(),
-                        ));
-                    }
-                    fsutil::remove_tree(&path)?;
-                }
-                Err(err) => return Err(fsutil::io_error(&path)(err)),
-            }
-        }
-        Err(CoreError::Policy(
-            "não foi possível obter o bloqueio".into(),
-        ))
-    }
+struct RunLock {
+    _file: std::fs::File,
 }
 
-impl Drop for RunLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+impl RunLock {
+    fn acquire(root: &str) -> Result<Self> {
+        let path = PathBuf::from(root).join("worker.lock");
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && fsutil::is_link(&meta)
+        {
+            return Err(CoreError::Policy(
+                "worker.lock é um link simbólico; recusado".into(),
+            ));
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true).write(true).create(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&path).map_err(fsutil::io_error(&path))?;
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.set_len(0);
+                let _ = writeln!(file, "{}", std::process::id());
+                Ok(Self { _file: file })
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Err(CoreError::Policy(
+                "outro plano do DriverCalango está em execução".into(),
+            )),
+            Err(std::fs::TryLockError::Error(err)) => Err(fsutil::io_error(&path)(err)),
+        }
     }
 }
 
@@ -498,7 +490,12 @@ async fn run(input: WorkerInput) -> ExitCode {
         }
         Ok(plan) => match RunLock::acquire(&paths.root) {
             Err(err) => rejected(plan.id, err.to_string()),
-            Ok(_lock) => executor.run(&plan, &ctx).await,
+            Ok(_lock) => {
+                runner.set_plan_id(Some(plan.id));
+                let out = executor.run(&plan, &ctx).await;
+                runner.set_plan_id(None);
+                out
+            }
         },
     };
     match channel.finish(&report) {

@@ -28,7 +28,7 @@ use crate::platform::{
     Availability, PlanAction, PlatformBackend, ProbeOutcome, ScanOptions, Simulation, TrustModel,
 };
 use crate::progress::{OpContext, ProgressEvent};
-use crate::validate::{BackupSlotName, DeviceInstanceId, OemInf, RestorePointLabel};
+use crate::validate::{BackupSlotName, DeviceInstanceId, KernelRelease, OemInf, RestorePointLabel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -319,8 +319,18 @@ impl Engine {
         if selected.is_empty() {
             return Err(CoreError::Policy("nenhuma atualização selecionada".into()));
         }
+        // Trava de segurança de bateria: bloqueia gravação real de firmware UEFI/BIOS/LVFS
+        // fora da tomada (Windows e Linux), mas não bloqueia pacotes comuns como `linux-firmware`
+        // da distro (que apenas copiam arquivos em `/lib/firmware`).
+        let flashes_firmware = selected.iter().any(|c| {
+            c.kind == UpdateKind::Firmware
+                && (matches!(
+                    c.locator.kind(),
+                    SourceKind::Fwupd | SourceKind::WindowsUpdate
+                ) || c.risk == RiskLevel::High)
+        });
         if !self.config.allow_firmware_on_battery
-            && selected.iter().any(|c| c.kind == UpdateKind::Firmware)
+            && flashes_firmware
             && let Some(power) = report.capabilities.power
             && !power.on_ac
         {
@@ -576,10 +586,50 @@ impl Engine {
         let id = PlanId(Uuid::now_v7());
         let slot = slot_name(Timestamp::now(), id)?;
         let backup = self.backend.plan_backup(report, &targets, &slot)?;
-        let actions = backup
+        let actions = self
+            .retention_action()
             .into_iter()
+            .chain(backup)
             .map(|a| (a, None))
             .chain(restore.into_iter().map(|a| (a, None)));
+        self.build_plan(report, id, actions)
+    }
+
+    /// Linux: módulos DKMS que não estão compilados/instalados para o kernel atual.
+    pub fn broken_dkms_modules(report: &ScanReport) -> &[String] {
+        &report.inventory.broken_dkms_modules
+    }
+
+    /// Linux: monta um plano de auto-reparo DKMS (`dkms autoinstall -k <kernel>`) com backup
+    /// obrigatório prévio do estado dos pacotes de driver/kernel.
+    pub fn plan_dkms_repair(&self, report: &ScanReport) -> Result<ExecutionPlan> {
+        if self.backend.platform() != Platform::Linux {
+            return Err(CoreError::Unsupported(
+                "reparo de módulos DKMS só se aplica ao Linux".into(),
+            ));
+        }
+        if !report.capabilities.has(Tool::Dkms) {
+            return Err(CoreError::Policy(
+                "ferramenta `dkms` não encontrada neste sistema".into(),
+            ));
+        }
+        let kernel_str =
+            report.system.kernel.as_deref().ok_or_else(|| {
+                CoreError::Policy("versão do kernel atual não identificada".into())
+            })?;
+        let kernel = KernelRelease::from_str(kernel_str)?;
+        let id = PlanId(Uuid::now_v7());
+        let slot = slot_name(Timestamp::now(), id)?;
+        let backup = self.backend.plan_backup(report, &[], &slot)?;
+        let actions = self
+            .retention_action()
+            .into_iter()
+            .chain(backup)
+            .map(|a| (a, None))
+            .chain(std::iter::once((
+                PrivilegedAction::Linux(LinuxAction::DkmsAutoinstall { kernel }),
+                None,
+            )));
         self.build_plan(report, id, actions)
     }
 

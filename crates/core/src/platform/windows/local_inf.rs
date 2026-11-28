@@ -21,8 +21,8 @@ use crate::exec::{CommandRunner, CommandSpec, Tool};
 use crate::fsutil;
 use crate::inf::{self, InfArch};
 use crate::model::{
-    Device, DeviceStatus, RebootRequirement, RiskLevel, ScanReport, SourceKind, SourceLocator,
-    UpdateCandidate, UpdateKind, UpdateTarget,
+    Device, DeviceStatus, DriverOrigin, RebootRequirement, RiskLevel, ScanReport, SourceKind,
+    SourceLocator, UpdateCandidate, UpdateKind, UpdateTarget,
 };
 use crate::plan::{PrivilegedAction, SignaturePolicy, WindowsAction};
 use crate::platform::{Availability, PlannedInstall, SourceOutcome, TrustModel, UpdateSource};
@@ -32,8 +32,8 @@ use crate::validate::{SafePath, Sha256Digest};
 const MAX_DEPTH: usize = 8;
 const MAX_INFS: usize = 5_000;
 const MAX_INF_BYTES: u64 = 8 * 1024 * 1024;
-const MAX_ARCHIVE_FILES: usize = 2_000;
-const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_ARCHIVE_FILES: usize = 4_000;
+const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const EXTRACTED_DIR: &str = ".calango-extracted";
 
 /// Extrai um arquivo `.zip` de driver (ex.: baixado da Intel/OEM/Microsoft) com proteção
@@ -153,16 +153,18 @@ fn validate_extracted_dir(root: &Path) -> Result<()> {
 
 /// Extrai arquivos `.cab` baixados do Microsoft Update Catalog usando o `expand.exe` do Windows
 /// em pasta temporária, validando links/limites antes de mover atomicamente para o cache.
+/// Devolve `(pastas_extraidas_ativas, avisos)` para não ler lixo obsoleto em `.calango-extracted`.
 async fn extract_cabs(
     folder: &Path,
     runner: &dyn CommandRunner,
     has_expand: bool,
     ctx: &OpContext,
-) -> Vec<String> {
+) -> (Vec<PathBuf>, Vec<String>) {
+    let mut extracted_dirs = Vec::new();
     let mut warnings = Vec::new();
     let entries = match fs::read_dir(folder) {
         Ok(e) => e,
-        Err(_) => return warnings,
+        Err(_) => return (extracted_dirs, warnings),
     };
     let cache_root = folder.join(EXTRACTED_DIR);
     for entry in entries.flatten() {
@@ -186,6 +188,7 @@ async fn extract_cabs(
         let hex = digest.to_string();
         let dest = cache_root.join(&hex[..16]);
         if dest.is_dir() {
+            extracted_dirs.push(dest);
             continue;
         }
         let staging = cache_root.join(format!(".tmp-cab-{}", &hex[..16]));
@@ -208,6 +211,8 @@ async fn extract_cabs(
                 {
                     let _ = fsutil::remove_tree(&staging);
                     warnings.push(format!("{} recusado após extração: {err}", path.display()));
+                } else {
+                    extracted_dirs.push(dest);
                 }
             }
             Ok(out) => {
@@ -227,7 +232,7 @@ async fn extract_cabs(
             }
         }
     }
-    warnings
+    (extracted_dirs, warnings)
 }
 
 /// Um `.inf` lido da pasta.
@@ -242,10 +247,19 @@ pub(super) struct LocalPackage {
 }
 
 /// Percorre a pasta (sem seguir links) e lê os `.inf` que declaram catálogo (pacote assinado).
-pub(super) fn read_folder(root: &Path, arch: InfArch) -> Result<(Vec<LocalPackage>, Vec<String>)> {
+/// Pastas obsoletas dentro de `.calango-extracted` são ignoradas; apenas extrações de arquivos
+/// `.zip`/`.cab` presentes agora (ou passadas em `extra_dirs`) são percorridas.
+pub(super) fn read_folder(
+    root: &Path,
+    arch: InfArch,
+    extra_dirs: &[PathBuf],
+) -> Result<(Vec<LocalPackage>, Vec<String>)> {
     let mut packages = Vec::new();
     let mut problems = Vec::new();
     let mut pending = vec![(root.to_path_buf(), 0_usize)];
+    for dir in extra_dirs {
+        pending.push((dir.clone(), 1));
+    }
     let mut visited = std::collections::BTreeSet::new();
     let mut seen = 0;
     while let Some((dir, depth)) = pending.pop() {
@@ -268,6 +282,10 @@ pub(super) fn read_folder(root: &Path, arch: InfArch) -> Result<(Vec<LocalPackag
                 continue;
             }
             if meta.is_dir() {
+                if depth == 0 && path.file_name().is_some_and(|n| n == EXTRACTED_DIR) {
+                    // Evita ressuscitar drivers de arquivos .zip/.cab já apagados.
+                    continue;
+                }
                 if depth < MAX_DEPTH {
                     pending.push((path, depth + 1));
                 }
@@ -332,40 +350,75 @@ pub(super) fn read_folder(root: &Path, arch: InfArch) -> Result<(Vec<LocalPackag
     Ok((packages, problems))
 }
 
-/// O pacote se aplica ao dispositivo? (Hardware IDs e Compatible IDs, sem diferenciar
-/// maiúsculas.) Devolve a descrição do modelo que casou.
+/// O pacote se aplica ao dispositivo? Prioriza `hardware_ids` específicos antes de cair para
+/// `compatible_ids` genéricos (sem diferenciar maiúsculas). Devolve a descrição do modelo que casou.
 fn matching_model<'a>(package: &'a LocalPackage, device: &Device) -> Option<&'a inf::InfModel> {
-    package.models.iter().find(|model| {
-        model.hardware_ids.iter().any(|id| {
-            device
-                .hardware_ids
-                .iter()
-                .chain(&device.compatible_ids)
-                .any(|own| own.eq_ignore_ascii_case(id))
+    package
+        .models
+        .iter()
+        .find(|model| {
+            model.hardware_ids.iter().any(|id| {
+                device
+                    .hardware_ids
+                    .iter()
+                    .any(|own| own.eq_ignore_ascii_case(id))
+            })
         })
-    })
+        .or_else(|| {
+            package.models.iter().find(|model| {
+                model.hardware_ids.iter().any(|id| {
+                    device
+                        .compatible_ids
+                        .iter()
+                        .any(|own| own.eq_ignore_ascii_case(id))
+                })
+            })
+        })
 }
 
 /// Mais novo que o instalado? Sem driver instalado (código 28), qualquer pacote serve.
-fn is_newer(package: &LocalPackage, device: &Device) -> bool {
+/// Em `restore_mode` (Kit de Formatação), também aceita substituir driver genérico `WindowsInbox`
+/// (que costuma ter versão `10.0.26100.x` > OEM `6.0.x`) ou dispositivos com erro.
+fn is_newer(package: &LocalPackage, device: &Device, restore_mode: bool) -> bool {
+    let Some(candidate) = package.version.as_deref() else {
+        return false;
+    };
+    if device.status == DeviceStatus::NoDriver || device.driver.is_none() {
+        return true;
+    }
+    if restore_mode {
+        if matches!(device.status, DeviceStatus::Error { .. }) {
+            return true;
+        }
+        if device
+            .driver
+            .as_ref()
+            .is_some_and(|d| d.origin == DriverOrigin::WindowsInbox)
+        {
+            return true;
+        }
+    }
     let current = device.driver.as_ref().and_then(|d| d.version.as_deref());
-    match (current, package.version.as_deref()) {
-        (_, None) => false,
-        (None, Some(_)) => device.status == DeviceStatus::NoDriver || device.driver.is_none(),
-        (Some(current), Some(candidate)) => {
+    match current {
+        None => false,
+        Some(current) => {
             inf::compare_driver_versions(candidate, current) == Some(Ordering::Greater)
         }
     }
 }
 
-pub(super) fn candidates(report: &ScanReport, packages: &[LocalPackage]) -> Vec<UpdateCandidate> {
+pub(super) fn candidates(
+    report: &ScanReport,
+    packages: &[LocalPackage],
+    restore_mode: bool,
+) -> Vec<UpdateCandidate> {
     let mut out = Vec::new();
     for device in &report.inventory.devices {
         // Melhor pacote = versão mais alta entre os que se aplicam.
         let best = packages
             .iter()
             .filter_map(|p| matching_model(p, device).map(|m| (p, m)))
-            .filter(|(p, _)| is_newer(p, device))
+            .filter(|(p, _)| is_newer(p, device, restore_mode))
             .max_by(|(a, _), (b, _)| {
                 let (a, b) = (
                     a.version.as_deref().unwrap_or("0"),
@@ -407,6 +460,7 @@ pub(super) fn candidates(report: &ScanReport, packages: &[LocalPackage]) -> Vec<
 pub(super) struct LocalInfSource {
     pub folder: PathBuf,
     pub runner: Arc<dyn CommandRunner>,
+    pub restore_mode: bool,
 }
 
 #[async_trait]
@@ -430,7 +484,7 @@ impl UpdateSource for LocalInfSource {
     }
 
     async fn find_updates(&self, report: &ScanReport, ctx: &OpContext) -> Result<SourceOutcome> {
-        let mut warnings = extract_cabs(
+        let (cab_dirs, mut warnings) = extract_cabs(
             &self.folder,
             &*self.runner,
             report.capabilities.has(Tool::Expand),
@@ -439,12 +493,15 @@ impl UpdateSource for LocalInfSource {
         .await;
         let folder = self.folder.clone();
         let arch = InfArch::from_arch(&report.system.arch);
-        let (packages, problems) = tokio::task::spawn_blocking(move || read_folder(&folder, arch))
-            .await
-            .map_err(|e| CoreError::Unsupported(format!("leitura da pasta interrompida: {e}")))??;
+        let (packages, problems) =
+            tokio::task::spawn_blocking(move || read_folder(&folder, arch, &cab_dirs))
+                .await
+                .map_err(|e| {
+                    CoreError::Unsupported(format!("leitura da pasta interrompida: {e}"))
+                })??;
         warnings.extend(problems);
         Ok(SourceOutcome {
-            candidates: candidates(report, &packages),
+            candidates: candidates(report, &packages, self.restore_mode),
             warnings: warnings
                 .into_iter()
                 .map(|p| crate::platform::warning("pasta local", p))
@@ -543,23 +600,29 @@ CatalogFile=net.cat\nDriverVer=05/14/2024,23.60.0.10\n\
             INF.replace("CatalogFile=net.cat\n", ""),
         )
         .unwrap();
-        let (packages, problems) = read_folder(tmp.path(), InfArch::Amd64).unwrap();
+        let (packages, problems) = read_folder(tmp.path(), InfArch::Amd64, &[]).unwrap();
         assert!(problems.is_empty());
         assert_eq!(packages.len(), 1);
 
         let older = device(Some("22.200.0.6"));
         let newer = device(Some("23.80.0.1"));
-        assert!(is_newer(&packages[0], &older));
-        assert!(!is_newer(&packages[0], &newer));
+        assert!(is_newer(&packages[0], &older, false));
+        assert!(!is_newer(&packages[0], &newer, false));
+        // Em restore_mode, substitui driver genérico WindowsInbox mesmo com número maior.
+        let mut inbox_high = device(Some("100.0.26100.1"));
+        inbox_high.driver.as_mut().unwrap().origin = DriverOrigin::WindowsInbox;
+        assert!(!is_newer(&packages[0], &inbox_high, false));
+        assert!(is_newer(&packages[0], &inbox_high, true));
         assert!(matching_model(&packages[0], &older).is_some());
 
         let source = LocalInfSource {
             folder: tmp.path().into(),
             runner: Arc::new(crate::testing::FakeRunner::new()),
+            restore_mode: false,
         };
         let mut report = crate::platform::windows::tests::empty_report();
         report.inventory.devices = vec![older];
-        let found = candidates(&report, &packages);
+        let found = candidates(&report, &packages, false);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].available_version.as_deref(), Some("23.60.0.10"));
         let planned = source.plan_install(&found).unwrap();
@@ -583,7 +646,7 @@ CatalogFile=net.cat\nDriverVer=05/14/2024,23.60.0.10\n\
         writer.write_all(b"dummy-cat").unwrap();
         writer.finish().unwrap();
 
-        let (packages, problems) = read_folder(tmp.path(), InfArch::Amd64).unwrap();
+        let (packages, problems) = read_folder(tmp.path(), InfArch::Amd64, &[]).unwrap();
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(packages.len(), 1);
         assert_eq!(packages[0].version.as_deref(), Some("23.60.0.10"));

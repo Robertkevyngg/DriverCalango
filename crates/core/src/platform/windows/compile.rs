@@ -21,26 +21,58 @@ const USERS: &str = "*S-1-5-32-545";
 /// quem criou a pasta antes (ProgramData aceita pastas de qualquer usuário) e redefine dono
 /// e ACL por SID — Administradores e SYSTEM escrevem, Usuários só leem.
 pub(super) fn bootstrap(paths: &SystemPaths) -> Result<Vec<Step>> {
+    let root_path = safe_path(paths.root.clone())?;
     let mut steps = vec![
         create_dir_step(&paths.root, false)?,
         Step::record(
             format!("Recusar links e junções dentro de {}", paths.root),
             RecordOp::EnsureNoLinks {
-                path: safe_path(paths.root.clone())?,
+                path: root_path.clone(),
             },
+        ),
+        // Passo não-recursivo com `/L`: fixa dono e ACL apenas na pasta raiz primeiro,
+        // fechando a janela de corrida ("squatting" em ProgramData) sem nunca seguir links.
+        Step::run(
+            icacls("Tornar Administradores donos da raiz protegida (sem seguir links)").args([
+                paths.root.as_str(),
+                "/setowner",
+                ADMINISTRATORS,
+                "/L",
+                "/C",
+                "/Q",
+            ]),
+        ),
+        Step::run(
+            icacls("Restringir a ACL da raiz: Administradores e SYSTEM escrevem, Usuários só leem")
+                .args([
+                    paths.root.as_str(),
+                    "/inheritance:r",
+                    "/grant:r",
+                    &format!("{ADMINISTRATORS}:(OI)(CI)F"),
+                    &format!("{SYSTEM}:(OI)(CI)F"),
+                    &format!("{USERS}:(OI)(CI)RX"),
+                    "/L",
+                    "/C",
+                    "/Q",
+                ]),
+        ),
+        // Revalida após fechar escrita de usuários comuns na raiz e antes de qualquer `/T`.
+        Step::record(
+            format!("Revalidar ausência de links dentro de {}", paths.root),
+            RecordOp::EnsureNoLinks { path: root_path },
         ),
     ];
     for dir in [&paths.backups, &paths.audit, &paths.runs] {
         steps.push(create_dir_step(dir, false)?);
     }
-    // Dono = Administradores: se um usuário comum tiver criado a pasta antes
-    // ("squatting" em ProgramData), ele perde o controle sobre ela.
+    // Propaga dono e ACL recursivamente com `/L` (nunca segue links simbólicos ou junções).
     steps.push(Step::run(
         icacls("Tornar Administradores donos da pasta protegida").args([
             paths.root.as_str(),
             "/setowner",
             ADMINISTRATORS,
             "/T",
+            "/L",
             "/C",
             "/Q",
         ]),
@@ -54,6 +86,7 @@ pub(super) fn bootstrap(paths: &SystemPaths) -> Result<Vec<Step>> {
             &format!("{SYSTEM}:(OI)(CI)F"),
             &format!("{USERS}:(OI)(CI)RX"),
             "/T",
+            "/L",
             "/C",
             "/Q",
         ]),
@@ -70,6 +103,7 @@ pub(super) fn bootstrap(paths: &SystemPaths) -> Result<Vec<Step>> {
             &format!("{ADMINISTRATORS}:(OI)(CI)F"),
             &format!("{SYSTEM}:(OI)(CI)F"),
             "/T",
+            "/L",
             "/C",
             "/Q",
         ]),
@@ -176,11 +210,9 @@ pub(super) fn compile(action: &WindowsAction, paths: &SystemPaths) -> Result<Vec
                     },
                 ),
                 Step::run(
-                    pnputil(format!("Instalar o pacote de driver {copy}")).args([
-                        "/add-driver",
-                        copy.as_str(),
-                        "/install",
-                    ]),
+                    pnputil(format!("Instalar o pacote de driver {copy}"))
+                        .args(["/add-driver", copy.as_str(), "/install"])
+                        .exit_code(259, ExitMeaning::NothingToDo),
                 ),
             ]
         }
@@ -215,14 +247,12 @@ pub(super) fn compile(action: &WindowsAction, paths: &SystemPaths) -> Result<Vec
                     },
                 ),
                 // Primeiro devolve o antigo ao Driver Store; depois remove o novo, e o PnP
-                // reinstala o melhor que sobrou — o antigo.
+                // reinstala o melhor que sobrou — o antigo. Exit code 259 (`ERROR_NO_MORE_ITEMS`)
+                // é esperado aqui enquanto o driver mais novo ainda estiver ativo.
                 Step::run(
-                    pnputil(format!("Reinstalar {published_name} a partir do backup")).args([
-                        "/add-driver",
-                        exported.as_str(),
-                        "/subdirs",
-                        "/install",
-                    ]),
+                    pnputil(format!("Reinstalar {published_name} a partir do backup"))
+                        .args(["/add-driver", exported.as_str(), "/subdirs", "/install"])
+                        .exit_code(259, ExitMeaning::NothingToDo),
                 ),
             ];
             if let Some(new) = remove {
@@ -232,6 +262,10 @@ pub(super) fn compile(action: &WindowsAction, paths: &SystemPaths) -> Result<Vec
                         new.as_str(),
                         "/uninstall",
                     ]),
+                ));
+                steps.push(Step::run(
+                    pnputil("Reescanear dispositivos PnP para vincular o driver restaurado".into())
+                        .arg("/scan-devices"),
                 ));
             }
             steps
@@ -278,6 +312,8 @@ fn choco_upgrade(pkg: &PackageSpec, downgrade: bool) -> CommandSpec {
             "--no-progress",
             "--no-color",
         ])
+        .exit_code(2, ExitMeaning::NothingToDo)
+        .exit_code(1641, ExitMeaning::SuccessRebootRequired)
         .exit_code(3010, ExitMeaning::SuccessRebootRequired);
     if let Some(version) = &pkg.version {
         spec = spec.args(["--version", version.as_str()]);

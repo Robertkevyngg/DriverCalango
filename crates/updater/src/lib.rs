@@ -83,6 +83,14 @@ pub struct Release {
     pub assets: Vec<Asset>,
 }
 
+/// Qual binário do workspace está executando o updater (evita heurística pelo nome do arquivo,
+/// que quebrava quando um usuário renomeava `calango-gui.exe` para `DriverCalango.exe`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BinaryKind {
+    Cli,
+    Gui,
+}
+
 /// Como este binário foi instalado (decide como atualizar).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Installation {
@@ -92,21 +100,39 @@ pub enum Installation {
     Msi { exe: PathBuf },
     /// Linux, instalado por `.deb`/`.rpm` (em `/usr`): atualização pelo gerenciador.
     Package { exe: PathBuf },
+    /// Linux, executando a partir de um `.AppImage` montado em FUSE somente-leitura.
+    AppImage { path: PathBuf },
+    /// Windows, instalado pelo Scoop (`\scoop\apps\`).
+    Scoop { exe: PathBuf },
 }
 
 impl Installation {
     pub fn detect() -> Result<Self> {
         let exe = std::env::current_exe()?;
-        Ok(Self::classify(
+        Ok(Self::classify_with_env(
             exe,
             std::env::var_os("ProgramFiles").map(PathBuf::from),
+            std::env::var_os("APPIMAGE").map(PathBuf::from),
         ))
     }
 
-    fn classify(exe: PathBuf, program_files: Option<PathBuf>) -> Self {
+    fn classify_with_env(
+        exe: PathBuf,
+        program_files: Option<PathBuf>,
+        appimage: Option<PathBuf>,
+    ) -> Self {
+        if cfg!(unix)
+            && let Some(path) = appimage
+            && !path.as_os_str().is_empty()
+        {
+            return Self::AppImage { path };
+        }
         if cfg!(windows) {
+            let exe_l = exe.to_string_lossy().to_ascii_lowercase();
+            if exe_l.contains("\\scoop\\apps\\") || exe_l.contains("/scoop/apps/") {
+                return Self::Scoop { exe };
+            }
             let under_program_files = program_files.is_some_and(|pf| {
-                let exe_l = exe.to_string_lossy().to_ascii_lowercase();
                 let pf_l = pf
                     .to_string_lossy()
                     .trim_end_matches(['\\', '/'])
@@ -165,7 +191,11 @@ pub fn asset_name(version: &semver::Version, installation: &Installation) -> Opt
         Installation::Msi { .. } => "msi",
         Installation::Portable { .. } if cfg!(windows) => "zip",
         Installation::Portable { .. } => "tar.gz",
-        Installation::Package { .. } => return None,
+        Installation::Package { .. }
+        | Installation::AppImage { .. }
+        | Installation::Scoop { .. } => {
+            return None;
+        }
     };
     Some(format!("drivercalango-{version}-{triple}.{extension}"))
 }
@@ -239,6 +269,31 @@ fn expected_digest(sums: &str, name: &str) -> Option<String> {
     })
 }
 
+/// Confere se `expected` aparece no `trusted_comment` em fronteiras de token (evita que
+/// `"DriverCalango v0.2.0"` case por engano com `"DriverCalango v0.2.0-rc1"` ou `"v0.2.01"`).
+fn matches_trusted_comment(comment: &str, expected: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = comment[start..].find(expected) {
+        let abs = start + pos;
+        let before_ok = abs == 0
+            || comment[..abs]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_whitespace());
+        let end = abs + expected.len();
+        let after_ok = end == comment.len()
+            || comment[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace());
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
 /// Verifica a assinatura minisign da lista de SHA-256 e confere que o `trusted comment`
 /// contém `expected_comment` (ex.: `"DriverCalango v0.2.0"`), impedindo replay de um
 /// `SHA256SUMS` assinado de outra versão.
@@ -254,7 +309,7 @@ fn verify_sums(
         .map_err(|e| UpdateError::Signature(e.to_string()))?;
     key.verify(sums, &signature, false)
         .map_err(|e| UpdateError::Signature(e.to_string()))?;
-    if !signature.trusted_comment().contains(expected_comment) {
+    if !matches_trusted_comment(signature.trusted_comment(), expected_comment) {
         return Err(UpdateError::Signature(format!(
             "assinatura não corresponde a {expected_comment}"
         )));
@@ -273,7 +328,9 @@ fn tls_config() -> ureq::tls::TlsConfig {
 
 pub struct Updater {
     current: semver::Version,
-    agent: ureq::Agent,
+    binary_kind: BinaryKind,
+    check_agent: ureq::Agent,
+    download_agent: ureq::Agent,
     installation: Installation,
     /// Token opcional (`CALANGO_GITHUB_TOKEN`) para consultar/baixar de repositórios privados.
     token: Option<String>,
@@ -283,6 +340,7 @@ impl fmt::Debug for Updater {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Updater")
             .field("current", &self.current)
+            .field("binary_kind", &self.binary_kind)
             .field("installation", &self.installation)
             .field("has_token", &self.token.is_some())
             .finish_non_exhaustive()
@@ -290,26 +348,33 @@ impl fmt::Debug for Updater {
 }
 
 impl Updater {
-    /// `current` = `env!("CARGO_PKG_VERSION")` do binário que chama.
-    pub fn new(current: &str) -> Result<Self> {
+    /// `current` = `env!("CARGO_PKG_VERSION")` do binário que chama; `binary_kind` identifica
+    /// explicitamente se o executável é CLI ou GUI (mesmo se renomeado).
+    pub fn new(current: &str, binary_kind: BinaryKind) -> Result<Self> {
         let current =
             semver::Version::parse(current).map_err(|e| UpdateError::Parse(e.to_string()))?;
-        // Verificador da plataforma: usa a loja de certificados do sistema (proxy corporativo
-        // incluído). Proxy pelas variáveis HTTPS_PROXY/NO_PROXY.
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .tls_config(tls_config())
-            .user_agent(format!("drivercalango-updater/{current}"))
-            .timeout_global(Some(Duration::from_secs(600)))
-            .http_status_as_error(false)
-            .build()
-            .into();
+        let build_agent = |timeout: Duration| -> ureq::Agent {
+            ureq::Agent::config_builder()
+                .tls_config(tls_config())
+                .https_only(true)
+                .redirect_auth_headers(ureq::config::RedirectAuthHeaders::SameHost)
+                .user_agent(format!("drivercalango-updater/{current}"))
+                .timeout_global(Some(timeout))
+                .http_status_as_error(false)
+                .build()
+                .into()
+        };
         let token = std::env::var("CALANGO_GITHUB_TOKEN")
             .ok()
             .map(|t| t.trim().to_owned())
             .filter(|t| !t.is_empty());
+        let check_agent = build_agent(Duration::from_secs(20));
+        let download_agent = build_agent(Duration::from_secs(600));
         Ok(Self {
             current,
-            agent,
+            binary_kind,
+            check_agent,
+            download_agent,
             installation: Installation::detect()?,
             token,
         })
@@ -324,14 +389,23 @@ impl Updater {
         if configured_public_key(PUBLIC_KEY).is_none() {
             return Err(UpdateError::NoSigningKey(release.page.clone()));
         }
-        if let Installation::Package { exe } = &self.installation {
-            return Err(UpdateError::ManagedInstall(format!(
+        match &self.installation {
+            Installation::Package { exe } => Err(UpdateError::ManagedInstall(format!(
                 "{} foi instalado por pacote (.deb/.rpm): atualize pelo gerenciador de pacotes ou baixe o pacote novo em {}",
                 exe.display(),
                 release.page
-            )));
+            ))),
+            Installation::AppImage { path } => Err(UpdateError::ManagedInstall(format!(
+                "executando via AppImage ({}): baixe a nova versão (.AppImage) em {}",
+                path.display(),
+                release.page
+            ))),
+            Installation::Scoop { .. } => Err(UpdateError::ManagedInstall(format!(
+                "instalado via Scoop: execute `scoop update drivercalango` ou baixe em {}",
+                release.page
+            ))),
+            Installation::Portable { .. } | Installation::Msi { .. } => Ok(()),
         }
-        Ok(())
     }
 
     fn fetch_asset(&self, asset: &Asset, limit: u64) -> Result<Vec<u8>> {
@@ -339,7 +413,7 @@ impl Updater {
             (Some(_), Some(api)) => (api.as_str(), "application/octet-stream"),
             _ => (asset.url.as_str(), "application/octet-stream"),
         };
-        let mut req = self.agent.get(url).header("Accept", accept);
+        let mut req = self.download_agent.get(url).header("Accept", accept);
         if let Some(tok) = &self.token
             && url.starts_with("https://api.github.com/")
         {
@@ -367,7 +441,7 @@ impl Updater {
     /// Release mais nova que a atual, se houver.
     pub fn check(&self) -> Result<Option<Release>> {
         let mut req = self
-            .agent
+            .check_agent
             .get(LATEST_URL)
             .header("Accept", "application/vnd.github+json");
         if let Some(tok) = &self.token {
@@ -378,11 +452,25 @@ impl Updater {
             .map_err(|e| UpdateError::Network(format!("sem conexão com o GitHub ({e})")))?;
         match response.status().as_u16() {
             404 => return Err(UpdateError::NotFound),
-            401 | 403 => {
-                return Err(UpdateError::Network(format!(
-                    "acesso negado ou limite da API do GitHub atingido (HTTP {}); tente novamente mais tarde ou defina CALANGO_GITHUB_TOKEN",
-                    response.status().as_u16()
-                )));
+            401 => {
+                return Err(UpdateError::Network(if self.token.is_some() {
+                    "token CALANGO_GITHUB_TOKEN inválido ou expirado (HTTP 401)".into()
+                } else {
+                    "autenticação necessária no GitHub (HTTP 401); defina CALANGO_GITHUB_TOKEN"
+                        .into()
+                }));
+            }
+            403 | 429 => {
+                let code = response.status().as_u16();
+                return Err(UpdateError::Network(if self.token.is_some() {
+                    format!(
+                        "acesso negado ou limite da API do GitHub atingido (HTTP {code}); confira as permissões de CALANGO_GITHUB_TOKEN"
+                    )
+                } else {
+                    format!(
+                        "limite da API do GitHub atingido (HTTP {code}); aguarde alguns minutos ou defina CALANGO_GITHUB_TOKEN"
+                    )
+                }));
             }
             200 => {}
             code => {
@@ -455,14 +543,16 @@ impl Updater {
                 let extracted = dir.path().join("extracted");
                 std::fs::create_dir_all(&extracted)?;
                 extract(&path, &extracted)?;
-                replace_binaries(exe, &extracted)?;
+                replace_binaries(exe, self.binary_kind, &extracted)?;
                 Ok(Installed::Replaced {
                     version: release.version.clone(),
                 })
             }
-            Installation::Package { .. } => {
-                Err(UpdateError::ManagedInstall("instalado por pacote".into()))
-            }
+            Installation::Package { .. }
+            | Installation::AppImage { .. }
+            | Installation::Scoop { .. } => Err(UpdateError::ManagedInstall(
+                "instalação gerenciada externamente".into(),
+            )),
         }
     }
 
@@ -478,7 +568,7 @@ impl Updater {
             _ => asset.url.as_str(),
         };
         let mut req = self
-            .agent
+            .download_agent
             .get(url)
             .header("Accept", "application/octet-stream");
         if let Some(tok) = &self.token
@@ -600,26 +690,18 @@ fn extract(archive: &Path, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Escolhe qual binário extraído substitui o executável atual (suporta binário avulso renomeado,
-/// ex.: `drivercalango-0.1.0-x86_64-pc-windows-msvc-gui.exe` → `calango-gui.exe`).
-fn resolve_own_binary(own: &str) -> &str {
-    if BINARIES.contains(&own) {
-        return own;
-    }
-    if own.to_ascii_lowercase().contains("gui") {
-        BINARIES[1]
-    } else {
-        BINARIES[0]
+/// Nome canônico do binário extraído para este processo (explícito por [`BinaryKind`], nunca
+/// adivinhado pelo nome do executável no disco).
+fn resolve_own_binary(kind: BinaryKind) -> &'static str {
+    match kind {
+        BinaryKind::Cli => BINARIES[0],
+        BinaryKind::Gui => BINARIES[1],
     }
 }
 
 /// Troca o binário em execução (`self-replace`) e o vizinho (CLI ↔ GUI), se existir.
-fn replace_binaries(exe: &Path, extracted: &Path) -> Result<()> {
-    let own = exe
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| UpdateError::Parse("nome do executável".into()))?;
-    let canonical_own = resolve_own_binary(own);
+fn replace_binaries(exe: &Path, kind: BinaryKind, extracted: &Path) -> Result<()> {
+    let canonical_own = resolve_own_binary(kind);
     let new_own = extracted.join(canonical_own);
     if !new_own.is_file() {
         return Err(UpdateError::MissingAsset(canonical_own.to_owned()));
@@ -641,7 +723,8 @@ fn replace_binaries(exe: &Path, extracted: &Path) -> Result<()> {
             if new.is_file() && old.is_file() {
                 // O vizinho pode estar aberto (ex.: GUI aberta enquanto a CLI atualiza).
                 let staged = dir.join(format!(".{name}.new"));
-                if std::fs::copy(&new, &staged).is_ok() && std::fs::rename(&staged, &old).is_err() {
+                let copy_ok = std::fs::copy(&new, &staged).is_ok();
+                if !copy_ok || std::fs::rename(&staged, &old).is_err() {
                     let _ = std::fs::remove_file(&staged);
                     tracing::warn!("{} em uso; será atualizado na próxima vez", old.display());
                 }
@@ -736,25 +819,36 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
     }
 
     #[test]
-    fn renamed_standalone_binary_maps_to_gui_or_cli() {
-        assert_eq!(
-            resolve_own_binary("drivercalango-0.1.0-x86_64-pc-windows-msvc-gui.exe"),
-            BINARIES[1]
-        );
-        assert_eq!(resolve_own_binary("DriverCalango.exe"), BINARIES[0]);
-        assert_eq!(resolve_own_binary(BINARIES[0]), BINARIES[0]);
-        assert_eq!(resolve_own_binary(BINARIES[1]), BINARIES[1]);
+    fn binary_kind_maps_explicitly_even_if_renamed() {
+        assert_eq!(resolve_own_binary(BinaryKind::Cli), BINARIES[0]);
+        assert_eq!(resolve_own_binary(BinaryKind::Gui), BINARIES[1]);
+        assert!(matches_trusted_comment(
+            "timestamp:1\tDriverCalango v0.4.0\tprehashed",
+            "DriverCalango v0.4.0"
+        ));
+        assert!(!matches_trusted_comment(
+            "timestamp:1\tDriverCalango v0.4.0-rc1\tprehashed",
+            "DriverCalango v0.4.0"
+        ));
     }
 
     #[test]
-    fn package_installs_are_never_self_replaced() {
+    fn package_and_appimage_installs_are_never_self_replaced() {
         if cfg!(unix) {
             assert!(matches!(
-                Installation::classify("/usr/bin/calango".into(), None),
+                Installation::classify_with_env("/usr/bin/calango".into(), None, None),
                 Installation::Package { .. }
             ));
             assert!(matches!(
-                Installation::classify("/usr/local/bin/calango".into(), None),
+                Installation::classify_with_env(
+                    "/tmp/.mount_calango/usr/bin/calango-gui".into(),
+                    None,
+                    Some("/home/user/DriverCalango.AppImage".into())
+                ),
+                Installation::AppImage { .. }
+            ));
+            assert!(matches!(
+                Installation::classify_with_env("/usr/local/bin/calango".into(), None, None),
                 Installation::Portable { .. }
             ));
             let version = semver::Version::parse("1.2.3").unwrap();

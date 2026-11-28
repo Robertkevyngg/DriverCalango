@@ -226,18 +226,20 @@ impl LinuxBackend {
         }
     }
 
-    /// `dkms status`: marca módulos DKMS e avisa quando um não está instalado para o kernel atual.
+    /// `dkms status`: marca módulos DKMS e detecta quaisquer módulos que não estejam
+    /// compilados/instalados para o kernel atualmente em execução (incluindo módulos presentes
+    /// apenas em kernels antigos após um upgrade de kernel).
     async fn apply_dkms(
         &self,
         kernel: Option<&str>,
         ctx: &OpContext,
         warnings: &mut Vec<ScanWarning>,
-    ) -> BTreeSet<String> {
+    ) -> (BTreeSet<String>, Vec<String>) {
         let text = match self.run_text(&dkms::spec(), ctx).await {
             Ok(text) => text,
             Err(err) => {
                 warnings.push(warning("dkms", err.to_string()));
-                return BTreeSet::new();
+                return (BTreeSet::new(), Vec::new());
             }
         };
         let entries = dkms::parse(&text);
@@ -248,22 +250,27 @@ impl LinuxBackend {
             }
         }
         let mut reported = BTreeSet::new();
+        let mut broken = Vec::new();
         for entry in &entries {
             let key = (entry.module.clone(), entry.version.clone());
             if installed_now.contains(&key) || !reported.insert(key) {
                 continue;
             }
-            if entry.kernel.is_none() || entry.kernel.as_deref() == kernel {
-                warnings.push(warning(
-                    "dkms",
-                    format!(
-                        "o módulo DKMS {}/{} não está instalado para o kernel em uso (estado: {})",
-                        entry.module, entry.version, entry.state
-                    ),
-                ));
-            }
+            broken.push(format!("{}/{}", entry.module, entry.version));
+            let reason = match (&entry.kernel, kernel) {
+                (Some(old_k), Some(cur_k)) if old_k != cur_k => format!(
+                    "o módulo DKMS {}/{} está compilado apenas para o kernel {old_k} e falta no kernel em uso ({cur_k})",
+                    entry.module, entry.version
+                ),
+                _ => format!(
+                    "o módulo DKMS {}/{} não está instalado para o kernel em uso (estado: {})",
+                    entry.module, entry.version, entry.state
+                ),
+            };
+            warnings.push(warning("dkms", reason));
         }
-        entries.into_iter().map(|e| e.module).collect()
+        let names = entries.into_iter().map(|e| e.module).collect();
+        (names, broken)
     }
 
     async fn read_applications(
@@ -328,6 +335,15 @@ impl LinuxBackend {
         ctx: &OpContext,
         warnings: &mut Vec<ScanWarning>,
     ) {
+        // Detecta versão do fwupdmgr (1.x vs 2.x) para escolher sintaxe compatível em compile().
+        if let Some(crate::model::ToolStatus::Available { version, .. }) =
+            capabilities.tools.get_mut(&Tool::Fwupdmgr)
+            && version.is_none()
+            && let Ok(out) = self.runner.run(&fwupd::version_spec(), ctx).await
+            && out.succeeded()
+        {
+            *version = fwupd::parse_version(&out.stdout_text());
+        }
         let spec = fwupd::devices_spec();
         match self.runner.run(&spec, ctx).await {
             Ok(output) if output.meaning == ExitMeaning::NothingToDo => {
@@ -375,10 +391,15 @@ fn link_driver_info(inventory: &mut Inventory, dkms_modules: &BTreeSet<String>) 
         };
         driver.version.clone_from(&loaded.version);
         driver.signer.clone_from(&loaded.signer);
+        let mod_norm = module.replace('-', "_");
         let dkms = dkms_modules.iter().any(|d| {
-            module == d
-                || module
-                    .strip_prefix(d.as_str())
+            let d_norm = d.replace('-', "_");
+            mod_norm == d_norm
+                || mod_norm
+                    .strip_prefix(d_norm.as_str())
+                    .is_some_and(|r| r.starts_with('_'))
+                || d_norm
+                    .strip_prefix(mod_norm.as_str())
                     .is_some_and(|r| r.starts_with('_'))
         });
         driver.origin = match loaded.in_tree {
@@ -397,9 +418,11 @@ impl PlatformBackend for LinuxBackend {
 
     async fn probe(&self, _ctx: &OpContext) -> Result<ProbeOutcome> {
         let mut capabilities = self.capabilities();
-        capabilities.secure_boot = system::detect_secure_boot(&*self.fs);
-        capabilities.reboot_required = system::detect_reboot_required(&*self.fs);
         let (system, warnings) = system::read_system(&*self.fs, &capabilities);
+        capabilities.secure_boot = system::detect_secure_boot(&*self.fs);
+        capabilities.power = system::detect_power(&*self.fs);
+        capabilities.reboot_required =
+            system::detect_reboot_required(&*self.fs, system.kernel.as_deref());
         Ok(ProbeOutcome {
             system,
             capabilities,
@@ -409,9 +432,11 @@ impl PlatformBackend for LinuxBackend {
 
     async fn scan(&self, options: &ScanOptions, ctx: &OpContext) -> Result<ScanOutcome> {
         let mut capabilities = self.capabilities();
-        capabilities.secure_boot = system::detect_secure_boot(&*self.fs);
-        capabilities.reboot_required = system::detect_reboot_required(&*self.fs);
         let (system, mut warnings) = system::read_system(&*self.fs, &capabilities);
+        capabilities.secure_boot = system::detect_secure_boot(&*self.fs);
+        capabilities.power = system::detect_power(&*self.fs);
+        capabilities.reboot_required =
+            system::detect_reboot_required(&*self.fs, system.kernel.as_deref());
         let mut inventory = Inventory::default();
 
         ctx.emit(ProgressEvent::ScanPhase { name: "PCI".into() });
@@ -466,9 +491,11 @@ impl PlatformBackend for LinuxBackend {
                     .await;
             }
             if capabilities.has(Tool::Dkms) {
-                dkms_modules = self
+                let (names, broken) = self
                     .apply_dkms(system.kernel.as_deref(), ctx, &mut warnings)
                     .await;
+                dkms_modules = names;
+                inventory.broken_dkms_modules = broken;
             }
         }
         link_driver_info(&mut inventory, &dkms_modules);
@@ -671,6 +698,7 @@ impl PlatformBackend for LinuxBackend {
                         actions.push(PrivilegedAction::Linux(LinuxAction::FwupdDowngrade {
                             device_id: device_id.clone(),
                             version: version.clone(),
+                            legacy_fwupd: fwupd::is_legacy_v1(report),
                         }));
                     }
                 }
@@ -743,15 +771,52 @@ impl PlatformBackend for LinuxBackend {
         outputs: &[StepOutput],
         draft: &mut BackupDraft,
     ) -> Result<ActionNote> {
-        let PrivilegedAction::Linux(LinuxAction::SnapshotState {
+        let PrivilegedAction::Linux(linux_action) = action else {
+            return Ok(ActionNote::default());
+        };
+        let LinuxAction::SnapshotState {
             manager,
             packages,
             snaps,
             flatpaks,
             ..
-        }) = action
+        } = linux_action
         else {
-            return Ok(ActionNote::default());
+            // Sinaliza reinício pendente quando ações de kernel/firmware/GPU/DKMS concluem
+            // ou quando o sistema operacional criou `/run/reboot-required`.
+            let needs_reboot = match linux_action {
+                LinuxAction::FwupdUpdate { .. }
+                | LinuxAction::FwupdDowngrade { .. }
+                | LinuxAction::UbuntuDriversInstall { .. }
+                | LinuxAction::DkmsAutoinstall { .. } => true,
+                LinuxAction::UpgradePackages {
+                    manager,
+                    packages: pkgs,
+                }
+                | LinuxAction::InstallPackages {
+                    manager,
+                    packages: pkgs,
+                }
+                | LinuxAction::RestorePackages {
+                    manager,
+                    packages: pkgs,
+                } => pkgs.iter().any(|p| {
+                    matches!(
+                        packages::classify(*manager, p.name.as_str()),
+                        Some(
+                            crate::model::PackageCategory::Kernel
+                                | crate::model::PackageCategory::Microcode
+                                | crate::model::PackageCategory::GpuDriver
+                                | crate::model::PackageCategory::KernelModule
+                        )
+                    )
+                }),
+                _ => false,
+            } || system::detect_reboot_required(&*self.fs, None) == Some(true);
+            return Ok(ActionNote {
+                reboot_required: needs_reboot,
+                warning: None,
+            });
         };
         if let (Some(manager), Some(output)) = (manager, StepOutput::find(outputs, "pkg.snapshot"))
         {

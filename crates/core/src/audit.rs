@@ -153,13 +153,38 @@ impl JsonlAuditSink {
             let path = path.to_path_buf();
             move |source| CoreError::Io { path, source }
         };
-        std::fs::create_dir_all(&self.dir).map_err(io(&self.dir))?;
+        crate::fsutil::ensure_user_dir_nolink(&self.dir)?;
         let path = self.dir.join(format!("audit-{date}.jsonl"));
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(io(&path))
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && crate::fsutil::is_link(&meta)
+        {
+            return Err(CoreError::Policy(format!(
+                "{} é um link simbólico; trilha de auditoria recusada",
+                path.display()
+            )));
+        }
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
+        let file = opts.open(&path).map_err(io(&path))?;
+        let meta = file.metadata().map_err(io(&path))?;
+        if crate::fsutil::is_link(&meta) {
+            return Err(CoreError::Policy(format!(
+                "{} é um link simbólico; trilha de auditoria recusada",
+                path.display()
+            )));
+        }
+        Ok(file)
     }
 }
 

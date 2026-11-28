@@ -4,7 +4,6 @@
 //! fica de fora de `calango update --all` e `calango check --notify`, e vice-versa.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -33,7 +32,7 @@ impl UserConfig {
             return Self::default();
         };
         let path = Self::file(dir);
-        let data = match fs::read(&path) {
+        let data = match fsutil::read_limited(&path, 2 * 1024 * 1024) {
             Ok(data) => data,
             Err(_) => return Self::default(),
         };
@@ -50,18 +49,20 @@ impl UserConfig {
         }
     }
 
-    /// Salva em `<config>/config.json`.
+    /// Salva atomicamente em `<config>/config.json`.
     pub fn save(&self, config_dir: Option<&Path>) -> Result<()> {
         let Some(dir) = config_dir else {
-            return Ok(());
+            return Err(CoreError::Policy(
+                "pasta de configuração do usuário indisponível".into(),
+            ));
         };
-        fs::create_dir_all(dir).map_err(fsutil::io_error(dir))?;
+        fsutil::ensure_user_dir_nolink(dir)?;
         let path = Self::file(dir);
         let json = serde_json::to_vec_pretty(self).map_err(|source| CoreError::Json {
             context: "configuração do usuário".into(),
             source,
         })?;
-        fs::write(&path, json).map_err(fsutil::io_error(&path))
+        fsutil::write_atomic(&path, &json)
     }
 
     pub fn is_ignored(&self, id: &str) -> bool {
@@ -135,13 +136,13 @@ mod tests {
     #[test]
     fn tolerates_corrupt_or_partial_json() {
         let tmp = tempfile::tempdir().unwrap();
-        fs::write(UserConfig::file(tmp.path()), b"{not valid json").unwrap();
+        std::fs::write(UserConfig::file(tmp.path()), b"{not valid json").unwrap();
         assert!(
             UserConfig::load(Some(tmp.path()))
                 .ignored_updates
                 .is_empty()
         );
-        fs::write(UserConfig::file(tmp.path()), b"{}").unwrap();
+        std::fs::write(UserConfig::file(tmp.path()), b"{}").unwrap();
         assert!(
             UserConfig::load(Some(tmp.path()))
                 .ignored_updates

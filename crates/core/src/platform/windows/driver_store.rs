@@ -35,6 +35,8 @@ struct RawPackage {
     original_name: Option<String>,
     size_bytes: Option<u64>,
     in_use: bool,
+    dch_extension: bool,
+    disconnected: bool,
 }
 
 /// Consulta o Windows Driver Store sem privilégios via `driver_store.ps1`.
@@ -88,6 +90,8 @@ fn build_packages(raw: Vec<RawPackage>, enrich_inf: bool) -> Vec<DriverStorePack
             continue;
         }
         let superseded = !item.in_use
+            && !item.dch_extension
+            && !item.disconnected
             && item
                 .original_name
                 .as_deref()
@@ -115,16 +119,20 @@ fn build_packages(raw: Vec<RawPackage>, enrich_inf: bool) -> Vec<DriverStorePack
             version,
             date,
             size_bytes: item.size_bytes.unwrap_or(0),
-            in_use: item.in_use,
+            in_use: item.in_use || item.dch_extension,
             superseded,
+            dch_extension: item.dch_extension,
+            disconnected: item.disconnected,
         });
     }
 
-    // Mais seguros para remover (obsoletos substituídos) e maiores primeiro.
+    // Mais seguros para remover (obsoletos substituídos) primeiro; periféricos desconectados
+    // e drivers ativos por último.
     out.sort_by(|a, b| {
         b.superseded
             .cmp(&a.superseded)
             .then_with(|| a.in_use.cmp(&b.in_use))
+            .then_with(|| a.disconnected.cmp(&b.disconnected))
             .then_with(|| b.size_bytes.cmp(&a.size_bytes))
             .then_with(|| a.published_name.cmp(&b.published_name))
     });

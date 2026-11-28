@@ -123,7 +123,7 @@ fn win_query_spec() -> CommandSpec {
         Tool::Schtasks,
         "Consultar tarefa agendada DriverCalangoCheck (schtasks)",
     )
-    .args(["/Query", "/TN", WINDOWS_TASK_NAME, "/FO", "LIST", "/V"])
+    .args(["/Query", "/TN", WINDOWS_TASK_NAME, "/XML"])
     .exit_code(1, ExitMeaning::NothingToDo)
 }
 
@@ -186,9 +186,13 @@ fn win_delete_spec() -> CommandSpec {
 
 fn parse_win_interval(output: &str) -> Option<ScheduleInterval> {
     let lower = output.to_ascii_lowercase();
-    if lower.contains("weekly") || lower.contains("semanal") {
+    if lower.contains("<schedulebyweek") || lower.contains("weekly") || lower.contains("semanal") {
         Some(ScheduleInterval::Weekly)
-    } else if lower.contains("daily") || lower.contains("diari") || lower.contains("diári") {
+    } else if lower.contains("<schedulebyday")
+        || lower.contains("daily")
+        || lower.contains("diari")
+        || lower.contains("diári")
+    {
         Some(ScheduleInterval::Daily)
     } else {
         None
@@ -273,6 +277,7 @@ fn escape_systemd_exec(path: &Path) -> String {
                 out.push(ch);
             }
             '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
             _ => out.push(ch),
         }
     }
@@ -409,7 +414,7 @@ pub async fn enable_linux(
     ctx: &OpContext,
 ) -> Result<ScheduleStatus> {
     let service_body = render_service_unit(cli_exe)?;
-    fsutil::create_dir_checked(unit_dir, false)?;
+    fsutil::ensure_user_dir_nolink(unit_dir)?;
     let service_path = unit_dir.join(LINUX_SERVICE_UNIT);
     let timer_path = unit_dir.join(LINUX_TIMER_UNIT);
     fsutil::write_nofollow(&service_path, service_body.as_bytes())?;

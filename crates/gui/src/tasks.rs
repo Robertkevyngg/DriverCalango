@@ -198,6 +198,7 @@ impl Services {
             sources: SourceOptions {
                 local_inf_dir: (!settings.inf_dir.trim().is_empty())
                     .then(|| PathBuf::from(settings.inf_dir.trim())),
+                restore_mode: false,
                 vendor_tools: settings.vendor_tools,
                 winget_include_unknown: settings.winget_include_unknown,
             },
@@ -655,9 +656,12 @@ pub fn pick_folder_windows() -> Msg {
 pub fn check_self_update(manual: bool) -> Msg {
     Msg::SelfUpdate {
         manual,
-        result: calango_updater::Updater::new(env!("CARGO_PKG_VERSION"))
-            .and_then(|u| u.check())
-            .map_err(|e| e.to_string()),
+        result: calango_updater::Updater::new(
+            env!("CARGO_PKG_VERSION"),
+            calango_updater::BinaryKind::Gui,
+        )
+        .and_then(|u| u.check())
+        .map_err(|e| e.to_string()),
     }
 }
 
@@ -698,7 +702,7 @@ pub fn install_self_update(
     egui: eframe::egui::Context,
 ) -> Msg {
     Msg::SelfUpdateInstalled(
-        calango_updater::Updater::new(env!("CARGO_PKG_VERSION"))
+        calango_updater::Updater::new(env!("CARGO_PKG_VERSION"), calango_updater::BinaryKind::Gui)
             .and_then(|u| {
                 u.install(&release, &|done, total| {
                     let _ = tx.send(Msg::SelfUpdateProgress(done, total));

@@ -29,8 +29,14 @@ pub(super) const UPGRADE_LIST_KEY: &str = "winget.upgrade-list";
 /// `APPINSTALLER_CLI_ERROR_NO_APPLICATIONS_FOUND` / `…_UPDATE_NOT_APPLICABLE`.
 pub(super) const NO_APPLICATIONS_FOUND: i32 = -1_978_335_212;
 pub(super) const UPDATE_NOT_APPLICABLE: i32 = -1_978_335_189;
-/// `APPINSTALLER_CLI_ERROR_INSTALL_REBOOT_REQUIRED_TO_FINISH`.
+/// `APPINSTALLER_CLI_ERROR_PACKAGE_ALREADY_INSTALLED` (`0x8A150061`).
+const PACKAGE_ALREADY_INSTALLED: i32 = -1_978_335_135;
+/// `APPINSTALLER_CLI_ERROR_INSTALL_REBOOT_REQUIRED_TO_FINISH` (`0x8A150109`).
 const REBOOT_REQUIRED_TO_FINISH: i32 = -1_978_334_967;
+/// `APPINSTALLER_CLI_ERROR_INSTALL_REBOOT_INITIATED` (`0x8A15010A`).
+const REBOOT_INITIATED: i32 = -1_978_334_966;
+/// `ERROR_SUCCESS_REBOOT_REQUIRED` (MSI/instalador subjacente).
+const MSI_REBOOT_REQUIRED: i32 = 3010;
 
 /// Sem perguntas interativas (stdin fechado) e aceita os termos das fontes oficiais
 /// (`winget` e `msstore`).
@@ -61,10 +67,13 @@ fn mutating(key: &'static str, purpose: String) -> CommandSpec {
         ..CommandSpec::read_only(key, Tool::Winget, purpose)
     }
     .exit_code(UPDATE_NOT_APPLICABLE, ExitMeaning::NothingToDo)
+    .exit_code(PACKAGE_ALREADY_INSTALLED, ExitMeaning::NothingToDo)
+    .exit_code(MSI_REBOOT_REQUIRED, ExitMeaning::SuccessRebootRequired)
     .exit_code(
         REBOOT_REQUIRED_TO_FINISH,
         ExitMeaning::SuccessRebootRequired,
     )
+    .exit_code(REBOOT_INITIATED, ExitMeaning::SuccessRebootRequired)
 }
 
 pub(super) fn upgrade_spec(
