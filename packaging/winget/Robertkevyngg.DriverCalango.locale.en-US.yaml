@@ -1,0 +1,28 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.9.0.schema.json
+PackageIdentifier: Robertkevyngg.DriverCalango
+PackageVersion: 0.1.1
+PackageLocale: en-US
+Publisher: DriverCalango
+PublisherUrl: https://github.com/Robertkevyngg/DriverCalango
+PublisherSupportUrl: https://github.com/Robertkevyngg/DriverCalango/issues
+PackageName: DriverCalango
+PackageUrl: https://github.com/Robertkevyngg/DriverCalango
+License: MIT OR Apache-2.0
+LicenseUrl: https://github.com/Robertkevyngg/DriverCalango/blob/main/LICENSE-MIT
+ShortDescription: Safe driver, firmware, and app updater with mandatory backup and rollback
+Description: >-
+  DriverCalango detects hardware, drivers, firmware, and applications using official
+  channels only (Windows Update, WHQL-verified local packages, winget, Chocolatey, Scoop),
+  creates mandatory SHA-256 verified backups and restore points before any change,
+  and supports full dry-run previews and rollback.
+Tags:
+  - drivers
+  - firmware
+  - updater
+  - backup
+  - rollback
+  - cli
+  - gui
+ReleaseNotesUrl: https://github.com/Robertkevyngg/DriverCalango/releases/tag/v0.1.1
+ManifestType: defaultLocale
+ManifestVersion: 1.9.0

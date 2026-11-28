@@ -1,23 +1,30 @@
 //! Saída para humanos: tabelas e o preview do `--dry-run`.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use comfy_table::presets::UTF8_FULL_CONDENSED;
 use comfy_table::{ContentArrangement, Table};
 
-use calango_core::backup::{BackupSummary, RestorePointStatus};
+use calango_core::backup::{BackupSummary, ExportSummary, RestorePointStatus};
+use calango_core::diff::ScanDiff;
 use calango_core::engine::{
     ActionPreview, PlanPreview, SelectionOutcome, UpdatePreview, UpdateSearch,
 };
 use calango_core::exec::command_line;
+use calango_core::history::HistoryEntry;
 use calango_core::model::{
-    Capabilities, DeviceClass, DeviceStatus, DriverOrigin, Platform, RebootRequirement, RiskLevel,
-    ScanReport, ScanWarning, SourceKind, SystemInfo, ToolStatus, UpdateCandidate,
+    Capabilities, DeviceClass, DeviceStatus, DriverOrigin, DriverStorePackage, Platform,
+    RebootRequirement, RiskLevel, ScanReport, ScanWarning, SourceKind, SystemInfo, ToolStatus,
+    UpdateCandidate,
 };
 use calango_core::plan::{
-    ActionStatus, ExecutionReport, PlanOutcome, RecordOp, Step, StepKind, Verification,
+    ActionStatus, ExecutionReport, LinuxAction, PlanOutcome, PrivilegedAction, RecordOp, Step,
+    StepKind, Verification,
 };
 use calango_core::platform::Availability;
+use calango_core::schedule::ScheduleStatus;
+use calango_core::validate::OemInf;
 
 fn table(header: &[&str]) -> Table {
     let mut table = Table::new();
@@ -333,7 +340,12 @@ fn action_lines(platform: Platform, action: &ActionPreview) {
 
 /// Plano elevado: preparação fixa do worker + ações.
 /// `already_elevated`: o processo já é administrador/root (nenhum pedido de senha).
-pub fn plan_preview(preview: &PlanPreview, dry_run: bool, already_elevated: bool) {
+pub fn plan_preview(
+    preview: &PlanPreview,
+    dry_run: bool,
+    already_elevated: bool,
+    secure_boot: bool,
+) {
     let platform = preview.plan.platform;
     let mode = if dry_run {
         "SIMULAÇÃO — nada será alterado"
@@ -368,9 +380,7 @@ pub fn plan_preview(preview: &PlanPreview, dry_run: bool, already_elevated: bool
     let has_fwupd = preview.plan.actions.iter().any(|a| {
         matches!(
             a.action,
-            calango_core::plan::PrivilegedAction::Linux(
-                calango_core::plan::LinuxAction::FwupdUpdate { .. }
-            )
+            PrivilegedAction::Linux(LinuxAction::FwupdUpdate { .. })
         )
     });
     if has_fwupd {
@@ -378,12 +388,15 @@ pub fn plan_preview(preview: &PlanPreview, dry_run: bool, already_elevated: bool
             "Aviso (firmware): não existe cópia do firmware; voltar à versão anterior depende de o LVFS ainda publicá-la e de o dispositivo aceitar downgrade."
         );
     }
+    if secure_boot && plan_touches_dkms_or_proprietary(&preview.plan) {
+        println!(
+            "Aviso (Secure Boot): UEFI Secure Boot está ativo; módulos DKMS/proprietários precisam de chave MOK registrada para carregar após reiniciar."
+        );
+    }
     let has_win_restore = preview.plan.actions.iter().any(|a| {
         matches!(
             a.action,
-            calango_core::plan::PrivilegedAction::Windows(
-                calango_core::plan::WindowsAction::RestoreDriver { .. }
-            )
+            PrivilegedAction::Windows(calango_core::plan::WindowsAction::RestoreDriver { .. })
         )
     });
     if has_win_restore {
@@ -393,14 +406,31 @@ pub fn plan_preview(preview: &PlanPreview, dry_run: bool, already_elevated: bool
     }
 }
 
+fn plan_touches_dkms_or_proprietary(plan: &calango_core::plan::ExecutionPlan) -> bool {
+    plan.actions.iter().any(|a| match &a.action {
+        PrivilegedAction::Linux(
+            LinuxAction::UbuntuDriversInstall { .. } | LinuxAction::DkmsAutoinstall { .. },
+        ) => true,
+        PrivilegedAction::Linux(
+            LinuxAction::UpgradePackages { packages, .. }
+            | LinuxAction::InstallPackages { packages, .. },
+        ) => packages.iter().any(|p| {
+            let n = p.name.as_str().to_ascii_lowercase();
+            n.contains("dkms") || n.contains("nvidia") || n.contains("akmod")
+        }),
+        _ => false,
+    })
+}
+
 pub fn preview(
     preview: &UpdatePreview,
     selection: Option<&SelectionOutcome>,
     dry_run: bool,
     already_elevated: bool,
+    secure_boot: bool,
 ) {
     if let Some(elevated) = &preview.elevated {
-        plan_preview(elevated, dry_run, already_elevated);
+        plan_preview(elevated, dry_run, already_elevated, secure_boot);
     }
     if let Some(user) = &preview.user {
         println!();
@@ -612,6 +642,22 @@ pub fn doctor(system: &SystemInfo, capabilities: &Capabilities, warnings_list: &
             }
         );
     }
+    if let Some(vendor) = &capabilities.hardware_vendor {
+        println!("Fabricante OEM: {vendor}");
+    }
+    if let Some(power) = capabilities.power {
+        let pct = power
+            .battery_percent
+            .map_or_else(String::new, |p| format!(" ({p}%)"));
+        println!(
+            "Energia: {}",
+            if power.on_ac {
+                format!("na tomada{pct}")
+            } else {
+                format!("na bateria{pct} — firmware UEFI/BIOS exige carregador")
+            }
+        );
+    }
     println!();
     let mut tools = table(&["Ferramenta", "Situação"]);
     for (tool, status) in &capabilities.tools {
@@ -666,4 +712,243 @@ pub fn driver_lookups(lookups: &[calango_core::driver_lookup::DriverLookup]) {
             }
         }
     }
+}
+
+pub fn history(entries: &[HistoryEntry]) {
+    if entries.is_empty() {
+        println!("Nenhuma execução registrada no histórico de auditoria.");
+        return;
+    }
+    let mut rows = table(&[
+        "Data (UTC)",
+        "Modo",
+        "Resultado",
+        "Comandos",
+        "Backup",
+        "Resumo",
+    ]);
+    for entry in entries {
+        let mode = if entry.dry_run {
+            "dry-run"
+        } else if entry.elevated {
+            "elevado"
+        } else {
+            "usuário"
+        };
+        let result = match &entry.outcome {
+            Some(o) => outcome(o),
+            None if entry.dry_run => "simulação".into(),
+            None => "em aberto".into(),
+        };
+        let cmds = if entry.commands_failed > 0 {
+            format!("{} ({} falha(s))", entry.commands_run, entry.commands_failed)
+        } else {
+            entry.commands_run.to_string()
+        };
+        let backup = entry
+            .backup
+            .as_ref()
+            .map_or_else(|| "-".into(), ToString::to_string);
+        let summary = if !entry.deleted_backups.is_empty() {
+            format!("apagou {} backup(s)", entry.deleted_backups.len())
+        } else if !entry.summary_commands.is_empty() {
+            entry.summary_commands.join(", ")
+        } else {
+            format!("plano {}", &entry.plan_id.to_string()[..8])
+        };
+        rows.add_row(vec![
+            entry.finished_at.strftime("%Y-%m-%d %H:%M").to_string(),
+            mode.to_owned(),
+            result,
+            cmds,
+            backup,
+            summary,
+        ]);
+    }
+    println!("{rows}");
+    println!("Para restaurar um backup do histórico: calango rollback <BACKUP_ID> --dry-run");
+}
+
+pub fn diff(diff: &ScanDiff) {
+    println!(
+        "Comparação: {} → {}",
+        diff.before_at.strftime("%Y-%m-%d %H:%M UTC"),
+        diff.after_at.strftime("%Y-%m-%d %H:%M UTC")
+    );
+    if diff.is_empty() {
+        println!("Nenhuma diferença encontrada em dispositivos, drivers, firmware ou pacotes.");
+        return;
+    }
+    if let Some((before, after)) = &diff.os_changed {
+        println!("Sistema: {before} → {after}");
+    }
+    if let Some((before, after)) = &diff.kernel_changed {
+        println!(
+            "Kernel:  {} → {}",
+            before.as_deref().unwrap_or("-"),
+            after.as_deref().unwrap_or("-")
+        );
+    }
+    if !diff.driver_changes.is_empty() {
+        println!();
+        println!("Drivers alterados ({}):", diff.driver_changes.len());
+        let mut t = table(&["Dispositivo", "Antes", "Depois"]);
+        for ch in &diff.driver_changes {
+            let before = format!(
+                "{} {}",
+                ch.before_driver.as_deref().unwrap_or("-"),
+                ch.before_version.as_deref().unwrap_or("")
+            );
+            let after = format!(
+                "{} {}",
+                ch.after_driver.as_deref().unwrap_or("-"),
+                ch.after_version.as_deref().unwrap_or("")
+            );
+            t.add_row(vec![
+                ch.device_name.clone(),
+                before.trim().to_owned(),
+                after.trim().to_owned(),
+            ]);
+        }
+        println!("{t}");
+    }
+    if !diff.status_changes.is_empty() {
+        println!();
+        println!("Mudanças de status ({}):", diff.status_changes.len());
+        let mut t = table(&["Dispositivo", "Antes", "Depois"]);
+        for ch in &diff.status_changes {
+            t.add_row(vec![
+                ch.device_name.clone(),
+                format!("{:?}", ch.before),
+                format!("{:?}", ch.after),
+            ]);
+        }
+        println!("{t}");
+    }
+    if !diff.devices_added.is_empty() {
+        println!();
+        println!("Dispositivos adicionados ({}):", diff.devices_added.len());
+        for d in &diff.devices_added {
+            println!("  + [{}] {} ({})", class(&d.class), d.name, d.id.0);
+        }
+    }
+    if !diff.devices_removed.is_empty() {
+        println!();
+        println!("Dispositivos removidos ({}):", diff.devices_removed.len());
+        for d in &diff.devices_removed {
+            println!("  - [{}] {} ({})", class(&d.class), d.name, d.id.0);
+        }
+    }
+    if !diff.firmware_changes.is_empty() {
+        println!();
+        println!("Firmware alterado ({}):", diff.firmware_changes.len());
+        for fw in &diff.firmware_changes {
+            println!(
+                "  • {}: {} → {}",
+                fw.name,
+                fw.before_version.as_deref().unwrap_or("-"),
+                fw.after_version.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    if !diff.package_changes.is_empty() {
+        println!();
+        println!("Pacotes de driver alterados ({}):", diff.package_changes.len());
+        for pkg in &diff.package_changes {
+            println!(
+                "  • {}: {} → {}",
+                pkg.name,
+                pkg.before_version.as_deref().unwrap_or("(novo)"),
+                pkg.after_version.as_deref().unwrap_or("(removido)")
+            );
+        }
+    }
+}
+
+pub fn ignored(ids: &BTreeSet<String>) {
+    if ids.is_empty() {
+        println!("Nenhuma atualização ignorada.");
+        return;
+    }
+    println!("Atualizações ignoradas ({}):", ids.len());
+    for id in ids {
+        println!("  • {id}");
+    }
+    println!("Para reexibir: calango ignore --remove <ID>  (ou --clear para limpar todas)");
+}
+
+pub fn schedule(status: &ScheduleStatus) {
+    let state = if status.enabled {
+        match status.interval {
+            Some(interval) => format!("ativo ({interval})"),
+            None => "ativo".into(),
+        }
+    } else {
+        "desativado".into()
+    };
+    println!("Agendamento automático: {state}");
+    println!("Mecanismo:              {}", status.backend);
+    if let Some(detail) = &status.detail {
+        println!("Detalhes:               {detail}");
+    }
+}
+
+pub fn driver_store(packages: &[DriverStorePackage], selected: &[OemInf]) {
+    if packages.is_empty() {
+        println!("Nenhum pacote de terceiro encontrado no Driver Store.");
+        return;
+    }
+    let mut t = table(&[
+        "OEM INF",
+        "INF original",
+        "Fornecedor",
+        "Versão",
+        "Tamanho",
+        "Situação",
+    ]);
+    let mut reclaimable_bytes = 0u64;
+    for pkg in packages {
+        let is_selected = selected
+            .iter()
+            .any(|s| s.as_str().eq_ignore_ascii_case(&pkg.published_name));
+        if is_selected {
+            reclaimable_bytes = reclaimable_bytes.saturating_add(pkg.size_bytes);
+        }
+        let state = if pkg.in_use {
+            "em uso"
+        } else if is_selected {
+            "obsoleto (selecionado)"
+        } else if pkg.superseded {
+            "obsoleto (substituído)"
+        } else {
+            "sem uso"
+        };
+        t.add_row(vec![
+            pkg.published_name.clone(),
+            pkg.original_name.clone().unwrap_or_default(),
+            pkg.provider.clone().unwrap_or_default(),
+            pkg.version.clone().unwrap_or_default(),
+            size(pkg.size_bytes),
+            state.to_owned(),
+        ]);
+    }
+    println!("{t}");
+    if !selected.is_empty() {
+        println!(
+            "{} pacote(s) selecionado(s) para limpeza (~{} liberáveis após backup).",
+            selected.len(),
+            size(reclaimable_bytes)
+        );
+    }
+}
+
+pub fn export_summary(summary: &ExportSummary) {
+    println!(
+        "Kit de Formatação exportado para {} ({} arquivo(s), {}, {} driver(s)).",
+        summary.destination.display(),
+        summary.files_copied,
+        size(summary.total_bytes),
+        summary.exported_drivers
+    );
+    println!("Inclui manifest.json, HARDWARE-REPORT.md e LEIA-ME-RESTAURAR.txt.");
 }

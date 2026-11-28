@@ -6,6 +6,7 @@
 
 mod choco;
 mod compile;
+mod driver_store;
 mod inventory;
 mod local_inf;
 mod powershell;
@@ -30,7 +31,9 @@ use crate::exec::{CommandOutput, CommandRunner, CommandSpec, Effect, Tool, ToolL
 use crate::fsutil;
 use crate::inf;
 use crate::integrity::{Evidence, IntegrityError, Verified};
-use crate::model::{Capabilities, DeviceId, Platform, ScanReport, UpdateTarget};
+use crate::model::{
+    Capabilities, DeviceId, DriverStorePackage, Platform, ScanReport, UpdateTarget,
+};
 use crate::paths::SystemPaths;
 use crate::plan::{
     CommonAction, PackageSpec, PrivilegedAction, SignaturePolicy, Step, UserAction, UserPlan,
@@ -43,11 +46,12 @@ use crate::platform::{
 use crate::progress::{OpContext, ProgressEvent};
 use crate::validate::{BackupSlotName, DeviceInstanceId, OemInf, PackageName, RestorePointLabel};
 
-const TOOLS: [Tool; 7] = [
+const TOOLS: [Tool; 8] = [
     Tool::WindowsPowerShell,
     Tool::PnpUtil,
     Tool::Icacls,
     Tool::Expand,
+    Tool::Schtasks,
     Tool::Winget,
     Tool::Choco,
     Tool::Scoop,
@@ -599,6 +603,10 @@ impl PlatformBackend for WindowsBackend {
         } else {
             serde_json::Value::Object(out)
         })
+    }
+
+    async fn list_driver_store(&self, ctx: &OpContext) -> Result<Vec<DriverStorePackage>> {
+        driver_store::list_packages(&*self.runner, ctx).await
     }
 }
 

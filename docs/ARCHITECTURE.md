@@ -266,7 +266,7 @@ A junção `PNPDeviceID ↔ DeviceID` é feita **no Rust** (testável), não no 
 | **Windows Update** | `Microsoft.Update.Session` → `Search("IsInstalled=0 and Type='Driver' and IsHidden=0")`; casa `DriverHardwareID` com os HardwareIDs; `InstallationBehavior.RebootBehavior` → `RebootRequirement` | o script busca por `UpdateID`, baixa (`CreateUpdateDownloader`) e instala (`CreateUpdateInstaller`) | delegada ao WUA |
 | **Pasta local de `.inf`** (`--inf-dir`) | parser de INF (UTF-16/UTF-8/ANSI, `[Strings]`, decorações `NTamd64`): `DriverVer`, `CatalogFile` e HardwareIDs; só INFs com catálogo; oferece o pacote mais novo que o driver instalado | o worker **copia a pasta do pacote** para `runs\packages\<sha>` (só administradores acessam), confere o SHA-256 do `.inf` e a assinatura do `.cat` **na cópia** e então `pnputil /add-driver <cópia> /install` | Authenticode do catálogo emitido pela Microsoft (WHQL/atestação) + SHA-256, no worker |
 | **Aplicativos (winget)** | `winget upgrade --source winget` (tabela lida pelas posições das colunas: o cabeçalho é traduzido) | **sem elevação**: `winget upgrade --id <id> --exact --version <v> --silent` no processo do usuário (o instalador pede o UAC se precisar) | delegada ao winget (SHA-256 do instalador contra o manifesto) |
-| **Ferramenta do fabricante da GPU** (`--vendor-tools`, desligada por padrão) | GPU NVIDIA/Intel no inventário + pacote conferido agora com `winget show --id … --exact` (precisa citar o fabricante) e ausente em `winget list` | `winget install --id …` sem elevação | delegada ao winget e à ferramenta do fabricante |
+| **Ferramentas de GPU e fabricante** (`--vendor-tools`, desligada por padrão) | GPU NVIDIA/Intel/AMD e fabricante OEM (`Win32_ComputerSystem.Manufacturer`: Dell, Lenovo, HP) conferidos via `winget show --id … --exact` e ausentes em `winget list` | `winget install --id …` sem elevação | delegada ao winget e à ferramenta oficial |
 | Catálogo remoto | — não haverá raspagem do site do Microsoft Update Catalog (sem API oficial, frágil); o WUA cobre o mesmo conteúdo oficialmente | | |
 | APIs de download dos fabricantes | — não usadas: não são documentadas e mudam sem aviso; o caminho oficial é o WUA, a pasta local de `.inf` ou a ferramenta do próprio fabricante | | |
 
@@ -536,11 +536,15 @@ thread da UI (egui)                         runtime tokio (2 threads, criado no 
   botão Cancelar ─────────► CancellationToken
 ```
 
-- Telas: **Visão geral** (sistema, contagens, avisos) · **Dispositivos** · **Atualizações**
-  (drivers/firmware e aplicativos em tabelas separadas, caixas de seleção; risco alto vem
-  desmarcado) · **Backups** (verificar, restaurar, "fazer backup agora") · **Registro**
+- Telas: **Visão geral** (sistema, energia, Secure Boot, contagens, avisos, exportar `.md`,
+  comparar com scan anterior) · **Dispositivos** · **Atualizações** (drivers/firmware e aplicativos
+  em tabelas separadas, caixas de seleção, lista de ignorados compartilhada com a CLI, risco alto
+  desmarcado por padrão; Drag & Drop de `.inf`/`.zip`/`.cab` no Windows) · **Backups** (verificar,
+  exportar Kit de Formatação, restaurar, apagar, "fazer backup agora", limpeza segura do Windows
+  Driver Store) · **Histórico** (trilha de auditoria JSONL com rollback direto) · **Registro**
   (eventos ao vivo, inclusive as últimas linhas de cada comando do worker) · **Configurações**
-  (apps, pasta de `.inf`, ferramenta do fabricante, WSUS, ponto de restauração).
+  (apps, pasta de `.inf`, ferramentas de fabricante, WSUS, ponto de restauração, firmware na
+  bateria, retenção e agendamento nativo `schtasks`/`systemd --user`).
 - "Revisar e atualizar" abre uma janela com **exatamente** o plano (passos fixos, comandos,
   simulação do apt) antes de qualquer elevação; "Aplicar" usa o mesmo `Elevator` da CLI (pkexec
   no Linux, UAC no Windows) e o próprio `calango-gui` vira o worker (`calango-gui __worker`).
@@ -556,11 +560,16 @@ thread da UI (egui)                         runtime tokio (2 threads, criado no 
 
 | Comando | Faz |
 |---|---|
-| `calango scan [--no-usb] [--no-firmware] [--no-modules] [--all-devices]` | Inventário sem privilégios; salva `last-scan.json` na pasta de dados |
-| `calango updates [--source …] [--drivers-only] [--inf-dir <pasta>] [--vendor-tools]` | Situação de cada fonte + candidatos em duas tabelas: drivers/firmware e aplicativos |
-| `calango update (--all \| --candidate <id>… \| --target <alvo>…) [--dry-run] [--yes]` | Mostra o plano (backup + verificação + instalação, comandos exatos); sem `--dry-run`, confirma e aplica: worker elevado e depois os apps sem elevação |
-| `calango backup (--all \| --target <alvo>…) [--dry-run] [--yes]` | Só backup |
-| `calango backups [--verify <id>]` | Lista os backups (sem root) ou confere os SHA-256 de um |
+| `calango scan [--no-usb] [--no-firmware] [--no-modules] [--all-devices]` | Inventário sem privilégios; preserva `previous-scan.json` e salva `last-scan.json` |
+| `calango diff [--against <arquivo>]` | Comparação antes/depois entre dois scans (kernel/SO, drivers, status, dispositivos, firmware e pacotes) |
+| `calango updates [--source …] [--drivers-only] [--inf-dir <pasta>] [--vendor-tools] [--include-ignored]` | Situação de cada fonte + candidatos em duas tabelas: drivers/firmware e aplicativos |
+| `calango ignore [ID...] [--remove \| --clear]` | Lista de atualizações ignoradas em `<config>/config.json`, sincronizada com a GUI |
+| `calango schedule (status \| enable [--interval daily\|weekly] \| disable)` | Agendamento nativo (`schtasks` / `systemd --user`) para `calango check --notify`, sem daemon residente |
+| `calango update (--all \| --candidate <id>… \| --target <alvo>…) [--dry-run] [--yes] [--allow-firmware-on-battery]` | Mostra o plano (backup + verificação + instalação, comandos exatos); sem `--dry-run`, confirma e aplica |
+| `calango backup (--all \| --target <alvo>…) [--export <pasta>] [--dry-run] [--yes]` | Só backup, com exportação opcional do Kit de Formatação |
+| `calango backups [--verify <id>] [--export <id> --to <pasta>] [--delete <id> \| --delete-old]` | Lista, verifica SHA-256, exporta Kit de Formatação ou remove backups |
+| `calango cleanup [--all-unused] [--package <oemNN.inf>] [--dry-run] [--yes]` | Windows: lista e remove pacotes obsoletos do Driver Store (com backup obrigatório, sem `/force`) |
+| `calango history [--limit N] [--include-dry-run]` | Histórico agregado da trilha de auditoria JSONL (usuário + worker elevado) |
 | `calango rollback <id> [--dry-run] [--yes]` | Volta ao backup, fazendo antes um backup do estado atual |
 | `calango doctor` | Ferramentas encontradas, privilégio, distro/gerenciador, Proteção do Sistema, WSUS, pastas |
 | `calango doctor --collect-fixtures <pasta>` | Scan + busca gravando a saída real de cada comando (sem MachineGuid/números de série), para anexar a um relato de problema — vira fixture de teste |

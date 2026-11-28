@@ -20,8 +20,8 @@ use crate::error::{CoreError, Result};
 use crate::exec::{CommandKey, CommandOutput, CommandRunner, Tool, ToolLocator};
 use crate::integrity::{Evidence, Verified};
 use crate::model::{
-    Capabilities, Inventory, Platform, ScanReport, ScanWarning, SourceKind, SystemInfo,
-    UpdateCandidate, UpdateTarget,
+    Capabilities, DriverStorePackage, Inventory, Platform, ScanReport, ScanWarning, SourceKind,
+    SystemInfo, UpdateCandidate, UpdateTarget,
 };
 use crate::paths::SystemPaths;
 use crate::plan::{
@@ -220,6 +220,13 @@ pub trait PlatformBackend: Send + Sync + fmt::Debug {
     /// Versões atuais dos alvos de um plano sem elevação, gravadas antes de aplicá-lo.
     async fn user_snapshot(&self, _plan: &UserPlan, _ctx: &OpContext) -> Result<serde_json::Value> {
         Ok(serde_json::Value::Null)
+    }
+
+    /// Windows: lista pacotes de terceiros (`oemNN.inf`) no Driver Store para limpeza segura.
+    async fn list_driver_store(&self, _ctx: &OpContext) -> Result<Vec<DriverStorePackage>> {
+        Err(CoreError::Unsupported(
+            "limpeza do Driver Store só se aplica ao Windows".into(),
+        ))
     }
 }
 

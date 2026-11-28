@@ -1,0 +1,26 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.installer.1.9.0.schema.json
+# Atualize PackageVersion, InstallerUrl e InstallerSha256 (a partir do SHA256SUMS da release)
+# antes de submeter um PR para https://github.com/microsoft/winget-pkgs
+PackageIdentifier: Robertkevyngg.DriverCalango
+PackageVersion: 0.1.1
+Platform:
+  - Windows.Desktop
+MinimumOSVersion: 10.0.19041.0
+InstallerType: wix
+Scope: machine
+InstallModes:
+  - interactive
+  - silent
+  - silentWithProgress
+UpgradeBehavior: install
+Commands:
+  - calango
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/Robertkevyngg/DriverCalango/releases/download/v0.1.1/drivercalango-0.1.1-x86_64-pc-windows-msvc.msi
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+  - Architecture: arm64
+    InstallerUrl: https://github.com/Robertkevyngg/DriverCalango/releases/download/v0.1.1/drivercalango-0.1.1-aarch64-pc-windows-msvc.msi
+    InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
+ManifestType: installer
+ManifestVersion: 1.9.0

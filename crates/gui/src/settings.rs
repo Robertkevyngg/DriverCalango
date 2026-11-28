@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use calango_core::backup::RetentionPolicy;
+use calango_core::config::UserConfig;
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Language;
@@ -22,6 +23,8 @@ pub struct Settings {
     pub windows_update_direct: bool,
     /// Windows: seguir sem ponto de restauração novo (limite de 1 a cada 24 h).
     pub allow_without_restore_point: bool,
+    /// Windows: permitir atualização de firmware (UEFI/BIOS) mesmo fora da tomada.
+    pub allow_firmware_on_battery: bool,
     /// Windows: incluir aplicativos cuja versão instalada o winget não consegue identificar.
     pub winget_include_unknown: bool,
     /// Procurar versão nova do DriverCalango ao abrir.
@@ -46,6 +49,7 @@ impl Default for Settings {
             vendor_tools: false,
             windows_update_direct: false,
             allow_without_restore_point: false,
+            allow_firmware_on_battery: false,
             winget_include_unknown: true,
             check_self_update: true,
             theme: ThemeMode::ViceSunset,
@@ -71,10 +75,21 @@ impl Settings {
     }
 
     pub fn load(config_dir: Option<&Path>) -> Self {
-        config_dir
+        let mut settings: Self = config_dir
             .and_then(|dir| std::fs::read(Self::file(dir)).ok())
             .and_then(|data| serde_json::from_slice(&data).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        let mut shared = UserConfig::load(config_dir);
+        let shared_existed = config_dir.is_some_and(|dir| UserConfig::file(dir).is_file());
+        if shared_existed {
+            // `config.json` é a fonte de verdade compartilhada com a CLI.
+            settings.ignored_updates = shared.ignored_updates;
+        } else if !settings.ignored_updates.is_empty() {
+            // Migração única da lista antiga de `gui.json` para `config.json`.
+            shared.merge_ignored(settings.ignored_updates.iter().cloned());
+            let _ = shared.save(config_dir);
+        }
+        settings
     }
 
     pub fn save(&self, config_dir: Option<&Path>) {
@@ -89,6 +104,12 @@ impl Settings {
         });
         if let Err(err) = result {
             tracing::warn!(error = %err, "não foi possível salvar as preferências");
+        }
+        let shared = UserConfig {
+            ignored_updates: self.ignored_updates.clone(),
+        };
+        if let Err(err) = shared.save(Some(dir)) {
+            tracing::warn!(error = %err, "não foi possível sincronizar config.json");
         }
     }
 }
@@ -110,5 +131,23 @@ mod tests {
         let partial = Settings::load(Some(tmp.path()));
         assert!(!partial.include_apps);
         assert!(partial.check_self_update);
+    }
+
+    #[test]
+    fn ignored_updates_sync_with_shared_user_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut cfg = UserConfig::default();
+        cfg.ignore("pkg:linux-firmware");
+        cfg.save(Some(tmp.path())).unwrap();
+
+        let mut loaded = Settings::load(Some(tmp.path()));
+        assert!(loaded.ignored_updates.contains("pkg:linux-firmware"));
+
+        loaded.ignored_updates.insert("winget:Git.Git".into());
+        loaded.save(Some(tmp.path()));
+
+        let reloaded_cfg = UserConfig::load(Some(tmp.path()));
+        assert!(reloaded_cfg.is_ignored("pkg:linux-firmware"));
+        assert!(reloaded_cfg.is_ignored("winget:Git.Git"));
     }
 }

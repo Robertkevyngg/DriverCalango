@@ -255,6 +255,12 @@ pub(super) fn compile(action: &WindowsAction, paths: &SystemPaths) -> Result<Vec
             .iter()
             .map(|pkg| Step::run(choco_upgrade(pkg, true)))
             .collect(),
+        WindowsAction::DeleteDriverPackage { published_name } => vec![Step::run(
+            pnputil(format!(
+                "Remover pacote antigo {published_name} do Driver Store (sem /force)"
+            ))
+            .args(["/delete-driver", published_name.as_str()]),
+        )],
     })
 }
 
@@ -448,5 +454,20 @@ mod tests {
             })
             .collect();
         insta::assert_json_snapshot!(rendered);
+    }
+
+    #[test]
+    fn delete_driver_package_never_passes_force() {
+        let action = WindowsAction::DeleteDriverPackage {
+            published_name: OemInf::from_str("oem12.inf").unwrap(),
+        };
+        let steps = compile(&action, &paths()).unwrap();
+        assert_eq!(steps.len(), 1);
+        let StepKind::Run(spec) = &steps[0].kind else {
+            panic!("esperado pnputil");
+        };
+        assert_eq!(spec.tool, Tool::PnpUtil);
+        assert_eq!(spec.args, ["/delete-driver", "oem12.inf"]);
+        assert_eq!(spec.privilege, Privilege::Elevated);
     }
 }

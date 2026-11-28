@@ -107,7 +107,7 @@ impl UpdateSource for WindowsUpdateSource {
                 message: first_error.unwrap_or_else(|| "falha desconhecida".into()),
             });
         }
-        let candidates = updates
+        let candidates: Vec<UpdateCandidate> = updates
             .into_iter()
             .filter_map(|update| {
                 let candidate = candidate(update, &report.inventory);
@@ -120,6 +120,21 @@ impl UpdateSource for WindowsUpdateSource {
                 candidate
             })
             .collect();
+        if candidates.iter().any(|c| c.kind == UpdateKind::Firmware)
+            && let Some(power) = report.capabilities.power
+            && !power.on_ac
+        {
+            let pct = power
+                .battery_percent
+                .map_or_else(String::new, |p| format!(" ({p}%)"));
+            warnings.push(warning(
+                "Energia",
+                format!(
+                    "há atualização de firmware (UEFI/BIOS), mas o PC está na bateria{pct}; \
+                     conecte o carregador antes de aplicar"
+                ),
+            ));
+        }
         Ok(SourceOutcome {
             candidates,
             warnings,

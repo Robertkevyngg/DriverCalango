@@ -4,16 +4,31 @@
 
 | Arquivo | Para quem |
 |---|---|
-| `drivercalango-<versão>-x86_64-pc-windows-msvc.msi` | Windows: instala em `Program Files`, atalho no Menu Iniciar, `calango` no PATH |
-| `drivercalango-<versão>-x86_64-pc-windows-msvc-gui.exe` | Windows: executável único da interface gráfica (clique duplo e use, sem instalar) |
-| `drivercalango-<versão>-x86_64-pc-windows-msvc.zip` | Windows portátil (GUI + CLI, sem instalar) |
-| `drivercalango_<versão>_amd64.deb` | Debian, Ubuntu, Mint, Pop!_OS… |
-| `drivercalango-<versão>-1.x86_64.rpm` | Fedora, RHEL, openSUSE… |
-| `drivercalango-<versão>-x86_64-unknown-linux-gnu.tar.gz` | Qualquer Linux (portátil) |
+| `drivercalango-<versão>-x86_64-pc-windows-msvc.msi` | Windows x64: instala em `Program Files`, atalho no Menu Iniciar, `calango` no PATH |
+| `drivercalango-<versão>-x86_64-pc-windows-msvc-gui.exe` | Windows x64: executável único da interface gráfica (clique duplo e use, sem instalar) |
+| `drivercalango-<versão>-x86_64-pc-windows-msvc.zip` | Windows x64 portátil (GUI + CLI, sem instalar) |
+| `drivercalango-<versão>-aarch64-pc-windows-msvc.msi` | Windows ARM64 (Snapdragon/ARM): instalador MSI nativo |
+| `drivercalango-<versão>-aarch64-pc-windows-msvc-gui.exe` | Windows ARM64: executável único da interface gráfica |
+| `drivercalango-<versão>-aarch64-pc-windows-msvc.zip` | Windows ARM64 portátil (GUI + CLI) |
+| `drivercalango_<versão>_amd64.deb` | Debian, Ubuntu, Mint, Pop!_OS… (x86_64) |
+| `drivercalango_<versão>_arm64.deb` | Debian, Ubuntu, Raspberry Pi OS… (ARM64) |
+| `drivercalango-<versão>-1.x86_64.rpm` | Fedora, RHEL, openSUSE… (x86_64) |
+| `drivercalango-<versão>-1.aarch64.rpm` | Fedora, RHEL, openSUSE… (ARM64) |
+| `drivercalango-<versão>-x86_64-unknown-linux-gnu.tar.gz` | Qualquer Linux x86_64 (portátil) |
+| `drivercalango-<versão>-aarch64-unknown-linux-gnu.tar.gz` | Qualquer Linux ARM64 (portátil) |
 | `SHA256SUMS` | SHA-256 de todos os arquivos acima |
 | `SHA256SUMS.minisig` | Assinatura [minisign](https://jedisct1.github.io/minisign/) da lista |
 
 Os pacotes contêm os dois programas: `calango` (linha de comando) e `calango-gui` (janela).
+
+## Manifestos para gerenciadores de pacotes
+
+O repositório mantém manifestos prontos para distribuição comunitária (atualize versão e hashes a
+partir do `SHA256SUMS` de cada release):
+
+- **winget:** [`packaging/winget/`](../packaging/winget/) (esquema 1.9.0, com instaladores x64 e ARM64)
+- **Scoop:** [`packaging/scoop/drivercalango.json`](../packaging/scoop/drivercalango.json) (64bit e ARM64, com `autoupdate`)
+- **AUR (Arch Linux):** [`packaging/aur/PKGBUILD`](../packaging/aur/PKGBUILD) (`drivercalango-bin`, x86_64 e aarch64)
 
 ## Configurar a assinatura (uma vez)
 

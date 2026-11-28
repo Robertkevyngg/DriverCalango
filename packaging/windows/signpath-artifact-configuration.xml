@@ -4,20 +4,20 @@
   Importe este XML em SignPath -> Project (drivercalango) -> Artifact Configurations.
 
   O workflow `.github/workflows/release.yml` envia `dist/*` via `actions/upload-artifact`
-  (que empacota tudo num ZIP raiz) contendo:
-    - drivercalango-<versão>-x86_64-pc-windows-msvc-gui.exe
-    - drivercalango-<versão>-x86_64-pc-windows-msvc.zip  (calango.exe + calango-gui.exe)
-    - drivercalango-<versão>-x86_64-pc-windows-msvc.msi  (calango.exe + calango-gui.exe embutidos)
+  (que empacota tudo num ZIP raiz) contendo, para `x86_64` ou `aarch64`:
+    - drivercalango-<versão>-<arch>-pc-windows-msvc-gui.exe
+    - drivercalango-<versão>-<arch>-pc-windows-msvc.zip  (calango.exe + calango-gui.exe)
+    - drivercalango-<versão>-<arch>-pc-windows-msvc.msi  (calango.exe + calango-gui.exe embutidos)
 
   O SignPath assina os executáveis internos primeiro (deep signing) e depois o .msi,
-  devolvendo os 3 arquivos prontos em uma única solicitação de assinatura.
+  devolvendo os 3 arquivos prontos em uma única solicitação de assinatura por arquitetura.
 -->
 <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
   <zip-file>
-    <pe-file path="drivercalango-*-x86_64-pc-windows-msvc-gui.exe">
+    <pe-file path="drivercalango-*-pc-windows-msvc-gui.exe">
       <authenticode-sign />
     </pe-file>
-    <zip-file path="drivercalango-*-x86_64-pc-windows-msvc.zip">
+    <zip-file path="drivercalango-*-pc-windows-msvc.zip">
       <pe-file path="calango.exe">
         <authenticode-sign />
       </pe-file>
@@ -25,7 +25,7 @@
         <authenticode-sign />
       </pe-file>
     </zip-file>
-    <msi-file path="drivercalango-*-x86_64-pc-windows-msvc.msi">
+    <msi-file path="drivercalango-*-pc-windows-msvc.msi">
       <pe-file path="**/calango.exe">
         <authenticode-sign />
       </pe-file>

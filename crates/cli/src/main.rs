@@ -160,6 +160,11 @@ async fn run(cli: Cli) -> ExitCode {
         Command::FindDriver(args) => session.find_driver(args).await,
         Command::Refresh(args) => session.refresh(args).await,
         Command::Check(args) => session.check(args).await,
+        Command::History(args) => session.history(args),
+        Command::Diff(args) => session.diff(args).await,
+        Command::Ignore(args) => session.ignore(args),
+        Command::Schedule(args) => session.schedule(args).await,
+        Command::Cleanup(args) => session.cleanup(args).await,
         Command::Doctor(args) if args.collect_fixtures.is_some() => {
             session.collect_fixtures(args).await
         }

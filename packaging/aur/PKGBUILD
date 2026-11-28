@@ -1,0 +1,33 @@
+# Maintainer: DriverCalango <https://github.com/Robertkevyngg/DriverCalango>
+# Atualize pkgver e sha256sums_* (usando SHA256SUMS da release) antes de publicar no AUR.
+pkgname=drivercalango-bin
+pkgver=0.1.1
+pkgrel=1
+pkgdesc='Detecção, backup e atualização segura de drivers, firmware e aplicativos por canais oficiais (CLI e GUI)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/Robertkevyngg/DriverCalango'
+license=('MIT' 'Apache-2.0')
+depends=('libxkbcommon-x11')
+optdepends=(
+  'fwupd: atualização de firmware via LVFS'
+  'polkit: elevação gráfica via pkexec'
+  'flatpak: detecção e atualização de aplicativos Flatpak'
+  'snapd: detecção e atualização de pacotes Snap'
+)
+provides=('drivercalango')
+conflicts=('drivercalango')
+source_x86_64=("drivercalango-${pkgver}-x86_64.tar.gz::${url}/releases/download/v${pkgver}/drivercalango-${pkgver}-x86_64-unknown-linux-gnu.tar.gz")
+source_aarch64=("drivercalango-${pkgver}-aarch64.tar.gz::${url}/releases/download/v${pkgver}/drivercalango-${pkgver}-aarch64-unknown-linux-gnu.tar.gz")
+sha256sums_x86_64=('SKIP')
+sha256sums_aarch64=('SKIP')
+
+package() {
+  cd "${srcdir}/drivercalango-${pkgver}"
+  install -Dm755 calango "${pkgdir}/usr/bin/calango"
+  install -Dm755 calango-gui "${pkgdir}/usr/bin/calango-gui"
+  install -Dm644 drivercalango.desktop "${pkgdir}/usr/share/applications/drivercalango.desktop"
+  install -Dm644 drivercalango.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/drivercalango.svg"
+  install -Dm644 README.md "${pkgdir}/usr/share/doc/drivercalango/README.md"
+  install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
+}

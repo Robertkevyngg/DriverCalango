@@ -10,7 +10,8 @@ use anyhow::{Context as _, Result};
 use tokio_util::sync::CancellationToken;
 
 use calango_core::audit::{AuditSink, JsonlAuditSink};
-use calango_core::backup::{BackupId, BackupStore, BackupSummary, FsBackupStore};
+use calango_core::backup::{BackupId, BackupStore, BackupSummary, FsBackupStore, export_kit};
+use calango_core::diff::{ScanDiff, diff_scans};
 use calango_core::engine::{
     Engine, EngineConfig, UpdateOutcome, UpdatePlan, UpdatePreview, UpdateSearch,
 };
@@ -18,12 +19,17 @@ use calango_core::exec::{
     AuditingRunner, CommandRunner, DryRunRunner, Elevator, ElevatorOptions, ProcessRunner,
     SystemToolLocator, ToolLocator, native_elevator,
 };
-use calango_core::model::{DriverOrigin, ScanReport, UpdateCandidate, UpdateTarget};
+use calango_core::history::{HistoryEntry, load_history};
+use calango_core::model::{
+    DriverOrigin, DriverStorePackage, ScanReport, UpdateCandidate, UpdateTarget,
+};
 use calango_core::paths::{SystemPaths, UserPaths};
 use calango_core::plan::PlanOutcome;
 use calango_core::platform::windows::WindowsUpdateOptions;
 use calango_core::platform::{BackendEnv, ScanOptions, SourceOptions, native_backend};
 use calango_core::progress::{OpContext, ProgressEvent, ProgressSink};
+use calango_core::schedule::{self, ScheduleInterval, ScheduleStatus};
+use calango_core::validate::OemInf;
 
 use crate::settings::Settings;
 
@@ -43,6 +49,7 @@ pub enum PlanKind {
     Rollback(BackupId),
     DeleteBackups(Vec<BackupId>),
     Refresh,
+    Cleanup(Vec<String>),
 }
 
 #[derive(Debug)]
@@ -59,6 +66,11 @@ pub enum Msg {
     SelfUpdateInstalled(Result<String, String>),
     Info(Result<String, String>),
     FolderPicked(Option<String>),
+    ExportTargetPicked(BackupId, Option<String>),
+    History(Vec<HistoryEntry>),
+    Schedule(Result<ScheduleStatus, String>),
+    DriverStore(Result<Vec<DriverStorePackage>, String>),
+    Diff(Result<Box<ScanDiff>, String>),
 }
 
 /// Progresso das operações → canal da interface.
@@ -187,6 +199,7 @@ impl Services {
             backend,
             EngineConfig {
                 allow_without_restore_point: settings.allow_without_restore_point,
+                allow_firmware_on_battery: settings.allow_firmware_on_battery,
                 retention: settings.retention_policy(),
                 ..EngineConfig::default()
             },
@@ -220,11 +233,13 @@ impl Services {
 
     fn save_report(&self, report: &ScanReport) {
         if let Some(paths) = &self.user_paths {
+            let last = paths.data.join("last-scan.json");
+            let prev = paths.data.join("previous-scan.json");
             let _ = std::fs::create_dir_all(&paths.data).and_then(|()| {
-                std::fs::write(
-                    paths.data.join("last-scan.json"),
-                    serde_json::to_vec_pretty(report).unwrap_or_default(),
-                )
+                if last.is_file() {
+                    let _ = std::fs::copy(&last, &prev);
+                }
+                std::fs::write(&last, serde_json::to_vec_pretty(report).unwrap_or_default())
             });
         }
     }
@@ -654,4 +669,210 @@ pub fn install_self_update(
             .map(|installed| installed.message())
             .map_err(|e| e.to_string()),
     )
+}
+
+pub fn load_audit_history(user_paths: Option<UserPaths>) -> Msg {
+    let sys = SystemPaths::native();
+    let sys_dir = PathBuf::from(&sys.audit);
+    let mut dirs: Vec<&std::path::Path> = vec![sys_dir.as_path()];
+    if let Some(paths) = &user_paths {
+        dirs.push(paths.audit.as_path());
+    }
+    Msg::History(load_history(&dirs, 50, false))
+}
+
+pub async fn schedule_status(services: Services, ctx: OpContext) -> Msg {
+    let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
+    let runner = services.real_runner(&locator);
+    Msg::Schedule(
+        schedule::status(&*runner, &ctx)
+            .await
+            .map_err(|e| e.to_string()),
+    )
+}
+
+pub async fn schedule_enable(
+    services: Services,
+    interval: ScheduleInterval,
+    ctx: OpContext,
+) -> Msg {
+    let res = async {
+        let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
+        let runner = services.real_runner(&locator);
+        let exe = std::env::current_exe().context("executável atual não encontrado")?;
+        let cli_exe = schedule::resolve_cli_binary(&exe)?;
+        Ok::<_, anyhow::Error>(schedule::enable(&*runner, &cli_exe, interval, &ctx).await?)
+    }
+    .await;
+    Msg::Schedule(res.map_err(|e| text(&e)))
+}
+
+pub async fn schedule_disable(services: Services, ctx: OpContext) -> Msg {
+    let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
+    let runner = services.real_runner(&locator);
+    Msg::Schedule(
+        schedule::disable(&*runner, &ctx)
+            .await
+            .map_err(|e| e.to_string()),
+    )
+}
+
+pub async fn list_driver_store(services: Services, ctx: OpContext) -> Msg {
+    let res = async {
+        let engine = services.engine()?;
+        anyhow::Ok(engine.list_driver_store(&ctx).await?)
+    }
+    .await;
+    Msg::DriverStore(res.map_err(|e| text(&e)))
+}
+
+pub async fn plan_cleanup(services: Services, packages: Vec<OemInf>, ctx: OpContext) -> Msg {
+    let result = async {
+        let engine = services.engine()?;
+        let report = engine.probe(&ctx).await?.into_minimal_report();
+        let names: Vec<String> = packages.iter().map(ToString::to_string).collect();
+        let plan = engine.plan_cleanup(&report, &packages)?;
+        let preview = engine.preview(&plan, &ctx).await?;
+        anyhow::Ok(Planned {
+            kind: PlanKind::Cleanup(names),
+            plan: UpdatePlan {
+                elevated: Some(plan),
+                user: None,
+            },
+            preview: UpdatePreview {
+                elevated: Some(preview),
+                user: None,
+            },
+            report,
+        })
+    }
+    .await;
+    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
+}
+
+pub fn compute_diff(user_paths: Option<UserPaths>, current: ScanReport) -> Msg {
+    let res: Result<ScanDiff> = (|| {
+        let paths = user_paths.context("pasta de dados do usuário indisponível")?;
+        let prev_path = paths.data.join("previous-scan.json");
+        let fallback_path = paths.data.join("last-scan.json");
+        let chosen = if prev_path.is_file() {
+            prev_path
+        } else if fallback_path.is_file() {
+            fallback_path
+        } else {
+            anyhow::bail!("nenhum scan anterior encontrado; faça um novo scan para comparar");
+        };
+        let bytes = std::fs::read(&chosen)
+            .with_context(|| format!("não foi possível ler {}", chosen.display()))?;
+        let previous: ScanReport = serde_json::from_slice(&bytes)
+            .with_context(|| format!("scan anterior inválido em {}", chosen.display()))?;
+        Ok(diff_scans(&previous, &current))
+    })();
+    Msg::Diff(res.map(Box::new).map_err(|e| text(&e)))
+}
+
+#[cfg(windows)]
+pub fn pick_export_folder(id: BackupId) -> Msg {
+    use std::process::Command;
+    let ps = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let script = "Add-Type -AssemblyName System.Windows.Forms; \
+        $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+        $d.Description = 'Escolha a pasta ou pendrive para o Kit de Formatação'; \
+        if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }";
+    let picked = Command::new(ps)
+        .args(["-NoLogo", "-NoProfile", "-STA", "-Command", script])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+    Msg::ExportTargetPicked(id, picked)
+}
+
+#[cfg(not(windows))]
+pub fn pick_export_folder(id: BackupId) -> Msg {
+    let default = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(format!("DriverCalango-Kit-{id}"));
+    Msg::ExportTargetPicked(id, Some(default.to_string_lossy().into_owned()))
+}
+
+pub fn export_backup_kit(id: BackupId, dest: PathBuf, report: Option<ScanReport>) -> Msg {
+    let res: Result<String> = (|| {
+        let store = FsBackupStore::new(&SystemPaths::native().backups);
+        let target = if dest
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.contains(id.0.as_str()))
+        {
+            dest
+        } else {
+            dest.join(format!("DriverCalango-Kit-{id}"))
+        };
+        let summary = export_kit(&store, &id, &target, report.as_ref())
+            .with_context(|| format!("falha ao exportar backup {id}"))?;
+        Ok(format!(
+            "Kit de Formatação exportado para {} ({} arquivo(s), {} driver(s)).",
+            summary.destination.display(),
+            summary.files_copied,
+            summary.exported_drivers
+        ))
+    })();
+    Msg::Info(res.map_err(|e| text(&e)))
+}
+
+/// Prepara arquivos ou pastas arrastados para a janela (Drag & Drop de `.zip`/`.cab`/`.inf`).
+pub fn stage_dropped_drivers(
+    user_paths: Option<&UserPaths>,
+    dropped: &[PathBuf],
+) -> std::result::Result<PathBuf, String> {
+    if dropped.is_empty() {
+        return Err("nenhum arquivo recebido".into());
+    }
+    if dropped.len() == 1 && dropped[0].is_dir() {
+        return Ok(dropped[0].clone());
+    }
+    if dropped.len() == 1
+        && dropped[0]
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("inf"))
+        && let Some(parent) = dropped[0].parent()
+    {
+        return Ok(parent.to_path_buf());
+    }
+
+    let mut archives = Vec::new();
+    for path in dropped {
+        if path.is_file()
+            && path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip") || e.eq_ignore_ascii_case("cab"))
+        {
+            archives.push(path);
+        }
+    }
+    if archives.is_empty() {
+        return Err(
+            "formato não suportado: arraste uma pasta ou arquivo .inf, .zip ou .cab oficial".into(),
+        );
+    }
+
+    let base = user_paths
+        .map(|p| p.cache.join("dropped-drivers"))
+        .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-dropped"));
+    let _ = calango_core::fsutil::remove_tree(&base);
+    std::fs::create_dir_all(&base).map_err(|e| format!("falha ao preparar pasta temporária: {e}"))?;
+    for src in archives {
+        let Some(name) = src.file_name() else {
+            continue;
+        };
+        let dst = base.join(name);
+        std::fs::copy(src, &dst)
+            .map_err(|e| format!("não foi possível copiar {}: {e}", src.display()))?;
+    }
+    Ok(base)
 }

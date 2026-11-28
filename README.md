@@ -13,11 +13,13 @@ Arquitetura em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · releases e assina
 
 Na página de [Releases](https://github.com/robertkevyngg/DriverCalango/releases):
 
-- **Windows:** `drivercalango-<versão>-x86_64-pc-windows-msvc.msi` (instalador),
-  `drivercalango-<versão>-x86_64-pc-windows-msvc-gui.exe` (executável avulso só da janela, sem
-  instalar) ou o `.zip` portátil (GUI + CLI).
-- **Ubuntu/Debian:** `drivercalango_<versão>_amd64.deb` · **Fedora/openSUSE:** o `.rpm` ·
-  outros: o `.tar.gz`.
+- **Windows (x64 e ARM64):** `drivercalango-<versão>-<arch>-pc-windows-msvc.msi` (instalador),
+  `drivercalango-<versão>-<arch>-pc-windows-msvc-gui.exe` (executável avulso só da janela, sem
+  instalar) ou o `.zip` portátil (GUI + CLI). Manifestos prontos para **winget** e **Scoop** em
+  `packaging/winget/` e `packaging/scoop/`.
+- **Linux (x86_64 e ARM64):** `drivercalango_<versão>_{amd64,arm64}.deb` (Debian/Ubuntu/Mint) ·
+  `drivercalango-<versão>-1.{x86_64,aarch64}.rpm` (Fedora/openSUSE) · `.tar.gz` portátil ·
+  `packaging/aur/PKGBUILD` (Arch/AUR).
 
 Confira a integridade com o `SHA256SUMS` (assinado com minisign). Depois de instalado, o
 próprio DriverCalango avisa quando sai versão nova e se atualiza com a assinatura conferida
@@ -30,37 +32,52 @@ próprio DriverCalango avisa quando sai versão nova e se atualiza com a assinat
 ## Interface gráfica
 
 Abra **DriverCalango** no menu (ou `calango-gui`). Ele lê os dispositivos sem pedir senha;
-em **Atualizações**, marque o que quer atualizar (com filtros, lista de ignorados e painel de
-detalhes) e clique em **Revisar e atualizar**: a janela mostra exatamente o que será feito
-(backup primeiro) e só então pede a senha de administrador — uma única vez. Em **Backups**,
-cada backup pode ser conferido, restaurado ou apagado. Em **Configurações**, você escolhe o
-tema (**Vice Sunset** ou **Clássico**), idioma (**Português / English**), política de retenção
-de backups e, no Linux, pode criar o atalho no menu do sistema com um clique.
+em **Visão geral**, você confere energia (tomada/bateria), Secure Boot, exporta o relatório `.md` e
+compara com o scan anterior (**antes → depois**). Em **Atualizações**, marque o que quer atualizar
+(com filtros, lista de ignorados sincronizada com a CLI e painel de detalhes) — no Windows você
+também pode **arrastar e soltar** uma pasta ou arquivo `.inf`/`.zip`/`.cab` direto na janela — e
+clique em **Revisar e atualizar**: a janela mostra exatamente o que será feito (backup primeiro) e
+só então pede a senha de administrador uma única vez. Em **Backups**, cada backup pode ser
+verificado, restaurado, **exportado como Kit de Formatação** (para pendrive, com drivers, relatório
+e guia de restauração) ou apagado, além da **limpeza segura do Windows Driver Store** (pacotes
+`oemNN.inf` antigos sem uso). Em **Histórico**, veja a trilha de auditoria com botão direto de
+rollback. Em **Configurações**, escolha tema (**Vice Sunset** ou **Clássico**), idioma
+(**Português / English**), retenção de backups e **verificação automática nativa** (Agendador de
+Tarefas no Windows / `systemd --user` no Linux, sem serviço residente).
 
 ## Linha de comando
 
 ```bash
 calango scan                                 # dispositivos, drivers, firmware (sem privilégios)
+calango diff                                 # compara o scan anterior com o estado atual (antes/depois)
 calango find-driver                          # links oficiais de download para dispositivos sem driver
 calango refresh                              # atualiza índices de pacotes (apt/dnf/zypper) e fwupd/LVFS
 calango updates                              # drivers/firmware e aplicativos com atualização
 calango updates --apps-only                  # só aplicativos (distro, Snap, Flatpak, Brew, winget, Choco, Scoop)
-calango check --notify                       # verificação rápida com notificação de desktop (ideal p/ cron/systemd)
+calango ignore                               # lista/adiciona/remove IDs ignorados (sincronizado com a GUI)
+calango check --notify                       # verificação rápida com notificação de desktop
+calango schedule enable --interval weekly    # agendamento nativo (schtasks / systemd --user), sem daemon
 calango update --all --dry-run               # o plano completo, comando a comando, sem alterar nada
 calango update --all --keep-backups 5        # aplica: backup + atualização + retenção personalizada
 calango update --candidate pkg:linux-firmware
+calango backup --all --export D:\KitDrivers  # backup + exportação portátil (Kit de Formatação)
 calango backups                              # lista os backups (sem privilégios)
+calango backups --export <ID> --to ./kit     # exporta backup existente como Kit de Formatação
 calango backups --delete-old --dry-run       # apaga backups antigos (mantém o mais recente)
+calango cleanup --dry-run                    # Windows: lista/limpa oemNN.inf obsoletos do Driver Store (c/ backup)
 calango rollback <ID> --dry-run              # volta ao estado de um backup
+calango history                              # histórico de planos executados (trilha de auditoria JSONL)
 calango self-update --check                  # há versão nova do DriverCalango?
-calango doctor                               # ferramentas, privilégios e pastas
+calango doctor                               # ferramentas, privilégios, energia, Secure Boot e pastas
 calango doctor --collect-fixtures ./saidas   # saídas reais dos comandos, para relatar um problema
 ```
 
 Qualquer comando aceita `--json`; `--yes` confirma sem perguntar (obrigatório fora de um
 terminal). Windows: `--inf-dir <pasta>` aceita pacotes `.inf`, `.zip` ou `.cab` baixados do site
 do fabricante (extraídos com segurança e validados com `Test-FileCatalog` + assinatura WHQL da
-Microsoft) e `--vendor-tools` oferece a ferramenta oficial de drivers da NVIDIA/Intel via winget.
+Microsoft), `--vendor-tools` oferece ferramentas oficiais de GPU e fabricante (NVIDIA, Intel, AMD,
+Dell, Lenovo e HP via winget), e atualizações de firmware são bloqueadas na bateria por padrão
+(sobrescrevível com `--allow-firmware-on-battery`).
 
 Exit codes: `0` ok · `1` erro · `2` uso inválido · `3` sucesso parcial · `4` cancelado ·
 `5` elevação negada.

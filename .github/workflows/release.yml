@@ -33,80 +33,152 @@ env:
 
 jobs:
   linux:
+    name: Linux (${{ matrix.target }})
     # 22.04: glibc mais antiga = binários que rodam em mais distros.
     runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            deb_arch: amd64
+            rpm_arch: x86_64
+            cross: false
+          - target: aarch64-unknown-linux-gnu
+            deb_arch: arm64
+            rpm_arch: aarch64
+            cross: true
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: toolchain
-        run: rustup toolchain install
+        run: |
+          rustup toolchain install
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            rustup target add "${{ matrix.target }}"
+          fi
+      - name: linker cross-compile (ARM64)
+        if: matrix.cross
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release
+          key: release-${{ matrix.target }}
       - name: versão
         id: version
         run: echo "version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="calango-cli") | .version')" >> "$GITHUB_OUTPUT"
       - name: compilar
-        run: cargo build --release -p calango-cli -p calango-gui
+        env:
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cargo build --release --target "${{ matrix.target }}" -p calango-cli -p calango-gui
+          else
+            cargo build --release -p calango-cli -p calango-gui
+          fi
       - name: ferramentas de empacotamento
         run: cargo install cargo-deb cargo-generate-rpm --locked
       - name: empacotar
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          DEB_ARCH: ${{ matrix.deb_arch }}
+          RPM_ARCH: ${{ matrix.rpm_arch }}
+          CROSS: ${{ matrix.cross }}
         run: |
           set -euo pipefail
-          triple=x86_64-unknown-linux-gnu
+          if [ "$CROSS" = "true" ]; then
+            bin_dir="target/$TARGET/release"
+          else
+            bin_dir="target/release"
+          fi
           mkdir -p dist "stage/drivercalango-$VERSION"
-          cp target/release/calango target/release/calango-gui README.md LICENSE-MIT LICENSE-APACHE \
+          cp "$bin_dir/calango" "$bin_dir/calango-gui" README.md LICENSE-MIT LICENSE-APACHE \
              packaging/linux/drivercalango.desktop packaging/linux/drivercalango.svg "stage/drivercalango-$VERSION/"
-          tar -C stage -czf "dist/drivercalango-$VERSION-$triple.tar.gz" "drivercalango-$VERSION"
-          cargo deb -p calango-cli --no-build --output "dist/drivercalango_${VERSION}_amd64.deb"
-          cargo generate-rpm -p crates/cli --output "dist/drivercalango-$VERSION-1.x86_64.rpm"
+          tar -C stage -czf "dist/drivercalango-$VERSION-$TARGET.tar.gz" "drivercalango-$VERSION"
+          if [ "$CROSS" = "true" ]; then
+            cargo deb -p calango-cli --no-build --no-strip --target "$TARGET" --variant "$DEB_ARCH" \
+              --output "dist/drivercalango_${VERSION}_${DEB_ARCH}.deb"
+            cargo generate-rpm -p crates/cli --target "$TARGET" \
+              --output "dist/drivercalango-$VERSION-1.${RPM_ARCH}.rpm"
+          else
+            cargo deb -p calango-cli --no-build --output "dist/drivercalango_${VERSION}_${DEB_ARCH}.deb"
+            cargo generate-rpm -p crates/cli --output "dist/drivercalango-$VERSION-1.${RPM_ARCH}.rpm"
+          fi
           ls -la dist
           dpkg-deb --info dist/*.deb
       - name: conferir o pacote .deb
+        if: "!matrix.cross"
         run: |
           sudo apt-get install -y ./dist/*.deb
           calango --version
           calango doctor
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: dist-linux
+          name: dist-linux-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
   windows:
+    name: Windows (${{ matrix.target }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-pc-windows-msvc
+            wix_arch: x64
+            cross: false
+          - target: aarch64-pc-windows-msvc
+            wix_arch: arm64
+            cross: true
     permissions:
       contents: read
       actions: read
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: toolchain
-        run: rustup toolchain install
+        shell: bash
+        run: |
+          rustup toolchain install
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            rustup target add "${{ matrix.target }}"
+          fi
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release
+          key: release-${{ matrix.target }}
       - name: versão
         id: version
         shell: bash
         run: echo "version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name=="calango-cli") | .version')" >> "$GITHUB_OUTPUT"
       - name: compilar
-        run: cargo build --release -p calango-cli -p calango-gui
+        shell: bash
+        run: |
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cargo build --release --target "${{ matrix.target }}" -p calango-cli -p calango-gui
+          else
+            cargo build --release -p calango-cli -p calango-gui
+          fi
       - name: WiX Toolset 5
         run: dotnet tool install --global wix --version 5.0.2
       - name: empacotar
         shell: pwsh
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          TARGET: ${{ matrix.target }}
+          WIX_ARCH: ${{ matrix.wix_arch }}
+          CROSS: ${{ matrix.cross }}
         run: |
           $ErrorActionPreference = 'Stop'
-          $triple = 'x86_64-pc-windows-msvc'
+          $triple = $env:TARGET
+          $binDir = if ($env:CROSS -eq 'true') { Join-Path $PWD "target\$triple\release" } else { Join-Path $PWD 'target\release' }
           New-Item -ItemType Directory -Force dist, "stage\drivercalango-$env:VERSION" | Out-Null
-          Copy-Item target\release\calango.exe, target\release\calango-gui.exe, README.md, LICENSE-MIT, LICENSE-APACHE "stage\drivercalango-$env:VERSION\"
+          Copy-Item (Join-Path $binDir 'calango.exe'), (Join-Path $binDir 'calango-gui.exe'), README.md, LICENSE-MIT, LICENSE-APACHE "stage\drivercalango-$env:VERSION\"
           Compress-Archive -Path "stage\drivercalango-$env:VERSION\*" -DestinationPath "dist\drivercalango-$env:VERSION-$triple.zip"
-          Copy-Item target\release\calango-gui.exe "dist\drivercalango-$env:VERSION-$triple-gui.exe"
-          wix build packaging\windows\drivercalango.wxs -arch x64 `
-            -d "Version=$env:VERSION" -d "BinDir=$PWD\target\release" -d "DocDir=$PWD" `
+          Copy-Item (Join-Path $binDir 'calango-gui.exe') "dist\drivercalango-$env:VERSION-$triple-gui.exe"
+          wix build packaging\windows\drivercalango.wxs -arch $env:WIX_ARCH `
+            -d "Version=$env:VERSION" -d "BinDir=$binDir" -d "DocDir=$PWD" `
             -o "dist\drivercalango-$env:VERSION-$triple.msi"
           Remove-Item dist\*.wixpdb -ErrorAction SilentlyContinue
           Get-ChildItem dist
@@ -145,7 +217,7 @@ jobs:
         if: steps.signpath.outputs.enabled == 'true'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: unsigned-windows
+          name: unsigned-windows-${{ matrix.target }}
           path: dist/*
           retention-days: 1
           if-no-files-found: error
@@ -196,6 +268,7 @@ jobs:
           Get-ChildItem $verifyZip -Filter *.exe -Recurse | ForEach-Object { Assert-Signed $_.FullName }
           Remove-Item $verifyZip -Recurse -Force
       - name: conferir o .msi (instalar e desinstalar)
+        if: "!matrix.cross"
         shell: pwsh
         env:
           SIGNPATH_ENABLED: ${{ steps.signpath.outputs.enabled }}
@@ -222,7 +295,7 @@ jobs:
           exit $p.ExitCode
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: dist-windows
+          name: dist-windows-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
 
@@ -234,6 +307,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
+          pattern: dist-*
           path: dist
           merge-multiple: true
       - name: SHA256SUMS

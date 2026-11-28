@@ -125,6 +125,28 @@ impl fmt::Display for PackageManagerKind {
     }
 }
 
+/// Estado de energia (tomada vs bateria), relevante antes de gravar firmware (UEFI/BIOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PowerStatus {
+    pub on_ac: bool,
+    pub battery_percent: Option<u8>,
+}
+
+/// Pacote de driver de terceiro publicado no Windows Driver Store (`oemNN.inf`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverStorePackage {
+    pub published_name: String,
+    pub original_name: Option<String>,
+    pub provider: Option<String>,
+    pub version: Option<String>,
+    pub date: Option<Date>,
+    pub size_bytes: u64,
+    /// Referenciado atualmente por algum dispositivo (`Win32_PnPSignedDriver`).
+    pub in_use: bool,
+    /// Outro pacote com o mesmo `.inf` original está em uso (versão antiga obsoleta).
+    pub superseded: bool,
+}
+
 /// O que existe nesta máquina. O scan degrada graciosamente: ferramenta ausente vira aviso.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -138,6 +160,12 @@ pub struct Capabilities {
     /// Linux: UEFI Secure Boot ativo (relevante para módulos DKMS/proprietários)?
     #[serde(default)]
     pub secure_boot: Option<bool>,
+    /// Windows: estado da bateria/carregador (evita gravar firmware fora da tomada).
+    #[serde(default)]
+    pub power: Option<PowerStatus>,
+    /// Windows: fabricante do computador (`Win32_ComputerSystem.Manufacturer`, ex.: Dell, Lenovo, HP).
+    #[serde(default)]
+    pub hardware_vendor: Option<String>,
 }
 
 impl Capabilities {

@@ -55,6 +55,16 @@ pub enum Command {
     Refresh(RefreshArgs),
     /// Checagem rápida de atualizações (ideal para agendamento; aceita `--notify`).
     Check(CheckArgs),
+    /// Linha do tempo das execuções gravadas na trilha de auditoria (com IDs de backup).
+    History(HistoryArgs),
+    /// Compara o hardware e os drivers atuais com o scan anterior (`last-scan.json` ou arquivo).
+    Diff(DiffArgs),
+    /// Gerencia a lista de atualizações ignoradas (compartilhada entre CLI e GUI).
+    Ignore(IgnoreArgs),
+    /// Configura a verificação periódica nativa (Agendador de Tarefas / systemd --user).
+    Schedule(ScheduleArgs),
+    /// Windows: limpa pacotes de driver antigos/órfãos do Driver Store (com backup obrigatório).
+    Cleanup(CleanupArgs),
     /// Ferramentas disponíveis, privilégios e pastas usadas.
     Doctor(DoctorArgs),
     /// Procura uma versão nova do DriverCalango e a instala (assinatura conferida).
@@ -148,7 +158,7 @@ pub struct SourceArgs {
     #[arg(long, value_name = "PASTA")]
     pub inf_dir: Option<PathBuf>,
 
-    /// Windows: oferecer a ferramenta oficial de drivers do fabricante da GPU (NVIDIA/Intel),
+    /// Windows: oferecer a ferramenta oficial de drivers da GPU (NVIDIA/Intel/AMD) e OEM (Dell/Lenovo/HP),
     /// instalada pelo winget depois de conferir o pacote no repositório.
     #[arg(long)]
     pub vendor_tools: bool,
@@ -156,6 +166,10 @@ pub struct SourceArgs {
 
 #[derive(Debug, Args)]
 pub struct UpdatesArgs {
+    /// Exibir também atualizações marcadas como ignoradas (`calango ignore`).
+    #[arg(long)]
+    pub include_ignored: bool,
+
     #[command(flatten)]
     pub sources: SourceArgs,
 }
@@ -207,6 +221,10 @@ pub struct CheckArgs {
     #[arg(long)]
     pub notify: bool,
 
+    /// Contar também atualizações marcadas como ignoradas (`calango ignore`).
+    #[arg(long)]
+    pub include_ignored: bool,
+
     #[command(flatten)]
     pub sources: SourceArgs,
 }
@@ -226,12 +244,20 @@ pub struct UpdateArgs {
     #[arg(long = "target", value_name = "ALVO")]
     pub target: Vec<String>,
 
+    /// Incluir também atualizações ignoradas ao usar `--all`.
+    #[arg(long)]
+    pub include_ignored: bool,
+
     #[command(flatten)]
     pub apply: ApplyArgs,
 
     /// Windows: seguir mesmo se o Windows não criar um ponto de restauração novo.
     #[arg(long)]
     pub allow_without_restore_point: bool,
+
+    /// Windows: permitir atualização de firmware (UEFI/BIOS) mesmo fora da tomada.
+    #[arg(long)]
+    pub allow_firmware_on_battery: bool,
 
     #[command(flatten)]
     pub retention: RetentionArgs,
@@ -250,6 +276,10 @@ pub struct BackupArgs {
     /// Dispositivo (id do scan), id de firmware ou nome de pacote (pode repetir).
     #[arg(long = "target", value_name = "ALVO")]
     pub target: Vec<String>,
+
+    /// Exportar o backup criado como Kit de Formatação para esta pasta/pendrive.
+    #[arg(long, value_name = "PASTA")]
+    pub export: Option<PathBuf>,
 
     #[command(flatten)]
     pub apply: ApplyArgs,
@@ -272,15 +302,23 @@ pub struct FindDriverArgs {
 #[derive(Debug, Args)]
 pub struct BackupsArgs {
     /// Recalcula o SHA-256 de todos os arquivos deste backup.
-    #[arg(long, value_name = "ID", conflicts_with_all = ["delete", "delete_old"])]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["delete", "delete_old", "export"])]
     pub verify: Option<String>,
 
+    /// Exporta este backup verificado como Kit de Formatação (exige `--to`).
+    #[arg(long, value_name = "ID", requires = "to", conflicts_with_all = ["verify", "delete", "delete_old"])]
+    pub export: Option<String>,
+
+    /// Pasta/pendrive de destino para `--export`.
+    #[arg(long, value_name = "PASTA", requires = "export")]
+    pub to: Option<PathBuf>,
+
     /// Apaga um ou mais backups específicos (pode repetir; roda no worker elevado).
-    #[arg(long, value_name = "ID", conflicts_with = "delete_old")]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["delete_old", "export"])]
     pub delete: Vec<String>,
 
     /// Apaga todos os backups antigos, mantendo os N mais recentes (padrão: 1).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "export")]
     pub delete_old: bool,
 
     /// Quantos backups mais recentes manter com `--delete-old` (mínimo 1).
@@ -289,6 +327,95 @@ pub struct BackupsArgs {
 
     #[command(flatten)]
     pub apply: ApplyArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct HistoryArgs {
+    /// Quantidade máxima de execuções a exibir (0 = todas; padrão: 20).
+    #[arg(long, default_value_t = 20)]
+    pub limit: usize,
+
+    /// Incluir planos que foram apenas simulados (`--dry-run`) e não executados.
+    #[arg(long)]
+    pub include_dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct DiffArgs {
+    /// Arquivo JSON de scan anterior para comparar (padrão: `last-scan.json` salvo).
+    #[arg(long, value_name = "ARQUIVO")]
+    pub against: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct IgnoreArgs {
+    /// IDs de atualizações para ignorar (ou remover com `--remove`). Sem IDs, lista os ignorados.
+    #[arg(value_name = "ID")]
+    pub ids: Vec<String>,
+
+    /// Remove os IDs informados da lista de ignorados.
+    #[arg(long, conflicts_with = "clear")]
+    pub remove: bool,
+
+    /// Limpa toda a lista de atualizações ignoradas.
+    #[arg(long, conflicts_with = "remove")]
+    pub clear: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum IntervalArg {
+    Daily,
+    Weekly,
+}
+
+impl From<IntervalArg> for calango_core::schedule::ScheduleInterval {
+    fn from(value: IntervalArg) -> Self {
+        match value {
+            IntervalArg::Daily => Self::Daily,
+            IntervalArg::Weekly => Self::Weekly,
+        }
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct ScheduleArgs {
+    #[command(subcommand)]
+    pub action: ScheduleCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ScheduleCommand {
+    /// Mostra se a verificação periódica nativa está ativa.
+    Status,
+    /// Ativa a verificação periódica (`calango check --notify`).
+    Enable {
+        /// Periodicidade (padrão: daily).
+        #[arg(long, value_enum, default_value_t = IntervalArg::Daily)]
+        interval: IntervalArg,
+    },
+    /// Remove a tarefa/timer de verificação periódica.
+    Disable,
+}
+
+#[derive(Debug, Args)]
+pub struct CleanupArgs {
+    /// Incluir qualquer pacote `oemNN.inf` sem dispositivo ativo (além das versões substituídas).
+    #[arg(long)]
+    pub all_unused: bool,
+
+    /// Pacotes específicos (`oem12.inf`) para limpar (pode repetir).
+    #[arg(long = "package", value_name = "OEM.INF")]
+    pub packages: Vec<String>,
+
+    #[command(flatten)]
+    pub apply: ApplyArgs,
+
+    /// Windows: seguir mesmo se o Windows não criar um ponto de restauração novo.
+    #[arg(long)]
+    pub allow_without_restore_point: bool,
+
+    #[command(flatten)]
+    pub retention: RetentionArgs,
 }
 
 #[derive(Debug, Args)]
@@ -371,6 +498,34 @@ mod tests {
         ));
         assert!(
             Cli::try_parse_from(["calango", "updates", "--apps-only", "--drivers-only"]).is_err()
+        );
+        assert!(Cli::try_parse_from(["calango", "history", "--limit", "10"]).is_ok());
+        assert!(Cli::try_parse_from(["calango", "diff"]).is_ok());
+        assert!(Cli::try_parse_from(["calango", "ignore", "pkg:linux-firmware"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["calango", "schedule", "enable", "--interval", "weekly"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["calango", "cleanup", "--dry-run"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "calango",
+                "backups",
+                "--export",
+                "20261127T120000Z-0193a3f2",
+                "--to",
+                "/tmp/kit",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "calango",
+                "update",
+                "--all",
+                "--allow-firmware-on-battery",
+                "--dry-run",
+            ])
+            .is_ok()
         );
     }
 }

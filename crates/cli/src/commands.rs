@@ -10,7 +10,9 @@ use anyhow::{Context as _, Result};
 use serde_json::json;
 
 use calango_core::audit::{AuditSink, JsonlAuditSink};
-use calango_core::backup::{BackupId, BackupStore, FsBackupStore};
+use calango_core::backup::{BackupId, BackupStore, FsBackupStore, export_kit};
+use calango_core::config::UserConfig;
+use calango_core::diff::diff_scans;
 use calango_core::engine::{
     Engine, EngineConfig, PlanPreview, Selection, SelectionOutcome, UpdateOutcome, UpdatePlan,
     UpdatePreview,
@@ -19,16 +21,19 @@ use calango_core::exec::{
     AuditingRunner, CommandRunner, DryRunRunner, Elevator, ElevatorOptions, ProcessRunner,
     SystemToolLocator, ToolLocator, native_elevator,
 };
+use calango_core::history::load_history;
 use calango_core::model::{DriverOrigin, ScanReport, SourceKind, UpdateTarget};
 use calango_core::paths::{SystemPaths, UserPaths};
 use calango_core::plan::{ExecutionReport, PlanOutcome};
 use calango_core::platform::windows::WindowsUpdateOptions;
 use calango_core::platform::{BackendEnv, ScanOptions, SourceOptions, native_backend};
 use calango_core::progress::OpContext;
-use calango_core::validate::BackupSlotName;
+use calango_core::schedule::{self, ScheduleInterval};
+use calango_core::validate::{BackupSlotName, OemInf};
 
 use crate::args::{
-    ApplyArgs, BackupArgs, BackupsArgs, RollbackArgs, ScanArgs, SourceArgs, UpdateArgs, UpdatesArgs,
+    ApplyArgs, BackupArgs, BackupsArgs, CleanupArgs, DiffArgs, HistoryArgs, IgnoreArgs,
+    RollbackArgs, ScanArgs, ScheduleArgs, ScheduleCommand, SourceArgs, UpdateArgs, UpdatesArgs,
 };
 use crate::render;
 
@@ -82,7 +87,24 @@ pub struct Session {
     pub user_paths: Option<UserPaths>,
 }
 
+#[derive(Default)]
+struct EngineBuildOpts<'a> {
+    sources: Option<&'a SourceArgs>,
+    allow_without_restore_point: bool,
+    allow_firmware_on_battery: bool,
+    retention: calango_core::backup::RetentionPolicy,
+    record: Option<&'a std::path::Path>,
+}
+
 impl Session {
+    fn config_dir(&self) -> Option<&std::path::Path> {
+        self.user_paths.as_ref().map(|p| p.config.as_path())
+    }
+
+    fn load_config(&self) -> UserConfig {
+        UserConfig::load(self.config_dir())
+    }
+
     fn audit_sink(&self) -> Option<Arc<dyn AuditSink>> {
         self.user_paths
             .as_ref()
@@ -106,21 +128,11 @@ impl Session {
         sources: Option<&SourceArgs>,
         allow_without_restore_point: bool,
     ) -> Result<Engine> {
-        self.engine_full(
+        self.engine_full(EngineBuildOpts {
             sources,
             allow_without_restore_point,
-            calango_core::backup::RetentionPolicy::default(),
-            None,
-        )
-    }
-
-    fn engine_with_retention(
-        &self,
-        sources: Option<&SourceArgs>,
-        allow_without_restore_point: bool,
-        retention: calango_core::backup::RetentionPolicy,
-    ) -> Result<Engine> {
-        self.engine_full(sources, allow_without_restore_point, retention, None)
+            ..EngineBuildOpts::default()
+        })
     }
 
     /// Igual a [`Self::engine`], gravando a saída de cada comando em `record` (se houver).
@@ -130,24 +142,18 @@ impl Session {
         allow_without_restore_point: bool,
         record: Option<&std::path::Path>,
     ) -> Result<Engine> {
-        self.engine_full(
+        self.engine_full(EngineBuildOpts {
             sources,
             allow_without_restore_point,
-            calango_core::backup::RetentionPolicy::default(),
             record,
-        )
+            ..EngineBuildOpts::default()
+        })
     }
 
-    fn engine_full(
-        &self,
-        sources: Option<&SourceArgs>,
-        allow_without_restore_point: bool,
-        retention: calango_core::backup::RetentionPolicy,
-        record: Option<&std::path::Path>,
-    ) -> Result<Engine> {
+    fn engine_full(&self, opts: EngineBuildOpts<'_>) -> Result<Engine> {
         let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
         let mut real = self.real_runner(&locator);
-        if let Some(dir) = record {
+        if let Some(dir) = opts.record {
             real = Arc::new(calango_core::exec::RecordingRunner::new(real, dir));
         }
         let runner: Arc<dyn CommandRunner> = Arc::new(DryRunRunner::new(real));
@@ -156,19 +162,20 @@ impl Session {
             locator,
             system_paths: SystemPaths::native(),
             windows_update: WindowsUpdateOptions {
-                query_microsoft_directly: sources.is_some_and(|s| s.windows_update_direct),
+                query_microsoft_directly: opts.sources.is_some_and(|s| s.windows_update_direct),
             },
             sources: SourceOptions {
-                local_inf_dir: sources.and_then(|s| s.inf_dir.clone()),
-                vendor_tools: sources.is_some_and(|s| s.vendor_tools),
-                winget_include_unknown: !sources.is_some_and(|s| s.no_unknown_apps),
+                local_inf_dir: opts.sources.and_then(|s| s.inf_dir.clone()),
+                vendor_tools: opts.sources.is_some_and(|s| s.vendor_tools),
+                winget_include_unknown: !opts.sources.is_some_and(|s| s.no_unknown_apps),
             },
         })?;
         let engine = Engine::new(
             backend,
             EngineConfig {
-                allow_without_restore_point,
-                retention,
+                allow_without_restore_point: opts.allow_without_restore_point,
+                allow_firmware_on_battery: opts.allow_firmware_on_battery,
+                retention: opts.retention,
                 ..EngineConfig::default()
             },
         );
@@ -205,20 +212,28 @@ impl Session {
         Ok(())
     }
 
-    /// Guarda o último scan na pasta de dados (útil para diagnóstico e para a GUI).
+    /// Guarda o último scan na pasta de dados (preservando o anterior em `previous-scan.json`).
     fn save_report(&self, report: &ScanReport) {
         let Some(paths) = &self.user_paths else {
             return;
         };
+        let last = paths.data.join("last-scan.json");
+        let prev = paths.data.join("previous-scan.json");
         let result = std::fs::create_dir_all(&paths.data).and_then(|()| {
-            std::fs::write(
-                paths.data.join("last-scan.json"),
-                serde_json::to_vec_pretty(report).unwrap_or_default(),
-            )
+            if last.is_file() {
+                let _ = std::fs::copy(&last, &prev);
+            }
+            std::fs::write(&last, serde_json::to_vec_pretty(report).unwrap_or_default())
         });
         if let Err(err) = result {
             tracing::warn!(error = %err, "não foi possível salvar o relatório do scan");
         }
+    }
+
+    fn load_last_report(&self) -> Option<ScanReport> {
+        let path = self.user_paths.as_ref()?.data.join("last-scan.json");
+        let data = std::fs::read(&path).ok()?;
+        serde_json::from_slice(&data).ok()
     }
 
     /// Pergunta antes de alterar o sistema. Sem terminal, só com `--yes`.
@@ -310,23 +325,37 @@ impl Session {
     pub async fn updates(&self, args: &UpdatesArgs) -> Result<Outcome> {
         let engine = self.engine(Some(&args.sources), false)?;
         let report = self.scan_for_plan(&engine).await?;
-        let search = engine
+        let mut search = engine
             .find_updates(&report, &Self::only_sources(&args.sources), &self.ctx)
             .await;
+        let cfg = self.load_config();
+        let mut hidden_ignored = 0usize;
+        if !args.include_ignored && !cfg.ignored_updates.is_empty() {
+            let before = search.candidates.len();
+            search.candidates.retain(|c| !cfg.is_ignored(&c.id));
+            hidden_ignored = before.saturating_sub(search.candidates.len());
+        }
         if self.json {
             Self::print_json(&search)?;
         } else {
             render::updates(&search);
+            if hidden_ignored > 0 {
+                println!(
+                    "{hidden_ignored} atualização(ões) ignorada(s) oculta(s); use --include-ignored ou `calango ignore`."
+                );
+            }
         }
         Ok(Outcome::Success)
     }
 
     pub async fn update(&self, args: &UpdateArgs) -> Result<Outcome> {
-        let engine = self.engine_with_retention(
-            Some(&args.sources),
-            args.allow_without_restore_point,
-            args.retention.policy(),
-        )?;
+        let engine = self.engine_full(EngineBuildOpts {
+            sources: Some(&args.sources),
+            allow_without_restore_point: args.allow_without_restore_point,
+            allow_firmware_on_battery: args.allow_firmware_on_battery,
+            retention: args.retention.policy(),
+            record: None,
+        })?;
         let report = self.scan_for_plan(&engine).await?;
         let search = engine
             .find_updates(&report, &Self::only_sources(&args.sources), &self.ctx)
@@ -339,8 +368,16 @@ impl Session {
             );
         }
 
+        let cfg = self.load_config();
+        let mut skipped_ignored = 0usize;
         let mut outcome = if args.all {
-            Engine::select(&search.candidates, &Selection::AllSafe)
+            let mut all = Engine::select(&search.candidates, &Selection::AllSafe);
+            if !args.include_ignored && !cfg.ignored_updates.is_empty() {
+                let before = all.selected.len();
+                all.selected.retain(|c| !cfg.is_ignored(&c.id));
+                skipped_ignored = before.saturating_sub(all.selected.len());
+            }
+            all
         } else {
             SelectionOutcome::default()
         };
@@ -369,11 +406,18 @@ impl Session {
         }
         if outcome.selected.is_empty() {
             if self.json {
-                Self::print_json(
-                    &json!({ "preview": null, "excluded_high_risk": outcome.excluded_high_risk }),
-                )?;
+                Self::print_json(&json!({
+                    "preview": null,
+                    "excluded_high_risk": outcome.excluded_high_risk,
+                    "skipped_ignored": skipped_ignored,
+                }))?;
             } else {
                 println!("Nada a atualizar.");
+                if skipped_ignored > 0 {
+                    println!(
+                        "{skipped_ignored} atualização(ões) ignorada(s) ficaram de fora (use --include-ignored ou `calango ignore`)."
+                    );
+                }
                 if !outcome.excluded_high_risk.is_empty() {
                     println!(
                         "Há atualizações de risco alto fora de --all; veja `calango updates`."
@@ -382,23 +426,30 @@ impl Session {
             }
             return Ok(Outcome::Success);
         }
+        if skipped_ignored > 0 && !self.json {
+            println!(
+                "Ignorando {skipped_ignored} atualização(ões) configurada(s) em `calango ignore`."
+            );
+        }
 
         let plan = engine.plan_update(&report, &outcome.selected)?;
         let preview = engine.preview_update(&plan, &self.ctx).await?;
-        self.run_update(
-            &engine,
-            &report,
-            &plan,
-            &preview,
-            Some(&outcome),
-            &args.apply,
-        )
-        .await
+        let (exit, _) = self
+            .run_update_with_backup(
+                &engine,
+                &report,
+                &plan,
+                &preview,
+                Some(&outcome),
+                &args.apply,
+            )
+            .await?;
+        Ok(exit)
     }
 
     /// Mostra o plano e, sem `--dry-run`, confirma e aplica: worker (uma elevação) e depois
-    /// os aplicativos sem elevação.
-    async fn run_update(
+    /// os aplicativos sem elevação. Devolve também o `BackupId` criado, se houver.
+    async fn run_update_with_backup(
         &self,
         engine: &Engine,
         report: &ScanReport,
@@ -406,23 +457,24 @@ impl Session {
         preview: &UpdatePreview,
         selection: Option<&SelectionOutcome>,
         apply: &ApplyArgs,
-    ) -> Result<Outcome> {
+    ) -> Result<(Outcome, Option<BackupId>)> {
         let excluded = selection.map(|s| &s.excluded_high_risk);
+        let secure_boot = report.capabilities.secure_boot == Some(true);
         if apply.dry_run {
             if self.json {
                 Self::print_json(&json!({ "preview": preview, "excluded_high_risk": excluded }))?;
             } else {
-                render::preview(preview, selection, true, report.system.elevated);
+                render::preview(preview, selection, true, report.system.elevated, secure_boot);
                 println!("\nNada foi alterado (--dry-run).");
             }
-            return Ok(Outcome::Success);
+            return Ok((Outcome::Success, None));
         }
         if !self.json {
-            render::preview(preview, selection, false, report.system.elevated);
+            render::preview(preview, selection, false, report.system.elevated, secure_boot);
         }
         if !self.confirm(apply)? {
             println!("Nada foi alterado.");
-            return Ok(Outcome::Success);
+            return Ok((Outcome::Success, None));
         }
 
         let mut result = UpdateOutcome {
@@ -452,7 +504,9 @@ impl Session {
                 );
             }
             if stop {
-                return self.finish(preview, &result, excluded);
+                let backup = result.elevated.as_ref().and_then(|r| r.backup.clone());
+                let out = self.finish(preview, &result, excluded)?;
+                return Ok((out, backup));
             }
         }
         if let Some(user) = &plan.user {
@@ -464,7 +518,9 @@ impl Session {
                     .await?,
             );
         }
-        self.finish(preview, &result, excluded)
+        let backup = result.elevated.as_ref().and_then(|r| r.backup.clone());
+        let out = self.finish(preview, &result, excluded)?;
+        Ok((out, backup))
     }
 
     fn finish(
@@ -500,11 +556,11 @@ impl Session {
     }
 
     pub async fn backup(&self, args: &BackupArgs) -> Result<Outcome> {
-        let engine = self.engine_with_retention(
-            None,
-            args.allow_without_restore_point,
-            args.retention.policy(),
-        )?;
+        let engine = self.engine_full(EngineBuildOpts {
+            allow_without_restore_point: args.allow_without_restore_point,
+            retention: args.retention.policy(),
+            ..EngineBuildOpts::default()
+        })?;
         let report = self.scan_for_plan(&engine).await?;
         let targets = if args.all {
             all_backup_targets(&report)
@@ -523,11 +579,34 @@ impl Session {
         }
         let plan = engine.plan_backup(&report, &targets)?;
         let preview = engine.preview(&plan, &self.ctx).await?;
-        self.run_elevated(&engine, &report, &preview, &args.apply)
-            .await
+        let (outcome, backup_id) = self
+            .run_elevated_with_backup(&engine, &report, &preview, &args.apply)
+            .await?;
+        if let (Some(dest), Some(id)) = (&args.export, backup_id)
+            && !args.apply.dry_run
+        {
+            let store = FsBackupStore::new(&SystemPaths::native().backups);
+            let summary = export_kit(&store, &id, dest, Some(&report)).with_context(|| {
+                format!(
+                    "não foi possível exportar o Kit de Formatação para {}",
+                    dest.display()
+                )
+            })?;
+            if !self.json {
+                println!();
+                render::export_summary(&summary);
+            } else {
+                eprintln!(
+                    "Kit de Formatação exportado para {} ({} arquivo(s)).",
+                    summary.destination.display(),
+                    summary.files_copied
+                );
+            }
+        }
+        Ok(outcome)
     }
 
-    /// Plano só elevado (backup, rollback).
+    /// Plano só elevado (backup, rollback, limpeza).
     async fn run_elevated(
         &self,
         engine: &Engine,
@@ -535,6 +614,19 @@ impl Session {
         preview: &PlanPreview,
         apply: &ApplyArgs,
     ) -> Result<Outcome> {
+        let (outcome, _) = self
+            .run_elevated_with_backup(engine, report, preview, apply)
+            .await?;
+        Ok(outcome)
+    }
+
+    async fn run_elevated_with_backup(
+        &self,
+        engine: &Engine,
+        report: &ScanReport,
+        preview: &PlanPreview,
+        apply: &ApplyArgs,
+    ) -> Result<(Outcome, Option<BackupId>)> {
         let wrapped = UpdatePreview {
             elevated: Some(preview.clone()),
             user: None,
@@ -543,7 +635,7 @@ impl Session {
             elevated: Some(preview.plan.clone()),
             user: None,
         };
-        self.run_update(engine, report, &plan, &wrapped, None, apply)
+        self.run_update_with_backup(engine, report, &plan, &wrapped, None, apply)
             .await
     }
 
@@ -563,6 +655,18 @@ impl Session {
                 "Backup {id}: íntegro ({} arquivo(s) conferidos por SHA-256).",
                 verified.get().file_count()
             );
+            return Ok(Outcome::Success);
+        }
+        if let (Some(id), Some(dest)) = (&args.export, &args.to) {
+            let id = parse_backup_id(id)?;
+            let last_scan = self.load_last_report();
+            let summary = export_kit(&store, &id, dest, last_scan.as_ref())
+                .with_context(|| format!("não foi possível exportar o backup {id}"))?;
+            if self.json {
+                Self::print_json(&summary)?;
+            } else {
+                render::export_summary(&summary);
+            }
             return Ok(Outcome::Success);
         }
         let list = store.list()?;
@@ -620,9 +724,15 @@ impl Session {
     pub async fn check(&self, args: &crate::args::CheckArgs) -> Result<Outcome> {
         let engine = self.engine(Some(&args.sources), false)?;
         let report = self.scan_for_plan(&engine).await?;
-        let search = engine
+        let mut search = engine
             .find_updates(&report, &Self::only_sources(&args.sources), &self.ctx)
             .await;
+        if !args.include_ignored {
+            let cfg = self.load_config();
+            if !cfg.ignored_updates.is_empty() {
+                search.candidates.retain(|c| !cfg.is_ignored(&c.id));
+            }
+        }
         let (apps, drivers): (Vec<_>, Vec<_>) = search
             .candidates
             .iter()
@@ -836,6 +946,187 @@ impl Session {
         );
         println!("Auditoria do worker: {}", system_paths.audit);
         Ok(Outcome::Success)
+    }
+
+    pub fn history(&self, args: &HistoryArgs) -> Result<Outcome> {
+        let sys = SystemPaths::native();
+        let sys_audit = PathBuf::from(&sys.audit);
+        let mut dirs: Vec<&std::path::Path> = vec![sys_audit.as_path()];
+        if let Some(paths) = &self.user_paths {
+            dirs.push(paths.audit.as_path());
+        }
+        let entries = load_history(&dirs, args.limit, args.include_dry_run);
+        if self.json {
+            Self::print_json(&entries)?;
+        } else {
+            render::history(&entries);
+        }
+        Ok(Outcome::Success)
+    }
+
+    pub async fn diff(&self, args: &DiffArgs) -> Result<Outcome> {
+        let before_path = match &args.against {
+            Some(path) => path.clone(),
+            None => self.data_dir().join("last-scan.json"),
+        };
+        let before_bytes = std::fs::read(&before_path).map_err(|_| {
+            UsageError(format!(
+                "scan anterior não encontrado em {}; rode `calango scan` primeiro ou informe `--against <arquivo>`",
+                before_path.display()
+            ))
+        })?;
+        let before: ScanReport = serde_json::from_slice(&before_bytes)
+            .with_context(|| format!("arquivo de scan inválido: {}", before_path.display()))?;
+
+        let engine = self.engine(None, false)?;
+        let after = engine
+            .scan(&ScanOptions::default(), &self.ctx)
+            .await
+            .context("falha no scan atual")?;
+        self.save_report(&after);
+
+        let diff = diff_scans(&before, &after);
+        if self.json {
+            Self::print_json(&diff)?;
+        } else {
+            render::diff(&diff);
+        }
+        Ok(Outcome::Success)
+    }
+
+    pub fn ignore(&self, args: &IgnoreArgs) -> Result<Outcome> {
+        let mut cfg = self.load_config();
+        if args.clear {
+            let removed = cfg.clear_ignored();
+            cfg.save(self.config_dir())?;
+            if self.json {
+                Self::print_json(&json!({ "cleared": removed, "ignored": cfg.ignored_updates }))?;
+            } else {
+                println!("{removed} atualização(ões) removida(s) da lista de ignoradas.");
+            }
+            return Ok(Outcome::Success);
+        }
+        if args.ids.is_empty() {
+            if self.json {
+                Self::print_json(&cfg.ignored_updates)?;
+            } else {
+                render::ignored(&cfg.ignored_updates);
+            }
+            return Ok(Outcome::Success);
+        }
+        let mut changed = 0usize;
+        if args.remove {
+            for id in &args.ids {
+                if cfg.unignore(id) {
+                    changed += 1;
+                }
+            }
+        } else {
+            for id in &args.ids {
+                if cfg.ignore(id.clone()) {
+                    changed += 1;
+                }
+            }
+        }
+        cfg.save(self.config_dir())?;
+        if self.json {
+            Self::print_json(&json!({
+                "changed": changed,
+                "ignored": cfg.ignored_updates,
+            }))?;
+        } else if args.remove {
+            println!("{changed} atualização(ões) reexibida(s).");
+        } else {
+            println!("{changed} atualização(ões) marcada(s) como ignorada(s).");
+        }
+        Ok(Outcome::Success)
+    }
+
+    pub async fn schedule(&self, args: &ScheduleArgs) -> Result<Outcome> {
+        let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
+        let runner = self.real_runner(&locator);
+        let status = match args.action {
+            ScheduleCommand::Status => schedule::status(&*runner, &self.ctx).await?,
+            ScheduleCommand::Enable { interval } => {
+                let exe =
+                    std::env::current_exe().context("não foi possível localizar o executável")?;
+                let cli_exe = schedule::resolve_cli_binary(&exe)?;
+                schedule::enable(
+                    &*runner,
+                    &cli_exe,
+                    ScheduleInterval::from(interval),
+                    &self.ctx,
+                )
+                .await?
+            }
+            ScheduleCommand::Disable => schedule::disable(&*runner, &self.ctx).await?,
+        };
+        if self.json {
+            Self::print_json(&status)?;
+        } else {
+            render::schedule(&status);
+        }
+        Ok(Outcome::Success)
+    }
+
+    pub async fn cleanup(&self, args: &CleanupArgs) -> Result<Outcome> {
+        let engine = self.engine_full(EngineBuildOpts {
+            allow_without_restore_point: args.allow_without_restore_point,
+            retention: args.retention.policy(),
+            ..EngineBuildOpts::default()
+        })?;
+        let packages = engine.list_driver_store(&self.ctx).await?;
+        let selected: Vec<OemInf> = if !args.packages.is_empty() {
+            let mut wanted = Vec::with_capacity(args.packages.len());
+            for raw in &args.packages {
+                let inf = OemInf::from_str(raw).map_err(|_| {
+                    UsageError(format!("nome de pacote inválido: {raw} (esperado oemNN.inf)"))
+                })?;
+                if let Some(pkg) = packages
+                    .iter()
+                    .find(|p| p.published_name.eq_ignore_ascii_case(inf.as_str()))
+                {
+                    if pkg.in_use {
+                        return Err(UsageError(format!(
+                            "{inf} está em uso por um dispositivo ativo e não pode ser removido"
+                        ))
+                        .into());
+                    }
+                    wanted.push(inf);
+                } else {
+                    return Err(UsageError(format!("{inf} não encontrado no Driver Store")).into());
+                }
+            }
+            wanted
+        } else {
+            packages
+                .iter()
+                .filter(|p| !p.in_use && (args.all_unused || p.superseded))
+                .filter_map(|p| OemInf::from_str(&p.published_name).ok())
+                .collect()
+        };
+
+        if selected.is_empty() {
+            if self.json {
+                Self::print_json(&json!({ "packages": packages, "selected": [] }))?;
+            } else {
+                render::driver_store(&packages, &selected);
+                println!(
+                    "Nenhum pacote antigo substituído encontrado para limpeza (use --all-unused para incluir pacotes sem dispositivo ativo)."
+                );
+            }
+            return Ok(Outcome::Success);
+        }
+
+        if !self.json {
+            render::driver_store(&packages, &selected);
+            println!();
+        }
+        let report = engine.probe(&self.ctx).await?.into_minimal_report();
+        let plan = engine.plan_cleanup(&report, &selected)?;
+        let preview = engine.preview(&plan, &self.ctx).await?;
+        self.run_elevated(&engine, &report, &preview, &args.apply)
+            .await
     }
 }
 

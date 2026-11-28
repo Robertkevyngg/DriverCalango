@@ -49,6 +49,10 @@ assets = [
     ["../../README.md", "usr/share/doc/drivercalango/README.md", "644"],
 ]
 
+[package.metadata.deb.variants.arm64]
+name = "drivercalango"
+depends = "libc6 (>= 2.35), libxkbcommon-x11-0"
+
 [package.metadata.generate-rpm]
 name = "drivercalango"
 summary = "Detecção, backup e atualização de drivers, firmware e aplicativos"

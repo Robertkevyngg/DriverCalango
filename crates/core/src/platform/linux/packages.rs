@@ -556,6 +556,15 @@ impl UpdateSource for DistroPackagesSource {
                 "no Arch não existe atualização parcial: aplicar estes itens executa `pacman -Syu` (sistema inteiro)",
             ));
         }
+        if report.capabilities.secure_boot == Some(true)
+            && candidates.iter().any(|c| c.kind == UpdateKind::Driver)
+        {
+            warnings.push(warning(
+                "Secure Boot",
+                "UEFI Secure Boot ativo: atualizações de drivers proprietários/DKMS exigem chave \
+                 MOK registrada para carregar após reiniciar",
+            ));
+        }
         Ok(SourceOutcome {
             candidates,
             warnings,

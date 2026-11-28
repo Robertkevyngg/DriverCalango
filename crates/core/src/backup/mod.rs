@@ -11,8 +11,10 @@
 //! cada um com SHA-256. Escrita atômica (diretório temporário + rename): backup incompleto
 //! nunca aparece como válido.
 
+mod export;
 mod fs_store;
 
+pub use export::{ExportSummary, export_kit};
 pub use fs_store::FsBackupStore;
 
 use std::fmt;

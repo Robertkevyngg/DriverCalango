@@ -9,7 +9,7 @@ use serde::Deserialize;
 use super::powershell::list;
 use crate::model::{
     Bus, Capabilities, Device, DeviceClass, DeviceId, DeviceStatus, DriverInfo, DriverOrigin,
-    HostFingerprint, HwId, Inventory, Platform, SystemInfo,
+    HostFingerprint, HwId, Inventory, Platform, PowerStatus, SystemInfo,
 };
 use crate::platform::one_or_many;
 use crate::validate::OemInf;
@@ -21,6 +21,15 @@ pub(super) struct SystemData {
     pub machine_guid: Option<String>,
     pub system_restore: Option<bool>,
     pub windows_update_managed: Option<bool>,
+    pub hardware_vendor: Option<String>,
+    pub power: Option<PowerData>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub(super) struct PowerData {
+    pub on_ac: bool,
+    pub battery_percent: Option<u8>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -101,6 +110,11 @@ pub(super) fn system_info(data: &SystemData) -> SystemInfo {
 pub(super) fn apply_capabilities(data: &SystemData, caps: &mut Capabilities) {
     caps.system_restore_enabled = data.system_restore;
     caps.windows_update_managed = data.windows_update_managed;
+    caps.hardware_vendor.clone_from(&data.hardware_vendor);
+    caps.power = data.power.as_ref().map(|p| PowerStatus {
+        on_ac: p.on_ac,
+        battery_percent: p.battery_percent,
+    });
 }
 
 /// Dispositivos presentes, com o driver assinado de cada um. Sem `include_virtual`, ficam de

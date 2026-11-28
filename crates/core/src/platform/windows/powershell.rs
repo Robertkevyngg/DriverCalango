@@ -46,9 +46,10 @@ pub(super) const RESTORE_POINT: PsScript = script!("restore_point.ps1", "restore
 pub(super) const VERIFY_SIGNATURE: PsScript =
     script!("verify_signature.ps1", "verify_signature.ps1");
 pub(super) const ELEVATE: PsScript = script!("elevate.ps1", "elevate.ps1");
+pub(super) const DRIVER_STORE: PsScript = script!("driver_store.ps1", "driver_store.ps1");
 
 #[cfg(test)]
-pub(super) const ALL: [PsScript; 7] = [
+pub(super) const ALL: [PsScript; 8] = [
     SYSTEM,
     INVENTORY,
     WU_SEARCH,
@@ -56,6 +57,7 @@ pub(super) const ALL: [PsScript; 7] = [
     RESTORE_POINT,
     VERIFY_SIGNATURE,
     ELEVATE,
+    DRIVER_STORE,
 ];
 
 /// Limite da linha de comando do Windows (32.767), com folga para os demais argumentos.

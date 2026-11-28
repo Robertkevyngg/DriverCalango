@@ -182,6 +182,9 @@ pub enum WindowsAction {
     ChocoUpgrade { packages: Vec<PackageSpec> },
     /// Rollback de pacotes Chocolatey (`choco upgrade <pkg> --version <v> --allow-downgrade -y`).
     ChocoRestore { packages: Vec<PackageSpec> },
+    /// Limpeza segura do Driver Store: remove pacote antigo não utilizado (`pnputil /delete-driver`,
+    /// **sem** `/force` nem `/uninstall`). Exige backup prévio como qualquer ação `Apply`.
+    DeleteDriverPackage { published_name: OemInf },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -411,7 +414,8 @@ impl PrivilegedAction {
                 | WindowsAction::InstallWindowsUpdate { .. }
                 | WindowsAction::RestoreDriver { .. }
                 | WindowsAction::ChocoUpgrade { .. }
-                | WindowsAction::ChocoRestore { .. } => Phase::Apply,
+                | WindowsAction::ChocoRestore { .. }
+                | WindowsAction::DeleteDriverPackage { .. } => Phase::Apply,
             },
             Self::Linux(action) => match action {
                 LinuxAction::RefreshPackageIndex { .. } | LinuxAction::FwupdRefresh => {
@@ -506,6 +510,9 @@ impl PrivilegedAction {
                     packages.len(),
                     list_packages(packages)
                 ),
+                WindowsAction::DeleteDriverPackage { published_name } => {
+                    format!("Remover pacote antigo do Driver Store ({published_name})")
+                }
             },
             Self::Linux(action) => match action {
                 LinuxAction::RefreshPackageIndex { manager } => {

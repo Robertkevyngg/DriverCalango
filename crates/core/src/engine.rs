@@ -16,8 +16,8 @@ use crate::error::{CoreError, Result};
 use crate::exec::{CommandRunner, Elevator, ExecError, ExitMeaning, Privilege, Tool};
 use crate::integrity::Verified;
 use crate::model::{
-    PackageManagerKind, Platform, RiskLevel, SCHEMA_VERSION, ScanReport, ScanWarning, SourceKind,
-    UpdateCandidate, UpdateTarget,
+    DriverStorePackage, PackageManagerKind, Platform, RiskLevel, SCHEMA_VERSION, ScanReport,
+    ScanWarning, SourceKind, UpdateCandidate, UpdateKind, UpdateTarget,
 };
 use crate::plan::{
     ActionResult, ActionStatus, CommonAction, ExecutionPlan, ExecutionReport, LinuxAction,
@@ -28,7 +28,7 @@ use crate::platform::{
     Availability, PlanAction, PlatformBackend, ProbeOutcome, ScanOptions, Simulation, TrustModel,
 };
 use crate::progress::{OpContext, ProgressEvent};
-use crate::validate::BackupSlotName;
+use crate::validate::{BackupSlotName, DeviceInstanceId, OemInf, RestorePointLabel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -36,6 +36,9 @@ pub struct EngineConfig {
     /// Seguir sem ponto de restauração novo (o Windows cria no máximo 1 a cada 24 h).
     /// Desligado por padrão: sem ponto novo, o plano para e o usuário decide.
     pub allow_without_restore_point: bool,
+    /// Windows: permitir atualização de firmware (UEFI/BIOS) mesmo rodando na bateria.
+    /// Desligado por padrão: gravar firmware sem carregador pode corromper o equipamento.
+    pub allow_firmware_on_battery: bool,
     /// Política de retenção de backups aplicada após cada `CommitBackup`.
     pub retention: RetentionPolicy,
 }
@@ -45,6 +48,7 @@ impl Default for EngineConfig {
         Self {
             plan_ttl: ExecutionPlan::DEFAULT_TTL,
             allow_without_restore_point: false,
+            allow_firmware_on_battery: false,
             retention: RetentionPolicy::default(),
         }
     }
@@ -315,6 +319,19 @@ impl Engine {
         if selected.is_empty() {
             return Err(CoreError::Policy("nenhuma atualização selecionada".into()));
         }
+        if !self.config.allow_firmware_on_battery
+            && selected.iter().any(|c| c.kind == UpdateKind::Firmware)
+            && let Some(power) = report.capabilities.power
+            && !power.on_ac
+        {
+            let pct = power
+                .battery_percent
+                .map_or_else(String::new, |p| format!(" ({p}%)"));
+            return Err(CoreError::Policy(format!(
+                "atualização de firmware (UEFI/BIOS) bloqueada na bateria{pct}; \
+                 conecte o carregador ou use --allow-firmware-on-battery"
+            )));
+        }
         let id = PlanId(Uuid::now_v7());
         let slot = slot_name(Timestamp::now(), id)?;
 
@@ -470,6 +487,71 @@ impl Engine {
             )
         });
         self.build_plan(report, id, actions)
+    }
+
+    /// Windows: lista pacotes de terceiros (`oemNN.inf`) publicados no Driver Store.
+    pub async fn list_driver_store(&self, ctx: &OpContext) -> Result<Vec<DriverStorePackage>> {
+        self.backend.list_driver_store(ctx).await
+    }
+
+    /// Windows: monta um plano de limpeza segura de pacotes antigos do Driver Store.
+    /// Sempre exporta cada `oemNN.inf` para um backup verificado antes de removê-lo
+    /// (e `pnputil /delete-driver` nunca recebe `/force`).
+    pub fn plan_cleanup(&self, report: &ScanReport, packages: &[OemInf]) -> Result<ExecutionPlan> {
+        if self.backend.platform() != Platform::Windows {
+            return Err(CoreError::Unsupported(
+                "limpeza do Driver Store só se aplica ao Windows".into(),
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let unique: Vec<OemInf> = packages
+            .iter()
+            .filter(|p| seen.insert(p.as_str().to_ascii_lowercase()))
+            .cloned()
+            .collect();
+        if unique.is_empty() {
+            return Err(CoreError::Policy(
+                "nenhum pacote de driver selecionado para limpeza".into(),
+            ));
+        }
+        let id = PlanId(Uuid::now_v7());
+        let slot = slot_name(Timestamp::now(), id)?;
+        let label = RestorePointLabel::from_str(&format!(
+            "DriverCalango: limpeza de {} pacote(s)",
+            unique.len()
+        ))?;
+        let mut actions: Vec<(PrivilegedAction, Option<u32>)> = Vec::new();
+        if let Some(retention) = self.retention_action() {
+            actions.push((retention, None));
+        }
+        actions.push((
+            PrivilegedAction::Windows(WindowsAction::CreateRestorePoint { label }),
+            None,
+        ));
+        for inf in &unique {
+            let device = DeviceInstanceId::from_str(&format!("DRIVERSTORE\\{inf}"))?;
+            actions.push((
+                PrivilegedAction::Windows(WindowsAction::ExportDriver {
+                    published_name: inf.clone(),
+                    slot: slot.clone(),
+                    device,
+                }),
+                None,
+            ));
+        }
+        actions.push((
+            PrivilegedAction::Common(CommonAction::CommitBackup { slot }),
+            None,
+        ));
+        for (idx, inf) in unique.into_iter().enumerate() {
+            actions.push((
+                PrivilegedAction::Windows(WindowsAction::DeleteDriverPackage {
+                    published_name: inf,
+                }),
+                u32::try_from(idx).ok(),
+            ));
+        }
+        self.build_plan(report, id, actions.into_iter())
     }
 
     /// Rollback para um backup **verificado**. Antes de restaurar, faz backup do estado atual
@@ -1002,5 +1084,84 @@ mod tests {
         let ts: Timestamp = "2026-11-27T15:30:12Z".parse().unwrap();
         let slot = slot_name(ts, PlanId(Uuid::nil())).unwrap();
         assert_eq!(slot.as_str(), "20261127T153012Z-00000000");
+    }
+
+    #[tokio::test]
+    async fn firmware_update_is_blocked_on_battery_unless_explicitly_allowed() {
+        let (engine, _, _) = engine_with_dry_run().await;
+        let ctx = OpContext::detached();
+        let mut report = engine.scan(&ScanOptions::default(), &ctx).await.unwrap();
+        report.capabilities.power = Some(crate::model::PowerStatus {
+            on_ac: false,
+            battery_percent: Some(42),
+        });
+        let search = engine.find_updates(&report, &[], &ctx).await;
+        let fw: Vec<_> = search
+            .candidates
+            .into_iter()
+            .filter(|c| c.kind == UpdateKind::Firmware)
+            .collect();
+        assert!(!fw.is_empty());
+        let err = engine.plan_update(&report, &fw).unwrap_err();
+        assert!(err.to_string().contains("bateria"), "{err}");
+
+        let permissive = Engine::new(
+            Arc::new(laptop_backend(
+                Arc::new(DryRunRunner::new(Arc::new(laptop_runner()))),
+                FixedToolLocator::all(),
+            )),
+            EngineConfig {
+                allow_firmware_on_battery: true,
+                ..EngineConfig::default()
+            },
+        );
+        assert!(permissive.plan_update(&report, &fw).is_ok());
+    }
+
+    #[test]
+    fn windows_cleanup_plan_always_backs_up_before_deleting_driver_packages() {
+        use crate::paths::SystemPaths;
+        use crate::platform::BackendEnv;
+        use crate::platform::windows::WindowsBackend;
+
+        let backend = WindowsBackend::new(BackendEnv {
+            runner: Arc::new(crate::testing::FakeRunner::new()),
+            locator: Arc::new(FixedToolLocator::all()),
+            system_paths: SystemPaths::windows(r"C:\ProgramData"),
+            windows_update: Default::default(),
+            sources: Default::default(),
+        });
+        let engine = Engine::new(Arc::new(backend), EngineConfig::default());
+        let report = crate::platform::windows::tests::empty_report();
+        let pkgs = vec![
+            OemInf::from_str("oem12.inf").unwrap(),
+            OemInf::from_str("OEM12.INF").unwrap(),
+            OemInf::from_str("oem20.inf").unwrap(),
+        ];
+        let plan = engine.plan_cleanup(&report, &pkgs).unwrap();
+        let commit_pos = plan
+            .actions
+            .iter()
+            .position(|a| {
+                matches!(
+                    a.action,
+                    PrivilegedAction::Common(CommonAction::CommitBackup { .. })
+                )
+            })
+            .unwrap();
+        let delete_positions: Vec<usize> = plan
+            .actions
+            .iter()
+            .enumerate()
+            .filter_map(|(i, a)| {
+                matches!(
+                    a.action,
+                    PrivilegedAction::Windows(WindowsAction::DeleteDriverPackage { .. })
+                )
+                .then_some(i)
+            })
+            .collect();
+        assert_eq!(delete_positions.len(), 2, "duplicados removidos");
+        assert!(delete_positions.iter().all(|&pos| pos > commit_pos));
     }
 }

@@ -27,3 +27,25 @@ $script:Data.windowsUpdateManaged = Invoke-Section 'WindowsUpdatePolicy' {
     $au = Get-ItemProperty -Path 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\WindowsUpdate\AU' -ErrorAction SilentlyContinue
     [bool]($au -and $au.UseWUServer -eq 1)
 }
+$script:Data.hardwareVendor = Invoke-Section 'Win32_ComputerSystem' {
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+    if ($cs) { ConvertTo-Text $cs.Manufacturer } else { $null }
+}
+$script:Data.power = Invoke-Section 'Win32_Battery' {
+    $bats = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue)
+    if ($bats.Count -eq 0) { return $null }
+    $onAc = $false
+    $pct = $null
+    foreach ($b in $bats) {
+        # BatteryStatus: 2 = AC conectado, 6/7/8/9 = carregando na tomada.
+        if ($b.BatteryStatus -in 2, 6, 7, 8, 9) { $onAc = $true }
+        if ($null -ne $b.EstimatedChargeRemaining) {
+            $v = [int]$b.EstimatedChargeRemaining
+            if ($v -ge 0 -and $v -le 100) { $pct = $v }
+        }
+    }
+    [ordered]@{
+        onAc           = $onAc
+        batteryPercent = $pct
+    }
+}

@@ -32,11 +32,14 @@
 
 pub mod audit;
 pub mod backup;
+pub mod config;
+pub mod diff;
 pub mod driver_lookup;
 pub mod engine;
 pub mod error;
 pub mod exec;
 pub mod fsutil;
+pub mod history;
 pub mod inf;
 pub mod integrity;
 pub mod logging;
@@ -45,6 +48,7 @@ pub mod paths;
 pub mod plan;
 pub mod platform;
 pub mod progress;
+pub mod schedule;
 pub mod validate;
 pub mod worker;
 

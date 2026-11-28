@@ -89,6 +89,7 @@ impl SystemToolLocator {
             Tool::PnpUtil => Some(r"System32\pnputil.exe"),
             Tool::Icacls => Some(r"System32\icacls.exe"),
             Tool::Expand => Some(r"System32\expand.exe"),
+            Tool::Schtasks => Some(r"System32\schtasks.exe"),
             _ => None,
         };
         match windows_relative {

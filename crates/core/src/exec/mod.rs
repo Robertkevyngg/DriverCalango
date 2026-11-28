@@ -84,14 +84,19 @@ pub enum Tool {
     /// `brew` (Homebrew no Linux, em `/home/linuxbrew` ou `~/.linuxbrew`): **só roda sem
     /// elevação** (o próprio Homebrew recusa rodar como root).
     Brew,
+    /// `%SystemRoot%\System32\schtasks.exe` — agendamento nativo do usuário no Windows.
+    Schtasks,
+    /// `systemctl` (Linux): timers `systemd --user` para verificação periódica.
+    Systemctl,
 }
 
 impl Tool {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 28] = [
         Self::WindowsPowerShell,
         Self::PnpUtil,
         Self::Icacls,
         Self::Expand,
+        Self::Schtasks,
         Self::Lspci,
         Self::Lsusb,
         Self::Modinfo,
@@ -111,6 +116,7 @@ impl Tool {
         Self::Flatpak,
         Self::Brew,
         Self::NotifySend,
+        Self::Systemctl,
         Self::Winget,
         Self::Choco,
         Self::Scoop,
@@ -123,6 +129,7 @@ impl Tool {
             Self::PnpUtil => "pnputil.exe",
             Self::Icacls => "icacls.exe",
             Self::Expand => "expand.exe",
+            Self::Schtasks => "schtasks.exe",
             Self::Lspci => "lspci",
             Self::Lsusb => "lsusb",
             Self::Modinfo => "modinfo",
@@ -142,6 +149,7 @@ impl Tool {
             Self::Flatpak => "flatpak",
             Self::Brew => "brew",
             Self::NotifySend => "notify-send",
+            Self::Systemctl => "systemctl",
             Self::Winget => "winget.exe",
             Self::Choco => "choco.exe",
             Self::Scoop => "scoop.cmd",
@@ -154,6 +162,7 @@ impl Tool {
             | Self::PnpUtil
             | Self::Icacls
             | Self::Expand
+            | Self::Schtasks
             | Self::Winget
             | Self::Choco
             | Self::Scoop => Platform::Windows,

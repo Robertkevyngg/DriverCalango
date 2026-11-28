@@ -14,7 +14,9 @@ use crate::model::{
     SourceLocator, UpdateCandidate, UpdateKind, UpdateTarget,
 };
 use crate::plan::{LinuxAction, PackageSpec, PrivilegedAction};
-use crate::platform::{Availability, PlannedInstall, SourceOutcome, TrustModel, UpdateSource};
+use crate::platform::{
+    Availability, PlannedInstall, SourceOutcome, TrustModel, UpdateSource, warning,
+};
 use crate::progress::OpContext;
 use crate::validate::{PackageName, UbuntuDriverName};
 
@@ -149,7 +151,7 @@ impl UpdateSource for UbuntuDriversSource {
                 .iter()
                 .any(|p| p.name == package)
         };
-        let candidates = parse(&output.stdout_text())
+        let candidates: Vec<UpdateCandidate> = parse(&output.stdout_text())
             .into_iter()
             .filter_map(|device| {
                 let recommended = device
@@ -184,9 +186,17 @@ impl UpdateSource for UbuntuDriversSource {
                 })
             })
             .collect();
+        let mut warnings = Vec::new();
+        if report.capabilities.secure_boot == Some(true) && !candidates.is_empty() {
+            warnings.push(warning(
+                "Secure Boot",
+                "UEFI Secure Boot ativo: instalar driver proprietário/DKMS requer chave MOK \
+                 registrada (siga a tela azul do MOK ao reiniciar)",
+            ));
+        }
         Ok(SourceOutcome {
             candidates,
-            warnings: Vec::new(),
+            warnings,
         })
     }
 
