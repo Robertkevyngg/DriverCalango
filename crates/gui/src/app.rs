@@ -75,6 +75,8 @@ pub struct App {
     busy: Option<(String, CancellationToken)>,
     /// Progresso de ações concluídas / total no plano em execução.
     progress_steps: Option<(usize, usize)>,
+    /// Progresso de download da autoatualização (`baixado`, `total`).
+    self_update_progress: Option<(u64, u64)>,
     report: Option<ScanReport>,
     search: Option<UpdateSearch>,
     selected: BTreeSet<String>,
@@ -95,52 +97,58 @@ pub struct App {
     release: Option<calango_updater::Release>,
 }
 
-fn source_name(kind: SourceKind) -> &'static str {
+fn source_name(kind: SourceKind, lang: ResolvedLang) -> &'static str {
     match kind {
         SourceKind::WindowsUpdate => "Windows Update",
-        SourceKind::LocalInfRepository => "pasta local",
+        SourceKind::LocalInfRepository => tr(lang, "pasta local", "local folder"),
         SourceKind::Fwupd => "fwupd/LVFS",
-        SourceKind::DistroPackages => "pacotes da distro",
+        SourceKind::DistroPackages => tr(lang, "pacotes da distro", "distro packages"),
         SourceKind::UbuntuDrivers => "ubuntu-drivers",
-        SourceKind::SystemPackages => "pacotes do sistema",
+        SourceKind::SystemPackages => tr(lang, "pacotes do sistema", "system packages"),
         SourceKind::Snap => "Snap",
         SourceKind::Flatpak => "Flatpak",
         SourceKind::Brew => "Homebrew",
         SourceKind::Winget => "winget",
         SourceKind::Chocolatey => "Chocolatey",
         SourceKind::Scoop => "Scoop",
-        SourceKind::VendorTools => "fabricante",
-        _ => "outra",
+        SourceKind::VendorTools => tr(lang, "fabricante", "vendor"),
+        _ => tr(lang, "outra", "other"),
     }
 }
 
-fn class_name(class: &DeviceClass) -> String {
+fn class_name(class: &DeviceClass, lang: ResolvedLang) -> String {
     match class {
-        DeviceClass::Display => "Vídeo".into(),
-        DeviceClass::Network => "Rede".into(),
+        DeviceClass::Display => tr(lang, "Vídeo", "Display").into(),
+        DeviceClass::Network => tr(lang, "Rede", "Network").into(),
         DeviceClass::Wireless => "Wi-Fi".into(),
         DeviceClass::Bluetooth => "Bluetooth".into(),
-        DeviceClass::Audio => "Áudio".into(),
-        DeviceClass::Storage => "Armazenamento".into(),
+        DeviceClass::Audio => tr(lang, "Áudio", "Audio").into(),
+        DeviceClass::Storage => tr(lang, "Armazenamento", "Storage").into(),
         DeviceClass::UsbController => "USB".into(),
-        DeviceClass::Input => "Entrada".into(),
-        DeviceClass::Camera => "Câmera".into(),
-        DeviceClass::Printer => "Impressora".into(),
+        DeviceClass::Input => tr(lang, "Entrada", "Input").into(),
+        DeviceClass::Camera => tr(lang, "Câmera", "Camera").into(),
+        DeviceClass::Printer => tr(lang, "Impressora", "Printer").into(),
         DeviceClass::Firmware => "Firmware".into(),
-        DeviceClass::System => "Sistema".into(),
+        DeviceClass::System => tr(lang, "Sistema", "System").into(),
         DeviceClass::Other(other) => other.clone(),
-        _ => "Outro".into(),
+        _ => tr(lang, "Outro", "Other").into(),
     }
 }
 
-fn status_badge(ui: &mut Ui, status: &DeviceStatus, optional: bool, vice: bool) {
+fn status_badge(
+    ui: &mut Ui,
+    status: &DeviceStatus,
+    optional: bool,
+    vice: bool,
+    lang: ResolvedLang,
+) {
     let (label, color) = match status {
         DeviceStatus::Ok => ("OK", theme::PALM_MINT),
-        DeviceStatus::NoDriver if optional => ("AUXILIAR", theme::VICE_CYAN),
-        DeviceStatus::NoDriver => ("SEM DRIVER", theme::SUNSET_GOLD),
-        DeviceStatus::Disabled => ("desativado", theme::TEXT_DIM),
+        DeviceStatus::NoDriver if optional => (tr(lang, "AUXILIAR", "HELPER"), theme::VICE_CYAN),
+        DeviceStatus::NoDriver => (tr(lang, "SEM DRIVER", "NO DRIVER"), theme::SUNSET_GOLD),
+        DeviceStatus::Disabled => (tr(lang, "desativado", "disabled"), theme::TEXT_DIM),
         DeviceStatus::Error { code } => {
-            let text = format!("ERRO {code}");
+            let text = format!("{} {code}", tr(lang, "ERRO", "ERROR"));
             theme::pill(
                 ui,
                 &text,
@@ -165,11 +173,11 @@ fn status_badge(ui: &mut Ui, status: &DeviceStatus, optional: bool, vice: bool) 
     }
 }
 
-fn risk_badge(ui: &mut Ui, risk: RiskLevel, vice: bool) {
+fn risk_badge(ui: &mut Ui, risk: RiskLevel, vice: bool, lang: ResolvedLang) {
     let (label, color) = match risk {
-        RiskLevel::Low => ("baixo", theme::PALM_MINT),
-        RiskLevel::Medium => ("médio", theme::SUNSET_GOLD),
-        RiskLevel::High => ("ALTO", theme::HEAT_RED),
+        RiskLevel::Low => (tr(lang, "baixo", "low"), theme::PALM_MINT),
+        RiskLevel::Medium => (tr(lang, "médio", "medium"), theme::SUNSET_GOLD),
+        RiskLevel::High => (tr(lang, "ALTO", "HIGH"), theme::HEAT_RED),
     };
     if vice {
         theme::pill(
@@ -184,39 +192,41 @@ fn risk_badge(ui: &mut Ui, risk: RiskLevel, vice: bool) {
     }
 }
 
-fn reboot_badge(ui: &mut Ui, reboot: RebootRequirement, vice: bool) {
+fn reboot_badge(ui: &mut Ui, reboot: RebootRequirement, vice: bool, lang: ResolvedLang) {
     match reboot {
         RebootRequirement::No => {
-            ui.label(RichText::new("não").color(if vice {
+            ui.label(RichText::new(tr(lang, "não", "no")).color(if vice {
                 theme::TEXT_DIM
             } else {
                 Color32::GRAY
             }));
         }
         RebootRequirement::Possible => {
+            let label = tr(lang, "talvez", "maybe");
             if vice {
                 theme::pill(
                     ui,
-                    "talvez",
+                    label,
                     theme::SUNSET_GOLD,
                     theme::SUNSET_GOLD.gamma_multiply(0.15),
                     theme::SUNSET_GOLD.gamma_multiply(0.55),
                 );
             } else {
-                ui.label("talvez");
+                ui.label(label);
             }
         }
         RebootRequirement::Required => {
+            let label = tr(lang, "sim", "yes");
             if vice {
                 theme::pill(
                     ui,
-                    "sim",
+                    label,
                     theme::SUNSET_CORAL,
                     theme::SUNSET_CORAL.gamma_multiply(0.18),
                     theme::SUNSET_CORAL.gamma_multiply(0.75),
                 );
             } else {
-                ui.label(RichText::new("sim").color(theme::SUNSET_CORAL));
+                ui.label(RichText::new(label).color(theme::SUNSET_CORAL));
             }
         }
     }
@@ -309,6 +319,7 @@ impl App {
             tab: Tab::Overview,
             busy: None,
             progress_steps: None,
+            self_update_progress: None,
             report: None,
             search: None,
             selected: BTreeSet::new(),
@@ -374,6 +385,7 @@ impl App {
                 | Msg::Backups(_)
                 | Msg::Verified(_)
                 | Msg::SelfUpdate(_)
+                | Msg::SelfUpdateProgress(_, _)
                 | Msg::SelfUpdateInstalled(_)
                 | Msg::Info(_)
                 | Msg::FolderPicked(_)
@@ -447,7 +459,14 @@ impl App {
                 self.start("Atualizando o inventário…", tasks::scan);
             }
             Msg::Backups(Ok(list)) => self.backups = list,
-            Msg::Verified(result) | Msg::SelfUpdateInstalled(result) | Msg::Info(result) => {
+            Msg::SelfUpdateProgress(done, total) => {
+                self.self_update_progress = Some((done, total));
+            }
+            Msg::SelfUpdateInstalled(result) => {
+                self.self_update_progress = None;
+                self.notice = Some((result.is_ok(), result.unwrap_or_else(|e| e)));
+            }
+            Msg::Verified(result) | Msg::Info(result) => {
                 self.notice = Some((result.is_ok(), result.unwrap_or_else(|e| e)));
             }
             Msg::FolderPicked(Some(path)) => {
@@ -588,14 +607,47 @@ impl App {
                             .clicked()
                             {
                                 self.release = None;
+                                self.self_update_progress = Some((0, 0));
                                 self.log
                                     .push("— Instalando a versão nova do DriverCalango…".into());
-                                self.tasks
-                                    .spawn_blocking(move || tasks::install_self_update(release));
+                                self.tasks.spawn_blocking_with_tx(move |tx, egui| {
+                                    tasks::install_self_update(release, tx, egui)
+                                });
                             }
                         });
                     });
                 });
+        }
+
+        if let Some((done, total)) = self.self_update_progress {
+            ui.add_space(6.0);
+            let (frac, label) = if total > 0 {
+                let pct = ((done as f64 / total as f64) * 100.0).round() as u32;
+                (
+                    done as f32 / total as f32,
+                    format!(
+                        "{} {} / {} ({pct}%)",
+                        tr(
+                            lang,
+                            "Baixando DriverCalango:",
+                            "Downloading DriverCalango:"
+                        ),
+                        size_text(done),
+                        size_text(total)
+                    ),
+                )
+            } else {
+                (
+                    0.15,
+                    tr(
+                        lang,
+                        "Verificando assinatura minisign e preparando atualização…",
+                        "Verifying minisign signature and preparing update…",
+                    )
+                    .to_owned(),
+                )
+            };
+            theme::progress_bar(ui, frac, &label, vice);
         }
 
         if let Some((ok, text)) = self.notice.clone() {
@@ -651,7 +703,7 @@ impl App {
         for d in devices {
             match d.status {
                 DeviceStatus::NoDriver => {
-                    if driver_lookup::lookup(platform, d).likely_optional {
+                    if driver_lookup::is_likely_optional(platform, d) {
                         optional_helpers += 1;
                     } else {
                         without_driver += 1;
@@ -1033,7 +1085,7 @@ impl App {
                 .iter()
                 .filter_map(|d| {
                     let optional = d.status == DeviceStatus::NoDriver
-                        && driver_lookup::lookup(platform, d).likely_optional;
+                        && driver_lookup::is_likely_optional(platform, d);
                     if only_problems {
                         if matches!(
                             d.status,
@@ -1047,7 +1099,9 @@ impl App {
                     }
                     if !needle.is_empty() {
                         let matches = d.name.to_ascii_lowercase().contains(&needle)
-                            || class_name(&d.class).to_ascii_lowercase().contains(&needle)
+                            || class_name(&d.class, lang)
+                                .to_ascii_lowercase()
+                                .contains(&needle)
                             || d.driver
                                 .as_ref()
                                 .is_some_and(|drv| drv.name.to_ascii_lowercase().contains(&needle));
@@ -1103,13 +1157,15 @@ impl App {
                                     );
                                 body.row(28.0, |mut row| {
                                     row.col(|ui| {
-                                        ui.label(RichText::new(class_name(&device.class)).color(
-                                            if vice {
-                                                theme::TEXT_MUTED
-                                            } else {
-                                                Color32::LIGHT_GRAY
-                                            },
-                                        ));
+                                        ui.label(
+                                            RichText::new(class_name(&device.class, lang)).color(
+                                                if vice {
+                                                    theme::TEXT_MUTED
+                                                } else {
+                                                    Color32::LIGHT_GRAY
+                                                },
+                                            ),
+                                        );
                                     });
                                     row.col(|ui| {
                                         ui.label(&device.name).on_hover_text(&device.id.0);
@@ -1146,7 +1202,7 @@ impl App {
                                         );
                                     });
                                     row.col(|ui| {
-                                        status_badge(ui, &device.status, optional, vice);
+                                        status_badge(ui, &device.status, optional, vice, lang);
                                     });
                                     row.col(|ui| {
                                         let btn_text = if needs_attention {
@@ -1260,7 +1316,7 @@ impl App {
                                 }
                             });
                             row.col(|ui| {
-                                let name = source_name(candidate.locator.kind());
+                                let name = source_name(candidate.locator.kind(), lang);
                                 if vice {
                                     theme::pill(
                                         ui,
@@ -1281,10 +1337,10 @@ impl App {
                                 ));
                             });
                             row.col(|ui| {
-                                risk_badge(ui, candidate.risk, vice);
+                                risk_badge(ui, candidate.risk, vice, lang);
                             });
                             row.col(|ui| {
-                                reboot_badge(ui, candidate.reboot, vice);
+                                reboot_badge(ui, candidate.reboot, vice, lang);
                             });
                             row.col(|ui| {
                                 ui.horizontal(|ui| {
@@ -1393,23 +1449,32 @@ impl App {
                     for source in &search.sources {
                         let (text, color) = match (&source.error, &source.availability) {
                             (Some(_), _) => (
-                                format!("{}: erro", source_name(source.kind)),
+                                format!(
+                                    "{}: {}",
+                                    source_name(source.kind, lang),
+                                    tr(lang, "erro", "error")
+                                ),
                                 theme::HEAT_RED,
                             ),
                             (None, Availability::Unavailable { .. }) => (
-                                format!("{}: indisponível", source_name(source.kind)),
+                                format!(
+                                    "{}: {}",
+                                    source_name(source.kind, lang),
+                                    tr(lang, "indisponível", "unavailable")
+                                ),
                                 theme::TEXT_DIM,
                             ),
                             (None, Availability::Degraded { .. }) => (
                                 format!(
-                                    "{}: {} (limitado)",
-                                    source_name(source.kind),
-                                    source.found
+                                    "{}: {} ({})",
+                                    source_name(source.kind, lang),
+                                    source.found,
+                                    tr(lang, "limitado", "limited")
                                 ),
                                 theme::SUNSET_GOLD,
                             ),
                             (None, Availability::Ready) => (
-                                format!("{}: {}", source_name(source.kind), source.found),
+                                format!("{}: {}", source_name(source.kind, lang), source.found),
                                 if source.found > 0 {
                                     theme::VICE_PINK
                                 } else {
@@ -1465,7 +1530,7 @@ impl App {
                                     format!("{} encontrada(s)", source.found)
                                 }
                             };
-                            ui.label(format!("{}: {state}", source_name(source.kind)));
+                            ui.label(format!("{}: {state}", source_name(source.kind, lang)));
                         }
                     },
                 );
@@ -1488,7 +1553,7 @@ impl App {
             .flat_map(|s| {
                 s.warnings
                     .iter()
-                    .map(move |w| format!("[{}] {}", source_name(s.kind), w.message))
+                    .map(move |w| format!("[{}] {}", source_name(s.kind, lang), w.message))
             })
             .collect();
         if !source_warnings.is_empty() {
@@ -1567,7 +1632,7 @@ impl App {
             needle.is_empty()
                 || c.title.to_ascii_lowercase().contains(&needle)
                 || c.id.to_ascii_lowercase().contains(&needle)
-                || source_name(c.locator.kind())
+                || source_name(c.locator.kind(), lang)
                     .to_ascii_lowercase()
                     .contains(&needle)
         };
@@ -1615,7 +1680,7 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 ui.monospace(&c.id);
                                 ui.label("·");
-                                ui.label(source_name(c.locator.kind()));
+                                ui.label(source_name(c.locator.kind(), lang));
                                 ui.label("·");
                                 ui.monospace(format!(
                                     "{} → {}",
@@ -1827,6 +1892,7 @@ impl App {
 
     fn backups_tab(&mut self, ui: &mut Ui) {
         let vice = self.is_vice();
+        let lang = self.lang();
         let old_backups: Vec<BackupId> =
             self.backups.iter().skip(1).map(|b| b.id.clone()).collect();
         let mut delete_old_clicked = false;
@@ -1834,24 +1900,38 @@ impl App {
             .inner_margin(Margin::symmetric(14, 10))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    if theme::gradient_button(ui, "Fazer backup agora…", self.busy.is_none(), vice)
-                        .clicked()
+                    if theme::gradient_button(
+                        ui,
+                        tr(lang, "Fazer backup agora…", "Back up now…"),
+                        self.busy.is_none(),
+                        vice,
+                    )
+                    .clicked()
                     {
-                        self.start("Montando o plano de backup…", tasks::plan_backup);
+                        self.start(
+                            tr(lang, "Montando o plano de backup…", "Building backup plan…"),
+                            tasks::plan_backup,
+                        );
                     }
-                    if theme::cyan_button(ui, "Recarregar", vice).clicked() {
+                    if theme::cyan_button(ui, tr(lang, "Recarregar", "Reload"), vice).clicked() {
                         self.tasks.spawn_blocking(tasks::list_backups);
                     }
                     let can_prune = !old_backups.is_empty() && self.busy.is_none();
                     let prune_label = if old_backups.is_empty() {
-                        "Apagar antigos".to_owned()
+                        tr(lang, "Apagar antigos", "Delete old").to_owned()
                     } else {
-                        format!("Apagar antigos ({})…", old_backups.len())
+                        format!(
+                            "{} ({})…",
+                            tr(lang, "Apagar antigos", "Delete old"),
+                            old_backups.len()
+                        )
                     };
                     if theme::danger_button(ui, &prune_label, can_prune, vice)
-                        .on_hover_text(
+                        .on_hover_text(tr(
+                            lang,
                             "Apaga todos os backups antigos mantendo o mais recente (abre a revisão antes)",
-                        )
+                            "Deletes all old backups while keeping the latest one (opens review first)",
+                        ))
                         .clicked()
                     {
                         delete_old_clicked = true;
@@ -1859,7 +1939,8 @@ impl App {
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new(format!(
-                            "Pasta protegida: {}",
+                            "{}: {}",
+                            tr(lang, "Pasta protegida", "Protected folder"),
                             SystemPaths::native().backups
                         ))
                         .small()
@@ -1873,7 +1954,11 @@ impl App {
             });
         if delete_old_clicked {
             self.start(
-                "Montando o plano de remoção de backups antigos…",
+                tr(
+                    lang,
+                    "Montando o plano de remoção de backups antigos…",
+                    "Building old backups deletion plan…",
+                ),
                 move |services, ctx| tasks::plan_delete_backups(services, old_backups, ctx),
             );
         }
@@ -1882,9 +1967,11 @@ impl App {
         if self.backups.is_empty() {
             theme::card_frame(vice).show(ui, |ui| {
                 ui.label(
-                    RichText::new(
+                    RichText::new(tr(
+                        lang,
                         "Nenhum backup ainda. Toda atualização faz um backup antes, automaticamente.",
-                    )
+                        "No backups yet. Every update creates a backup first automatically.",
+                    ))
                     .color(if vice {
                         theme::TEXT_MUTED
                     } else {
@@ -1916,11 +2003,11 @@ impl App {
                     .header(24.0, |mut header| {
                         for title in [
                             "ID",
-                            "Criado em (UTC)",
-                            "Itens",
-                            "Tamanho",
-                            "Ponto de restauração",
-                            "Ações",
+                            tr(lang, "Criado em (UTC)", "Created (UTC)"),
+                            tr(lang, "Itens", "Items"),
+                            tr(lang, "Tamanho", "Size"),
+                            tr(lang, "Ponto de restauração", "Restore point"),
+                            tr(lang, "Ações", "Actions"),
                         ] {
                             header.col(|ui| {
                                 ui.label(RichText::new(title).strong().color(if vice {
@@ -1940,7 +2027,7 @@ impl App {
                                         if index == 0 && vice {
                                             theme::pill(
                                                 ui,
-                                                "NOVO",
+                                                tr(lang, "NOVO", "LATEST"),
                                                 theme::PALM_MINT,
                                                 theme::PALM_MINT.gamma_multiply(0.16),
                                                 theme::PALM_MINT.gamma_multiply(0.65),
@@ -1964,13 +2051,21 @@ impl App {
                                 });
                                 row.col(|ui| {
                                     ui.horizontal(|ui| {
-                                        if ui.small_button("Verificar").clicked() {
+                                        if ui
+                                            .small_button(tr(lang, "Verificar", "Verify"))
+                                            .clicked()
+                                        {
                                             action = Some(RowAction::Verify(backup.id.clone()));
                                         }
                                         if ui
                                             .add_enabled(
                                                 can_mutate,
-                                                egui::Button::new("Restaurar…").small(),
+                                                egui::Button::new(tr(
+                                                    lang,
+                                                    "Restaurar…",
+                                                    "Restore…",
+                                                ))
+                                                .small(),
                                             )
                                             .clicked()
                                         {
@@ -1980,11 +2075,16 @@ impl App {
                                             .add_enabled(
                                                 can_mutate,
                                                 egui::Button::new(
-                                                    RichText::new("Apagar…").color(theme::HEAT_RED),
+                                                    RichText::new(tr(lang, "Apagar…", "Delete…"))
+                                                        .color(theme::HEAT_RED),
                                                 )
                                                 .small(),
                                             )
-                                            .on_hover_text("Apagar permanentemente este backup")
+                                            .on_hover_text(tr(
+                                                lang,
+                                                "Apagar permanentemente este backup",
+                                                "Permanently delete this backup",
+                                            ))
                                             .clicked()
                                         {
                                             action = Some(RowAction::Delete(backup.id.clone()));
@@ -2258,19 +2358,35 @@ impl App {
                     );
                     ui.checkbox(
                         &mut self.settings.vendor_tools,
-                        "Oferecer a ferramenta oficial de drivers do fabricante da GPU (NVIDIA/Intel, via winget)",
+                        tr(
+                            lang,
+                            "Oferecer a ferramenta oficial de drivers do fabricante da GPU (NVIDIA/Intel, via winget)",
+                            "Offer official GPU vendor driver tools (NVIDIA/Intel, via winget)",
+                        ),
                     );
                     ui.checkbox(
                         &mut self.settings.windows_update_direct,
-                        "Consultar o Windows Update da Microsoft mesmo com WSUS/política da empresa",
+                        tr(
+                            lang,
+                            "Consultar o Windows Update da Microsoft mesmo com WSUS/política da empresa",
+                            "Query Microsoft Windows Update directly even with WSUS/group policy",
+                        ),
                     );
                     ui.checkbox(
                         &mut self.settings.allow_without_restore_point,
-                        "Seguir sem ponto de restauração novo (o Windows cria no máximo 1 a cada 24 h)",
+                        tr(
+                            lang,
+                            "Seguir sem ponto de restauração novo (o Windows cria no máximo 1 a cada 24 h)",
+                            "Continue without a new restore point (Windows limits to 1 per 24 h)",
+                        ),
                     );
                     ui.checkbox(
                         &mut self.settings.winget_include_unknown,
-                        "Incluir aplicativos cuja versão instalada o winget não identifica (--include-unknown)",
+                        tr(
+                            lang,
+                            "Incluir aplicativos cuja versão instalada o winget não identifica (--include-unknown)",
+                            "Include apps with unknown installed version in winget (--include-unknown)",
+                        ),
                     );
                 });
             }
@@ -2462,14 +2578,21 @@ impl App {
             ui.add_space(6.0);
             ui.horizontal(|ui| {
                 let confirm_clicked = if is_delete {
-                    theme::danger_button(ui, "Apagar permanentemente", true, vice).clicked()
+                    theme::danger_button(
+                        ui,
+                        tr(lang, "Apagar permanentemente", "Delete permanently"),
+                        true,
+                        vice,
+                    )
+                    .clicked()
                 } else {
-                    theme::gradient_button(ui, "Aplicar agora", true, vice).clicked()
+                    theme::gradient_button(ui, tr(lang, "Aplicar agora", "Apply now"), true, vice)
+                        .clicked()
                 };
                 if confirm_clicked {
                     decision = Some(true);
                 }
-                if ui.button("Cancelar").clicked() {
+                if ui.button(tr(lang, "Cancelar", "Cancel")).clicked() {
                     decision = Some(false);
                 }
             });
@@ -2514,6 +2637,7 @@ impl App {
     /// Modal de busca oficial de driver para um dispositivo (links oficiais por Hardware ID).
     fn driver_lookup_modal(&mut self, ctx: &egui::Context) {
         let vice = self.is_vice();
+        let lang = self.lang();
         let Some(item) = self.lookup_modal.clone() else {
             return;
         };
@@ -2601,13 +2725,15 @@ impl App {
                                             .color(theme::TEXT_DIM),
                                     );
                                 }
-                                if ui.small_button("Copiar ID").clicked() {
+                                if ui.small_button(tr(lang, "Copiar ID", "Copy ID")).clicked() {
                                     ui.ctx().copy_text(hw_id.clone());
                                     self.lookup_copied = true;
                                 }
                                 if self.lookup_copied {
                                     ui.label(
-                                        RichText::new("Copiado ✓").small().color(theme::PALM_MINT),
+                                        RichText::new(tr(lang, "Copiado ✓", "Copied ✓"))
+                                            .small()
+                                            .color(theme::PALM_MINT),
                                     );
                                 }
                             });
@@ -2682,7 +2808,12 @@ impl App {
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                if theme::cyan_button(ui, "Abrir ↗", vice).clicked()
+                                                if theme::cyan_button(
+                                                    ui,
+                                                    tr(lang, "Abrir ↗", "Open ↗"),
+                                                    vice,
+                                                )
+                                                .clicked()
                                                 {
                                                     ui.ctx().open_url(egui::OpenUrl::new_tab(
                                                         &link.url,
@@ -2701,7 +2832,11 @@ impl App {
                 ui.horizontal(|ui| {
                     if theme::gradient_button(
                         ui,
-                        "Buscar nos canais oficiais",
+                        tr(
+                            lang,
+                            "Buscar nos canais oficiais",
+                            "Check official channels",
+                        ),
                         self.busy.is_none(),
                         vice,
                     )
@@ -2710,7 +2845,7 @@ impl App {
                         run_official_search = true;
                         close = true;
                     }
-                    if ui.button("Fechar").clicked() {
+                    if ui.button(tr(lang, "Fechar", "Close")).clicked() {
                         close = true;
                     }
                 });
@@ -2721,7 +2856,11 @@ impl App {
         }
         if run_official_search {
             self.start(
-                "Buscando atualizações nas fontes oficiais…",
+                tr(
+                    lang,
+                    "Buscando atualizações nas fontes oficiais…",
+                    "Checking official update sources…",
+                ),
                 tasks::find_updates,
             );
         }
@@ -2738,9 +2877,7 @@ impl App {
                     .iter()
                     .filter(|d| match d.status {
                         DeviceStatus::Error { .. } => true,
-                        DeviceStatus::NoDriver => {
-                            !driver_lookup::lookup(platform, d).likely_optional
-                        }
+                        DeviceStatus::NoDriver => !driver_lookup::is_likely_optional(platform, d),
                         _ => false,
                     })
                     .count();

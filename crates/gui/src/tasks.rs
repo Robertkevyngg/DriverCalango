@@ -55,6 +55,7 @@ pub enum Msg {
     Backups(Result<Vec<BackupSummary>, String>),
     Verified(Result<String, String>),
     SelfUpdate(Result<Option<calango_updater::Release>, String>),
+    SelfUpdateProgress(u64, u64),
     SelfUpdateInstalled(Result<String, String>),
     Info(Result<String, String>),
     FolderPicked(Option<String>),
@@ -108,6 +109,19 @@ impl Tasks {
         let (tx, egui) = (self.tx.clone(), self.egui.clone());
         self.runtime.spawn(async move {
             let msg = task.await;
+            let _ = tx.send(msg);
+            egui.request_repaint();
+        });
+    }
+
+    /// Tarefa bloqueante com acesso ao canal de mensagens (para progresso incremental).
+    pub fn spawn_blocking_with_tx<F>(&self, task: F)
+    where
+        F: FnOnce(Sender<Msg>, eframe::egui::Context) -> Msg + Send + 'static,
+    {
+        let (tx, egui) = (self.tx.clone(), self.egui.clone());
+        self.runtime.spawn_blocking(move || {
+            let msg = task(tx.clone(), egui.clone());
             let _ = tx.send(msg);
             egui.request_repaint();
         });
@@ -556,7 +570,18 @@ pub fn install_linux_desktop_shortcut() -> Msg {
             include_str!("../../../packaging/linux/drivercalango.svg"),
         )?;
         let desktop_path = apps_dir.join("drivercalango.desktop");
-        let exec_escaped = exe.to_string_lossy().replace('"', "\\\"");
+        // Spec Freedesktop Desktop Entry: dentro de aspas, escapar `\`, `"`, `` ` ``, `$` e `%`.
+        let mut exec_escaped = String::new();
+        for ch in exe.to_string_lossy().chars() {
+            match ch {
+                '\\' | '"' | '`' | '$' => {
+                    exec_escaped.push('\\');
+                    exec_escaped.push(ch);
+                }
+                '%' => exec_escaped.push_str("%%"),
+                _ => exec_escaped.push(ch),
+            }
+        }
         let desktop = format!(
             "[Desktop Entry]\n\
 Type=Application\n\
@@ -613,10 +638,19 @@ pub fn check_self_update() -> Msg {
     )
 }
 
-pub fn install_self_update(release: calango_updater::Release) -> Msg {
+pub fn install_self_update(
+    release: calango_updater::Release,
+    tx: Sender<Msg>,
+    egui: eframe::egui::Context,
+) -> Msg {
     Msg::SelfUpdateInstalled(
         calango_updater::Updater::new(env!("CARGO_PKG_VERSION"))
-            .and_then(|u| u.install(&release, &|_, _| {}))
+            .and_then(|u| {
+                u.install(&release, &|done, total| {
+                    let _ = tx.send(Msg::SelfUpdateProgress(done, total));
+                    egui.request_repaint();
+                })
+            })
             .map(|installed| installed.message())
             .map_err(|e| e.to_string()),
     )

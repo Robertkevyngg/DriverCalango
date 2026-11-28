@@ -646,7 +646,35 @@ impl Session {
                     calango_core::exec::Tool::NotifySend,
                     "Enviar notificação na área de trabalho",
                 )
-                .args(["-a", "DriverCalango", &title, &body]);
+                .args(["-a", "DriverCalango", "--", &title, &body]);
+                let _ = runner.run(&spec, &self.ctx).await;
+            } else if locator
+                .locate(calango_core::exec::Tool::WindowsPowerShell)
+                .is_some()
+            {
+                // Windows: notificação nativa (balão do sistema via WinForms, passando texto por env).
+                let runner = self.real_runner(&locator);
+                let ps_script = "Add-Type -AssemblyName System.Windows.Forms; \
+                    $n = New-Object System.Windows.Forms.NotifyIcon; \
+                    $n.Icon = [System.Drawing.SystemIcons]::Information; \
+                    $n.BalloonTipTitle = $env:DRIVERCALANGO_NOTIFY_TITLE; \
+                    $n.BalloonTipText = $env:DRIVERCALANGO_NOTIFY_BODY; \
+                    $n.Visible = $true; $n.ShowBalloonTip(5000); \
+                    Start-Sleep -Seconds 5; $n.Dispose()";
+                let spec = calango_core::exec::CommandSpec::read_only(
+                    "desktop.notify",
+                    calango_core::exec::Tool::WindowsPowerShell,
+                    "Enviar notificação na área de trabalho (Windows)",
+                )
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    ps_script,
+                ])
+                .env("DRIVERCALANGO_NOTIFY_TITLE", &title)
+                .env("DRIVERCALANGO_NOTIFY_BODY", &body);
                 let _ = runner.run(&spec, &self.ctx).await;
             }
         }
