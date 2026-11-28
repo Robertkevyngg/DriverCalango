@@ -51,6 +51,10 @@ pub enum Command {
     Rollback(RollbackArgs),
     /// Encontra links oficiais de download e diagnóstico para dispositivos sem driver (ou um ID específico).
     FindDriver(FindDriverArgs),
+    /// Atualiza o índice de pacotes da distro e os metadados de firmware (Linux, via worker elevado).
+    Refresh(RefreshArgs),
+    /// Checagem rápida de atualizações (ideal para agendamento; aceita `--notify`).
+    Check(CheckArgs),
     /// Ferramentas disponíveis, privilégios e pastas usadas.
     Doctor(DoctorArgs),
     /// Procura uma versão nova do DriverCalango e a instala (assinatura conferida).
@@ -91,7 +95,9 @@ pub enum SourceArg {
     Winget,
     /// Aplicativos instalados via Chocolatey (Windows).
     Choco,
-    /// Ferramenta oficial de drivers do fabricante da GPU (exige --vendor-tools).
+    /// Aplicativos instalados via Scoop (Windows).
+    Scoop,
+    /// Ferramenta oficial de drivers do fabricante da GPU (NVIDIA/Intel), instalada pelo winget.
     Vendor,
 }
 
@@ -109,6 +115,7 @@ impl From<SourceArg> for SourceKind {
             SourceArg::Brew => Self::Brew,
             SourceArg::Winget => Self::Winget,
             SourceArg::Choco => Self::Chocolatey,
+            SourceArg::Scoop => Self::Scoop,
             SourceArg::Vendor => Self::VendorTools,
         }
     }
@@ -164,6 +171,46 @@ pub struct ApplyArgs {
     pub yes: bool,
 }
 
+#[derive(Debug, Args, Clone, Copy, Default)]
+pub struct RetentionArgs {
+    /// Quantos backups recentes manter na limpeza automática (padrão: 10).
+    #[arg(long, value_name = "N")]
+    pub keep_backups: Option<usize>,
+
+    /// Limite aproximado de espaço total dos backups em GiB (0 = sem limite; padrão: 20).
+    #[arg(long, value_name = "GIB")]
+    pub max_backup_gib: Option<u64>,
+}
+
+impl RetentionArgs {
+    pub fn policy(self) -> calango_core::backup::RetentionPolicy {
+        let mut policy = calango_core::backup::RetentionPolicy::default();
+        if let Some(keep) = self.keep_backups {
+            policy.keep_last = keep.max(1);
+        }
+        if let Some(gib) = self.max_backup_gib {
+            policy.max_total_bytes = (gib > 0).then(|| gib.saturating_mul(1024 * 1024 * 1024));
+        }
+        policy
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct RefreshArgs {
+    #[command(flatten)]
+    pub apply: ApplyArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct CheckArgs {
+    /// Envia uma notificação na área de trabalho se houver atualizações disponíveis.
+    #[arg(long)]
+    pub notify: bool,
+
+    #[command(flatten)]
+    pub sources: SourceArgs,
+}
+
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("selection").required(true).multiple(true).args(["all", "candidate", "target"])))]
 pub struct UpdateArgs {
@@ -187,6 +234,9 @@ pub struct UpdateArgs {
     pub allow_without_restore_point: bool,
 
     #[command(flatten)]
+    pub retention: RetentionArgs,
+
+    #[command(flatten)]
     pub sources: SourceArgs,
 }
 
@@ -207,6 +257,9 @@ pub struct BackupArgs {
     /// Windows: seguir mesmo se o Windows não criar um ponto de restauração novo.
     #[arg(long)]
     pub allow_without_restore_point: bool,
+
+    #[command(flatten)]
+    pub retention: RetentionArgs,
 }
 
 #[derive(Debug, Args)]

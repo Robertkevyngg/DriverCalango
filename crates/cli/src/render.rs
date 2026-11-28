@@ -48,9 +48,14 @@ pub fn class(class: &DeviceClass) -> String {
     .to_owned()
 }
 
-fn status(status: &DeviceStatus) -> String {
-    match status {
+fn status_for(platform: Platform, device: &calango_core::model::Device) -> String {
+    match &device.status {
         DeviceStatus::Ok => "ok".into(),
+        DeviceStatus::NoDriver
+            if calango_core::driver_lookup::lookup(platform, device).likely_optional =>
+        {
+            "auxiliar".into()
+        }
         DeviceStatus::NoDriver => "SEM DRIVER".into(),
         DeviceStatus::Disabled => "desativado".into(),
         DeviceStatus::Error { code } => format!("ERRO {code}"),
@@ -111,21 +116,36 @@ pub fn scan(report: &ScanReport) {
                 .and_then(|d| d.date)
                 .map(|d| d.to_string())
                 .unwrap_or_default(),
-            status(&device.status),
+            status_for(report.system.platform, device),
         ]);
     }
     println!("{devices}");
 
-    let problems = report
-        .inventory
-        .devices
-        .iter()
-        .filter(|d| !matches!(d.status, DeviceStatus::Ok))
-        .count();
-    println!(
-        "{} dispositivo(s), {problems} com problema.",
-        report.inventory.devices.len()
-    );
+    let mut problems = 0usize;
+    let mut optional = 0usize;
+    for d in &report.inventory.devices {
+        if matches!(d.status, DeviceStatus::Ok) {
+            continue;
+        }
+        if matches!(d.status, DeviceStatus::NoDriver)
+            && calango_core::driver_lookup::lookup(report.system.platform, d).likely_optional
+        {
+            optional += 1;
+        } else {
+            problems += 1;
+        }
+    }
+    if optional > 0 {
+        println!(
+            "{} dispositivo(s), {problems} com problema ({optional} auxiliar(es) opcionais).",
+            report.inventory.devices.len()
+        );
+    } else {
+        println!(
+            "{} dispositivo(s), {problems} com problema.",
+            report.inventory.devices.len()
+        );
+    }
     if !report.inventory.system_packages.is_empty() || !report.inventory.applications.is_empty() {
         println!(
             "Aplicativos inventariados: {} pacote(s) do sistema, {} Snap/Flatpak.",

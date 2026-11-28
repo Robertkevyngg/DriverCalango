@@ -106,7 +106,21 @@ impl Session {
         sources: Option<&SourceArgs>,
         allow_without_restore_point: bool,
     ) -> Result<Engine> {
-        self.engine_recording(sources, allow_without_restore_point, None)
+        self.engine_full(
+            sources,
+            allow_without_restore_point,
+            calango_core::backup::RetentionPolicy::default(),
+            None,
+        )
+    }
+
+    fn engine_with_retention(
+        &self,
+        sources: Option<&SourceArgs>,
+        allow_without_restore_point: bool,
+        retention: calango_core::backup::RetentionPolicy,
+    ) -> Result<Engine> {
+        self.engine_full(sources, allow_without_restore_point, retention, None)
     }
 
     /// Igual a [`Self::engine`], gravando a saída de cada comando em `record` (se houver).
@@ -114,6 +128,21 @@ impl Session {
         &self,
         sources: Option<&SourceArgs>,
         allow_without_restore_point: bool,
+        record: Option<&std::path::Path>,
+    ) -> Result<Engine> {
+        self.engine_full(
+            sources,
+            allow_without_restore_point,
+            calango_core::backup::RetentionPolicy::default(),
+            record,
+        )
+    }
+
+    fn engine_full(
+        &self,
+        sources: Option<&SourceArgs>,
+        allow_without_restore_point: bool,
+        retention: calango_core::backup::RetentionPolicy,
         record: Option<&std::path::Path>,
     ) -> Result<Engine> {
         let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
@@ -139,6 +168,7 @@ impl Session {
             backend,
             EngineConfig {
                 allow_without_restore_point,
+                retention,
                 ..EngineConfig::default()
             },
         );
@@ -267,6 +297,7 @@ impl Session {
                     SourceKind::Brew,
                     SourceKind::Winget,
                     SourceKind::Chocolatey,
+                    SourceKind::Scoop,
                     SourceKind::VendorTools,
                 ]
                 .into();
@@ -291,7 +322,11 @@ impl Session {
     }
 
     pub async fn update(&self, args: &UpdateArgs) -> Result<Outcome> {
-        let engine = self.engine(Some(&args.sources), args.allow_without_restore_point)?;
+        let engine = self.engine_with_retention(
+            Some(&args.sources),
+            args.allow_without_restore_point,
+            args.retention.policy(),
+        )?;
         let report = self.scan_for_plan(&engine).await?;
         let search = engine
             .find_updates(&report, &Self::only_sources(&args.sources), &self.ctx)
@@ -465,7 +500,11 @@ impl Session {
     }
 
     pub async fn backup(&self, args: &BackupArgs) -> Result<Outcome> {
-        let engine = self.engine(None, args.allow_without_restore_point)?;
+        let engine = self.engine_with_retention(
+            None,
+            args.allow_without_restore_point,
+            args.retention.policy(),
+        )?;
         let report = self.scan_for_plan(&engine).await?;
         let targets = if args.all {
             all_backup_targets(&report)
@@ -565,6 +604,67 @@ impl Session {
             Self::print_json(&list)?;
         } else {
             render::backups(&list, &paths.backups);
+        }
+        Ok(Outcome::Success)
+    }
+
+    pub async fn refresh(&self, args: &crate::args::RefreshArgs) -> Result<Outcome> {
+        let engine = self.engine(None, false)?;
+        let report = engine.probe(&self.ctx).await?.into_minimal_report();
+        let plan = engine.plan_refresh_index(&report)?;
+        let preview = engine.preview(&plan, &self.ctx).await?;
+        self.run_elevated(&engine, &report, &preview, &args.apply)
+            .await
+    }
+
+    pub async fn check(&self, args: &crate::args::CheckArgs) -> Result<Outcome> {
+        let engine = self.engine(Some(&args.sources), false)?;
+        let report = self.scan_for_plan(&engine).await?;
+        let search = engine
+            .find_updates(&report, &Self::only_sources(&args.sources), &self.ctx)
+            .await;
+        let (apps, drivers): (Vec<_>, Vec<_>) = search
+            .candidates
+            .iter()
+            .partition(|c| c.locator.kind().is_app_source());
+        let total = search.candidates.len();
+        if args.notify && total > 0 {
+            let title = format!("DriverCalango: {total} atualização(ões) disponível(is)");
+            let body = format!(
+                "{} driver(s)/firmware e {} aplicativo(s). Abra o DriverCalango ou rode `calango updates`.",
+                drivers.len(),
+                apps.len()
+            );
+            let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
+            if locator
+                .locate(calango_core::exec::Tool::NotifySend)
+                .is_some()
+            {
+                let runner = self.real_runner(&locator);
+                let spec = calango_core::exec::CommandSpec::read_only(
+                    "desktop.notify",
+                    calango_core::exec::Tool::NotifySend,
+                    "Enviar notificação na área de trabalho",
+                )
+                .args(["-a", "DriverCalango", &title, &body]);
+                let _ = runner.run(&spec, &self.ctx).await;
+            }
+        }
+        if self.json {
+            Self::print_json(&json!({
+                "total": total,
+                "drivers": drivers.len(),
+                "apps": apps.len(),
+                "candidates": search.candidates,
+            }))?;
+        } else if total == 0 {
+            println!("DriverCalango: tudo em dia (0 atualizações pendentes).");
+        } else {
+            println!(
+                "DriverCalango: {total} atualização(ões) — {} driver(s)/firmware, {} aplicativo(s). Veja `calango updates`.",
+                drivers.len(),
+                apps.len()
+            );
         }
         Ok(Outcome::Success)
     }

@@ -158,6 +158,8 @@ async fn run(cli: Cli) -> ExitCode {
         Command::Backups(args) => session.backups(args).await,
         Command::Rollback(args) => session.rollback(args).await,
         Command::FindDriver(args) => session.find_driver(args).await,
+        Command::Refresh(args) => session.refresh(args).await,
+        Command::Check(args) => session.check(args).await,
         Command::Doctor(args) if args.collect_fixtures.is_some() => {
             session.collect_fixtures(args).await
         }
