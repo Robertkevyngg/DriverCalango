@@ -56,12 +56,18 @@ fn main() -> ExitCode {
         log_dir: user_paths.as_ref().map(|p| p.logs.clone()),
     });
 
+    let icon = Arc::new(eframe::egui::IconData {
+        rgba: include_bytes!("../assets/icon-64.rgba").to_vec(),
+        width: 64,
+        height: 64,
+    });
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.native_adapter_selector = Some(Arc::new(select_adapter));
     let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("DriverCalango — Vice Edition")
             .with_app_id("drivercalango")
+            .with_icon(icon)
             .with_inner_size([1180.0, 760.0])
             .with_min_inner_size([820.0, 520.0]),
         ..Default::default()

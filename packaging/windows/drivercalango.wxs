@@ -15,6 +15,8 @@
     <SummaryInformation Description="Detecção, backup e atualização de drivers, firmware e aplicativos" />
     <MajorUpgrade DowngradeErrorMessage="Uma versão mais nova do DriverCalango já está instalada." />
     <MediaTemplate EmbedCab="yes" />
+    <Icon Id="AppIcon" SourceFile="$(DocDir)\packaging\windows\drivercalango.ico" />
+    <Property Id="ARPPRODUCTICON" Value="AppIcon" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="DriverCalango">
@@ -46,6 +48,7 @@
                   Name="DriverCalango"
                   Description="Drivers, firmware e aplicativos em dia, com backup"
                   Target="[INSTALLFOLDER]calango-gui.exe"
+                  Icon="AppIcon"
                   WorkingDirectory="INSTALLFOLDER" />
         <RegistryValue Root="HKMU" Key="Software\DriverCalango" Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
