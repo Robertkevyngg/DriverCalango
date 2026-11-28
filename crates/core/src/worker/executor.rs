@@ -43,6 +43,7 @@ impl std::fmt::Debug for Executor<'_> {
 struct RunState {
     plan_id: Option<PlanId>,
     draft: BackupDraft,
+    retention: RetentionPolicy,
 }
 
 enum StepEffect {
@@ -451,7 +452,7 @@ impl Executor<'_> {
                     state.plan_id,
                     action_id,
                 );
-                match self.store.prune(&RetentionPolicy::default()) {
+                match self.store.prune(&state.retention) {
                     Ok(removed) if !removed.is_empty() => {
                         tracing::info!(?removed, "backups antigos removidos");
                     }
@@ -469,6 +470,15 @@ impl Executor<'_> {
                     state.plan_id,
                     action_id,
                 );
+            }
+            RecordOp::SetRetention {
+                keep_last,
+                max_total_bytes,
+            } => {
+                state.retention = RetentionPolicy {
+                    keep_last: (*keep_last).max(1),
+                    max_total_bytes: *max_total_bytes,
+                };
             }
         }
         Ok(StepEffect::None)

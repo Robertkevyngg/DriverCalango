@@ -8,12 +8,16 @@
 
 use std::cmp::Ordering;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 
 use crate::error::{CoreError, Result};
+use crate::exec::{CommandRunner, CommandSpec, Tool};
 use crate::fsutil;
 use crate::inf::{self, InfArch};
 use crate::model::{
@@ -28,6 +32,150 @@ use crate::validate::{SafePath, Sha256Digest};
 const MAX_DEPTH: usize = 8;
 const MAX_INFS: usize = 5_000;
 const MAX_INF_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_ARCHIVE_FILES: usize = 2_000;
+const MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const EXTRACTED_DIR: &str = ".calango-extracted";
+
+/// Extrai um arquivo `.zip` de driver (ex.: baixado da Intel/OEM/Microsoft) com proteção
+/// contra path traversal (zip-slip), links simbólicos e bombas de descompressão.
+fn extract_zip_safely(zip_path: &Path, cache_root: &Path) -> Result<PathBuf> {
+    let (digest, _) = fsutil::sha256_file(zip_path)?;
+    let hex = digest.to_string();
+    let dest = cache_root.join(&hex[..16]);
+    if dest.is_dir() {
+        return Ok(dest);
+    }
+    let file = fsutil::open_nofollow(zip_path)?;
+    let mut archive = zip::ZipArchive::new(file).map_err(|e| {
+        CoreError::Policy(format!(
+            "arquivo ZIP inválido ({}): {e}",
+            zip_path.display()
+        ))
+    })?;
+    if archive.len() > MAX_ARCHIVE_FILES {
+        return Err(CoreError::Policy(format!(
+            "{} tem mais de {MAX_ARCHIVE_FILES} entradas",
+            zip_path.display()
+        )));
+    }
+    let staging = cache_root.join(format!(".tmp-{}", &hex[..16]));
+    let _ = fsutil::remove_tree(&staging);
+    fs::create_dir_all(&staging).map_err(fsutil::io_error(&staging))?;
+    let mut total_bytes: u64 = 0;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .map_err(|e| CoreError::Policy(format!("erro lendo ZIP: {e}")))?;
+        if entry.is_symlink() {
+            continue;
+        }
+        let Some(rel) = entry.enclosed_name() else {
+            let _ = fsutil::remove_tree(&staging);
+            return Err(CoreError::Policy(format!(
+                "caminho inválido dentro de {}",
+                zip_path.display()
+            )));
+        };
+        let target = staging.join(rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&target).map_err(fsutil::io_error(&target))?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(fsutil::io_error(parent))?;
+        }
+        let mut out = fs::File::create(&target).map_err(fsutil::io_error(&target))?;
+        let mut buf = [0_u8; 32 * 1024];
+        loop {
+            let n = entry.read(&mut buf).map_err(fsutil::io_error(zip_path))?;
+            if n == 0 {
+                break;
+            }
+            total_bytes = total_bytes.saturating_add(n as u64);
+            if total_bytes > MAX_ARCHIVE_BYTES {
+                let _ = fsutil::remove_tree(&staging);
+                return Err(CoreError::Policy(format!(
+                    "{} excede o limite de {} MiB descompactados",
+                    zip_path.display(),
+                    MAX_ARCHIVE_BYTES / (1024 * 1024)
+                )));
+            }
+            use std::io::Write as _;
+            out.write_all(&buf[..n])
+                .map_err(fsutil::io_error(&target))?;
+        }
+    }
+    fs::rename(&staging, &dest).map_err(fsutil::io_error(&dest))?;
+    Ok(dest)
+}
+
+/// Extrai arquivos `.cab` baixados do Microsoft Update Catalog usando o `expand.exe` do Windows.
+async fn extract_cabs(
+    folder: &Path,
+    runner: &dyn CommandRunner,
+    has_expand: bool,
+    ctx: &OpContext,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let entries = match fs::read_dir(folder) {
+        Ok(e) => e,
+        Err(_) => return warnings,
+    };
+    let cache_root = folder.join(EXTRACTED_DIR);
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("cab"))
+        {
+            continue;
+        }
+        if !has_expand {
+            warnings.push(format!(
+                "{}: expand.exe não encontrado para extrair o pacote .cab",
+                path.display()
+            ));
+            continue;
+        }
+        let Ok((digest, _)) = fsutil::sha256_file(&path) else {
+            continue;
+        };
+        let dest = cache_root.join(&digest.to_string()[..16]);
+        if dest.is_dir() {
+            continue;
+        }
+        if let Err(err) = fs::create_dir_all(&dest) {
+            warnings.push(format!("{}: {err}", dest.display()));
+            continue;
+        }
+        let spec = CommandSpec::read_only(
+            "win.expand-cab",
+            Tool::Expand,
+            format!("Extrair pacote .cab {}", path.display()),
+        )
+        .args(["-F:*", &path.to_string_lossy(), &dest.to_string_lossy()])
+        .timeout(Duration::from_secs(180));
+        match runner.run(&spec, ctx).await {
+            Ok(out) if out.succeeded() => {}
+            Ok(out) => {
+                let _ = fsutil::remove_tree(&dest);
+                warnings.push(format!(
+                    "não foi possível extrair {}: {}",
+                    path.display(),
+                    out.stderr_summary()
+                ));
+            }
+            Err(err) => {
+                let _ = fsutil::remove_tree(&dest);
+                warnings.push(format!(
+                    "não foi possível extrair {}: {err}",
+                    path.display()
+                ));
+            }
+        }
+    }
+    warnings
+}
 
 /// Um `.inf` lido da pasta.
 #[derive(Debug, Clone)]
@@ -45,8 +193,12 @@ pub(super) fn read_folder(root: &Path, arch: InfArch) -> Result<(Vec<LocalPackag
     let mut packages = Vec::new();
     let mut problems = Vec::new();
     let mut pending = vec![(root.to_path_buf(), 0_usize)];
+    let mut visited = std::collections::BTreeSet::new();
     let mut seen = 0;
     while let Some((dir, depth)) = pending.pop() {
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) => {
@@ -65,6 +217,22 @@ pub(super) fn read_folder(root: &Path, arch: InfArch) -> Result<(Vec<LocalPackag
             if meta.is_dir() {
                 if depth < MAX_DEPTH {
                     pending.push((path, depth + 1));
+                }
+                continue;
+            }
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                && depth == 0
+            {
+                let cache_root = root.join(EXTRACTED_DIR);
+                match extract_zip_safely(&path, &cache_root) {
+                    Ok(extracted) => {
+                        if !pending.iter().any(|(p, _)| p == &extracted) {
+                            pending.push((extracted, depth + 1));
+                        }
+                    }
+                    Err(err) => problems.push(err.to_string()),
                 }
                 continue;
             }
@@ -185,6 +353,7 @@ pub(super) fn candidates(report: &ScanReport, packages: &[LocalPackage]) -> Vec<
 #[derive(Debug)]
 pub(super) struct LocalInfSource {
     pub folder: PathBuf,
+    pub runner: Arc<dyn CommandRunner>,
 }
 
 #[async_trait]
@@ -207,15 +376,23 @@ impl UpdateSource for LocalInfSource {
         }
     }
 
-    async fn find_updates(&self, report: &ScanReport, _ctx: &OpContext) -> Result<SourceOutcome> {
+    async fn find_updates(&self, report: &ScanReport, ctx: &OpContext) -> Result<SourceOutcome> {
+        let mut warnings = extract_cabs(
+            &self.folder,
+            &*self.runner,
+            report.capabilities.has(Tool::Expand),
+            ctx,
+        )
+        .await;
         let folder = self.folder.clone();
         let arch = InfArch::from_arch(&report.system.arch);
         let (packages, problems) = tokio::task::spawn_blocking(move || read_folder(&folder, arch))
             .await
             .map_err(|e| CoreError::Unsupported(format!("leitura da pasta interrompida: {e}")))??;
+        warnings.extend(problems);
         Ok(SourceOutcome {
             candidates: candidates(report, &packages),
-            warnings: problems
+            warnings: warnings
                 .into_iter()
                 .map(|p| crate::platform::warning("pasta local", p))
                 .collect(),
@@ -325,6 +502,7 @@ CatalogFile=net.cat\nDriverVer=05/14/2024,23.60.0.10\n\
 
         let source = LocalInfSource {
             folder: tmp.path().into(),
+            runner: Arc::new(crate::testing::FakeRunner::new()),
         };
         let mut report = crate::platform::windows::tests::empty_report();
         report.inventory.devices = vec![older];
@@ -333,5 +511,28 @@ CatalogFile=net.cat\nDriverVer=05/14/2024,23.60.0.10\n\
         assert_eq!(found[0].available_version.as_deref(), Some("23.60.0.10"));
         let planned = source.plan_install(&found).unwrap();
         assert_eq!(planned.len(), 2, "verificar + instalar");
+    }
+
+    #[test]
+    fn extracts_zip_archive_and_matches_inf_inside() {
+        use std::io::Write as _;
+        let tmp = tempfile::tempdir().unwrap();
+        let zip_path = tmp.path().join("driver-update.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut writer = zip::ZipWriter::new(file);
+        writer
+            .start_file("net.inf", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(INF.as_bytes()).unwrap();
+        writer
+            .start_file("net.cat", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"dummy-cat").unwrap();
+        writer.finish().unwrap();
+
+        let (packages, problems) = read_folder(tmp.path(), InfArch::Amd64).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].version.as_deref(), Some("23.60.0.10"));
     }
 }

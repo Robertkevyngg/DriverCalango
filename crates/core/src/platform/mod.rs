@@ -341,6 +341,16 @@ pub(crate) fn compile_common(action: &CommonAction) -> Vec<Step> {
                 backup: backup.clone(),
             },
         )],
+        CommonAction::SetRetention {
+            keep_last,
+            max_total_bytes,
+        } => vec![Step::record(
+            format!("Aplicar política de retenção (manter últimos {keep_last} backup(s))"),
+            RecordOp::SetRetention {
+                keep_last: *keep_last,
+                max_total_bytes: *max_total_bytes,
+            },
+        )],
     }
 }
 

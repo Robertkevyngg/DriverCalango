@@ -260,7 +260,7 @@ impl Default for BackupDraft {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RetentionPolicy {
     pub keep_last: usize,
     pub max_total_bytes: Option<u64>,

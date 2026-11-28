@@ -188,6 +188,7 @@ pub fn source_name(kind: SourceKind) -> &'static str {
         SourceKind::Brew => "Homebrew",
         SourceKind::Winget => "winget",
         SourceKind::Chocolatey => "Chocolatey",
+        SourceKind::Scoop => "Scoop",
         SourceKind::VendorTools => "fabricante",
         _ => "outra",
     }
@@ -541,6 +542,16 @@ fn record(op: &RecordOp) -> String {
         RecordOp::DeleteBackup { backup } => {
             format!("apagar permanentemente o backup {backup} da pasta protegida")
         }
+        RecordOp::SetRetention {
+            keep_last,
+            max_total_bytes,
+        } => match max_total_bytes {
+            Some(bytes) => format!(
+                "configurar retenção: manter últimos {keep_last} backup(s), limite {} GiB",
+                bytes / (1024 * 1024 * 1024)
+            ),
+            None => format!("configurar retenção: manter últimos {keep_last} backup(s)"),
+        },
     }
 }
 

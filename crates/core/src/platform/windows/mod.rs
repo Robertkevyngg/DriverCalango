@@ -9,6 +9,7 @@ mod compile;
 mod inventory;
 mod local_inf;
 mod powershell;
+mod scoop;
 mod vendor;
 mod windows_update;
 mod winget;
@@ -42,12 +43,14 @@ use crate::platform::{
 use crate::progress::{OpContext, ProgressEvent};
 use crate::validate::{BackupSlotName, DeviceInstanceId, OemInf, PackageName, RestorePointLabel};
 
-const TOOLS: [Tool; 5] = [
+const TOOLS: [Tool; 7] = [
     Tool::WindowsPowerShell,
     Tool::PnpUtil,
     Tool::Icacls,
+    Tool::Expand,
     Tool::Winget,
     Tool::Choco,
+    Tool::Scoop,
 ];
 
 /// Assinante dos catálogos WHQL e de atestação (a Microsoft assina os dois).
@@ -223,10 +226,14 @@ impl PlatformBackend for WindowsBackend {
             Arc::new(choco::ChocoSource {
                 runner: Arc::clone(&self.runner),
             }),
+            Arc::new(scoop::ScoopSource {
+                runner: Arc::clone(&self.runner),
+            }),
         ];
         if let Some(folder) = &self.sources.local_inf_dir {
             sources.push(Arc::new(local_inf::LocalInfSource {
                 folder: folder.clone(),
+                runner: Arc::clone(&self.runner),
             }));
         }
         if self.sources.vendor_tools {
@@ -451,7 +458,15 @@ impl PlatformBackend for WindowsBackend {
                 // `; comentários`, decorações `NTamd64`), recusa links e passa o `.cat` exato.
                 let params = if inf.as_path().is_file() {
                     let catalog = resolve_staged_catalog(inf.as_path())?;
-                    serde_json::json!({ "path": catalog.to_string_lossy() })
+                    let pkg_dir = inf
+                        .as_path()
+                        .parent()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    serde_json::json!({
+                        "path": catalog.to_string_lossy(),
+                        "packageDir": pkg_dir,
+                    })
                 } else {
                     serde_json::json!({ "inf": inf })
                 };
@@ -521,15 +536,17 @@ impl PlatformBackend for WindowsBackend {
                 *include_unknown,
             ))]),
             UserAction::WingetInstall { id } => Ok(vec![Step::run(winget::install_spec(id))]),
+            UserAction::ScoopUpdate { name } => Ok(vec![Step::run(scoop::update_spec(name))]),
             UserAction::FlatpakUserUpdate { .. } | UserAction::BrewUpgrade { .. } => {
                 Err(CoreError::Unsupported(action.describe()))
             }
         }
     }
 
-    /// Versões instaladas agora (da própria lista do `winget upgrade`) dos apps do plano.
+    /// Versões instaladas agora dos apps do plano (winget e Scoop), antes de atualizar.
     async fn user_snapshot(&self, plan: &UserPlan, ctx: &OpContext) -> Result<serde_json::Value> {
-        let wanted: Vec<&str> = plan
+        let mut out = serde_json::Map::new();
+        let wanted_winget: Vec<&str> = plan
             .actions
             .iter()
             .filter_map(|a| match &a.action {
@@ -537,25 +554,51 @@ impl PlatformBackend for WindowsBackend {
                 _ => None,
             })
             .collect();
-        if wanted.is_empty() {
-            return Ok(serde_json::Value::Null);
+        if !wanted_winget.is_empty() {
+            let rows: Vec<serde_json::Value> =
+                winget::upgradable(&*self.runner, self.sources.winget_include_unknown, ctx)
+                    .await?
+                    .rows
+                    .into_iter()
+                    .filter(|row| wanted_winget.contains(&row.id.as_str()))
+                    .map(|row| {
+                        serde_json::json!({
+                            "id": row.id,
+                            "name": row.name,
+                            "version": row.version,
+                            "origin": row.origin,
+                        })
+                    })
+                    .collect();
+            out.insert("winget".into(), serde_json::Value::Array(rows));
         }
-        let rows: Vec<serde_json::Value> =
-            winget::upgradable(&*self.runner, self.sources.winget_include_unknown, ctx)
+        let wanted_scoop: Vec<&str> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match &a.action {
+                UserAction::ScoopUpdate { name } => Some(name.as_str()),
+                _ => None,
+            })
+            .collect();
+        if !wanted_scoop.is_empty() {
+            let rows: Vec<serde_json::Value> = scoop::outdated(&*self.runner, ctx)
                 .await?
-                .rows
                 .into_iter()
-                .filter(|row| wanted.contains(&row.id.as_str()))
+                .filter(|row| wanted_scoop.contains(&row.name.as_str()))
                 .map(|row| {
                     serde_json::json!({
-                        "id": row.id,
                         "name": row.name,
-                        "version": row.version,
-                        "origin": row.origin,
+                        "version": row.installed,
                     })
                 })
                 .collect();
-        Ok(serde_json::json!({ "winget": rows }))
+            out.insert("scoop".into(), serde_json::Value::Array(rows));
+        }
+        Ok(if out.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::Value::Object(out)
+        })
     }
 }
 

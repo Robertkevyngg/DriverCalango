@@ -187,9 +187,11 @@ pub enum WindowsAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum LinuxAction {
-    /// `apt-get update` / `dnf makecache`. (No Arch, a sincronização só acontece junto do
-    /// `pacman -Syu`; o scan usa `checkupdates`, que não toca no banco do sistema.)
+    /// `apt-get update` / `dnf makecache` / `zypper refresh`. (No Arch, a sincronização só
+    /// acontece junto do `pacman -Syu`; o scan usa `checkupdates`, que não toca no banco.)
     RefreshPackageIndex { manager: PackageManagerKind },
+    /// `fwupdmgr refresh`: atualiza os metadados locais do LVFS antes de procurar firmware.
+    FwupdRefresh,
     /// Snapshot (no manifesto do backup) das versões atuais dos pacotes, do firmware, dos
     /// snaps (revisão) e dos Flatpaks do sistema (commit).
     SnapshotState {
@@ -267,6 +269,11 @@ pub enum CommonAction {
     /// Remove um backup antigo da pasta protegida. Só é aceito em planos exclusivos de
     /// remoção (nunca misturado com instalações ou rollback).
     DeleteBackup { backup: BackupId },
+    /// Ajusta a política de retenção usada após `CommitBackup` (mínimo 1 backup mantido).
+    SetRetention {
+        keep_last: usize,
+        max_total_bytes: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,6 +325,8 @@ pub enum UserAction {
     },
     /// `brew upgrade [--cask] <nome>` (Homebrew no Linux, sempre sem root).
     BrewUpgrade { name: PackageName, kind: BrewKind },
+    /// `scoop update <nome>` (Scoop no Windows, sempre sem elevação).
+    ScoopUpdate { name: PackageName },
 }
 
 impl UserAction {
@@ -346,6 +355,7 @@ impl UserAction {
                 BrewKind::Formula => format!("Atualizar a fórmula {name} (Homebrew)"),
                 BrewKind::Cask => format!("Atualizar o cask {name} (Homebrew)"),
             },
+            Self::ScoopUpdate { name } => format!("Atualizar {name} (Scoop)"),
         }
     }
 
@@ -362,6 +372,9 @@ impl UserAction {
                 "assinatura GPG do repositório verificada pelo Flatpak"
             }
             Self::BrewUpgrade { .. } => "SHA-256 conferido pelo Homebrew contra a fórmula oficial",
+            Self::ScoopUpdate { .. } => {
+                "hash SHA-256 conferido pelo Scoop contra o manifesto do bucket"
+            }
         }
     }
 }
@@ -401,7 +414,9 @@ impl PrivilegedAction {
                 | WindowsAction::ChocoRestore { .. } => Phase::Apply,
             },
             Self::Linux(action) => match action {
-                LinuxAction::RefreshPackageIndex { .. } => Phase::Prepare,
+                LinuxAction::RefreshPackageIndex { .. } | LinuxAction::FwupdRefresh => {
+                    Phase::Prepare
+                }
                 LinuxAction::SnapshotState { .. } => Phase::Backup,
                 LinuxAction::UpgradePackages { .. }
                 | LinuxAction::InstallPackages { .. }
@@ -418,6 +433,7 @@ impl PrivilegedAction {
             },
             Self::Common(CommonAction::CommitBackup { .. }) => Phase::Backup,
             Self::Common(CommonAction::DeleteBackup { .. }) => Phase::Apply,
+            Self::Common(CommonAction::SetRetention { .. }) => Phase::Prepare,
         }
     }
 
@@ -494,6 +510,9 @@ impl PrivilegedAction {
             Self::Linux(action) => match action {
                 LinuxAction::RefreshPackageIndex { manager } => {
                     format!("Atualizar o índice de pacotes ({manager})")
+                }
+                LinuxAction::FwupdRefresh => {
+                    "Atualizar os metadados locais de firmware (fwupdmgr refresh)".into()
                 }
                 LinuxAction::SnapshotState {
                     packages,
@@ -590,6 +609,16 @@ impl PrivilegedAction {
             Self::Common(CommonAction::DeleteBackup { backup }) => {
                 format!("Apagar o backup antigo {backup}")
             }
+            Self::Common(CommonAction::SetRetention {
+                keep_last,
+                max_total_bytes,
+            }) => match max_total_bytes {
+                Some(bytes) => format!(
+                    "Configurar retenção: manter últimos {keep_last} backup(s), limite {} GiB",
+                    bytes / (1024 * 1024 * 1024)
+                ),
+                None => format!("Configurar retenção: manter últimos {keep_last} backup(s)"),
+            },
         }
     }
 
@@ -615,6 +644,7 @@ impl PrivilegedAction {
             ) => Some(match manager {
                 PackageManagerKind::Apt => "assinaturas dos repositórios verificadas pelo apt",
                 PackageManagerKind::Dnf => "assinaturas GPG verificadas pelo dnf",
+                PackageManagerKind::Zypper => "assinaturas GPG verificadas pelo zypper",
                 PackageManagerKind::Pacman => "assinaturas verificadas pelo pacman",
             }),
             Self::Linux(LinuxAction::RestoreFromPacmanCache { .. }) => {
@@ -775,6 +805,9 @@ impl ExecutionPlan {
                         "instalação de pacote .inf sem VerifyDriverPackage WHQL correspondente no plano",
                     );
                 }
+                PrivilegedAction::Common(CommonAction::SetRetention { keep_last: 0, .. }) => {
+                    return reject("retenção deve manter pelo menos 1 backup");
+                }
                 _ => {}
             }
         }
@@ -892,6 +925,11 @@ pub enum RecordOp {
     CommitBackup { slot: BackupSlotName },
     /// Remove um backup antigo da pasta protegida.
     DeleteBackup { backup: BackupId },
+    /// Configura a política de retenção aplicada após `CommitBackup`.
+    SetRetention {
+        keep_last: usize,
+        max_total_bytes: Option<u64>,
+    },
 }
 
 /// Resultado devolvido pelo worker elevado.

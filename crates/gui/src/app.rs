@@ -85,6 +85,7 @@ fn source_name(kind: SourceKind) -> &'static str {
         SourceKind::Brew => "Homebrew",
         SourceKind::Winget => "winget",
         SourceKind::Chocolatey => "Chocolatey",
+        SourceKind::Scoop => "Scoop",
         SourceKind::VendorTools => "fabricante",
         _ => "outra",
     }
@@ -260,6 +261,9 @@ fn step_text(platform: Platform, step: &Step) -> String {
                 }
                 RecordOp::DeleteBackup { backup } => {
                     format!("apagar permanentemente o backup {backup}")
+                }
+                RecordOp::SetRetention { keep_last, .. } => {
+                    format!("aplicar retenção (manter últimos {keep_last} backup(s))")
                 }
             }
         ),

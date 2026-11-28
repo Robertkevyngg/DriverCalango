@@ -18,7 +18,7 @@ const APT_KEEP_CONFIG: [&str; 4] = [
 ];
 
 pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
-    use PackageManagerKind::{Apt, Dnf, Pacman};
+    use PackageManagerKind::{Apt, Dnf, Pacman, Zypper};
     Ok(match action {
         LinuxAction::RefreshPackageIndex { manager } => vec![Step::run(match manager {
             Apt => privileged(
@@ -33,12 +33,27 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
                 "Atualizar os metadados (dnf makecache)",
             )
             .arg("makecache"),
+            Zypper => privileged(
+                "pkg.refresh",
+                Tool::Zypper,
+                "Atualizar os repositórios (zypper refresh)",
+            )
+            .args(["--non-interactive", "refresh"]),
             Pacman => {
                 return Err(CoreError::Policy(
                     "no Arch o índice só é sincronizado junto com `pacman -Syu`".into(),
                 ));
             }
         })],
+        LinuxAction::FwupdRefresh => vec![Step::run(
+            privileged(
+                "fwupd.refresh",
+                Tool::Fwupdmgr,
+                "Atualizar os metadados locais de firmware (fwupdmgr refresh)",
+            )
+            .arg("refresh")
+            .exit_code(2, ExitMeaning::NothingToDo),
+        )],
         LinuxAction::SnapshotState {
             slot,
             manager,
@@ -76,6 +91,9 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
                 Dnf => privileged("pkg.upgrade", Tool::Dnf, "Atualizar pacotes (dnf)")
                     .args(["upgrade", "-y"])
                     .args(pinned_all(Dnf, packages)),
+                Zypper => privileged("pkg.upgrade", Tool::Zypper, "Atualizar pacotes (zypper)")
+                    .args(["--non-interactive", "update"])
+                    .args(pinned_all(Zypper, packages)),
                 Pacman => privileged(
                     "pkg.upgrade",
                     Tool::Pacman,
@@ -93,6 +111,9 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
                 Dnf => privileged("pkg.install", Tool::Dnf, "Instalar pacotes (dnf)")
                     .args(["install", "-y"])
                     .args(pinned_all(Dnf, packages)),
+                Zypper => privileged("pkg.install", Tool::Zypper, "Instalar pacotes (zypper)")
+                    .args(["--non-interactive", "install"])
+                    .args(pinned_all(Zypper, packages)),
                 // Sem `-y`: instalar um pacote novo com o banco atual não é atualização parcial.
                 Pacman => privileged("pkg.install", Tool::Pacman, "Instalar pacotes (pacman)")
                     .args(["-S", "--needed", "--noconfirm"])
@@ -115,6 +136,13 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
                 )
                 .args(["downgrade", "-y"])
                 .args(pinned_all(Dnf, packages)),
+                Zypper => privileged(
+                    "pkg.restore",
+                    Tool::Zypper,
+                    "Voltar pacotes às versões do backup (zypper)",
+                )
+                .args(["--non-interactive", "install", "--oldpackage"])
+                .args(pinned_all(Zypper, packages)),
                 Pacman => {
                     return Err(CoreError::Unsupported(
                         "no Arch o rollback reinstala os arquivos do cache do pacman (RestoreFromPacmanCache)"
@@ -228,7 +256,7 @@ fn snapshot_spec(manager: PackageManagerKind, names: &[PackageName]) -> CommandS
             r"-f=${Package}\t${Version}\t${Architecture}\t${Status}\n",
         ])
         .args(names),
-        PackageManagerKind::Dnf => CommandSpec::read_only(
+        PackageManagerKind::Dnf | PackageManagerKind::Zypper => CommandSpec::read_only(
             "pkg.snapshot",
             Tool::Rpm,
             "Registrar versões instaladas (rpm)",

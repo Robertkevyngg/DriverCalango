@@ -53,7 +53,7 @@ use crate::validate::{
     PackageName, PacmanCacheFile, SnapName, SnapRevision,
 };
 
-const TOOLS: [Tool; 17] = [
+const TOOLS: [Tool; 19] = [
     Tool::Lspci,
     Tool::Lsusb,
     Tool::Modinfo,
@@ -61,6 +61,7 @@ const TOOLS: [Tool; 17] = [
     Tool::AptGet,
     Tool::DpkgQuery,
     Tool::Dnf,
+    Tool::Zypper,
     Tool::Rpm,
     Tool::Pacman,
     Tool::Checkupdates,
@@ -71,6 +72,7 @@ const TOOLS: [Tool; 17] = [
     Tool::Snap,
     Tool::Flatpak,
     Tool::Brew,
+    Tool::NotifySend,
 ];
 
 pub(super) const LSUSB_KEY: &str = "linux.lsusb";

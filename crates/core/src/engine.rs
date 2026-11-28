@@ -11,12 +11,13 @@ use tokio::task::JoinSet;
 use uuid::Uuid;
 
 use crate::audit::{AuditEvent, AuditRecord, AuditSink};
-use crate::backup::{BackupId, BackupManifest};
+use crate::backup::{BackupId, BackupManifest, RetentionPolicy};
 use crate::error::{CoreError, Result};
-use crate::exec::{CommandRunner, Elevator, ExecError, ExitMeaning, Privilege};
+use crate::exec::{CommandRunner, Elevator, ExecError, ExitMeaning, Privilege, Tool};
 use crate::integrity::Verified;
 use crate::model::{
-    RiskLevel, SCHEMA_VERSION, ScanReport, ScanWarning, SourceKind, UpdateCandidate, UpdateTarget,
+    PackageManagerKind, Platform, RiskLevel, SCHEMA_VERSION, ScanReport, ScanWarning, SourceKind,
+    UpdateCandidate, UpdateTarget,
 };
 use crate::plan::{
     ActionResult, ActionStatus, CommonAction, ExecutionPlan, ExecutionReport, LinuxAction,
@@ -35,6 +36,8 @@ pub struct EngineConfig {
     /// Seguir sem ponto de restauração novo (o Windows cria no máximo 1 a cada 24 h).
     /// Desligado por padrão: sem ponto novo, o plano para e o usuário decide.
     pub allow_without_restore_point: bool,
+    /// Política de retenção de backups aplicada após cada `CommitBackup`.
+    pub retention: RetentionPolicy,
 }
 
 impl Default for EngineConfig {
@@ -42,6 +45,7 @@ impl Default for EngineConfig {
         Self {
             plan_ttl: ExecutionPlan::DEFAULT_TTL,
             allow_without_restore_point: false,
+            retention: RetentionPolicy::default(),
         }
     }
 }
@@ -356,7 +360,12 @@ impl Engine {
         } else {
             let installs = merge_package_upgrades(elevated);
             let backup = self.backend.plan_backup(report, &elevated_targets, &slot)?;
-            let actions = backup.into_iter().map(|a| (a, None)).chain(installs);
+            let actions = self
+                .retention_action()
+                .into_iter()
+                .chain(backup)
+                .map(|a| (a, None))
+                .chain(installs);
             Some(self.build_plan(report, id, actions)?)
         };
         let user = (!user.is_empty()).then(|| UserPlan {
@@ -377,7 +386,63 @@ impl Engine {
         let id = PlanId(Uuid::now_v7());
         let slot = slot_name(Timestamp::now(), id)?;
         let actions = self.backend.plan_backup(report, targets, &slot)?;
+        self.build_plan(
+            report,
+            id,
+            self.retention_action()
+                .into_iter()
+                .chain(actions)
+                .map(|a| (a, None)),
+        )
+    }
+
+    /// Plano exclusivo de atualização de índices/metadados locais no Linux (`apt-get update`,
+    /// `dnf makecache`, `zypper refresh` e `fwupdmgr refresh`). No Arch, retorna erro porque
+    /// `pacman -Sy` sem `-u` gera atualização parcial insegura.
+    pub fn plan_refresh_index(&self, report: &ScanReport) -> Result<ExecutionPlan> {
+        if self.backend.platform() != Platform::Linux {
+            return Err(CoreError::Unsupported(
+                "atualização de índice local só se aplica ao Linux (no Windows o Windows Update e winget consultam online)".into(),
+            ));
+        }
+        let mut actions: Vec<PrivilegedAction> = Vec::new();
+        if let Some(manager) = report
+            .system
+            .distro
+            .as_ref()
+            .and_then(|d| d.package_manager)
+        {
+            match manager {
+                PackageManagerKind::Apt | PackageManagerKind::Dnf | PackageManagerKind::Zypper => {
+                    actions.push(PrivilegedAction::Linux(LinuxAction::RefreshPackageIndex {
+                        manager,
+                    }));
+                }
+                PackageManagerKind::Pacman => {
+                    // Arch: não fazemos `pacman -Sy` sozinho; só refresh do fwupd se disponível.
+                }
+            }
+        }
+        if report.capabilities.has(Tool::Fwupdmgr) {
+            actions.push(PrivilegedAction::Linux(LinuxAction::FwupdRefresh));
+        }
+        if actions.is_empty() {
+            return Err(CoreError::Policy(
+                "nenhum índice atualizável disponível (no Arch use `pacman -Syu` ao aplicar)"
+                    .into(),
+            ));
+        }
+        let id = PlanId(Uuid::now_v7());
         self.build_plan(report, id, actions.into_iter().map(|a| (a, None)))
+    }
+
+    fn retention_action(&self) -> Option<PrivilegedAction> {
+        (self.config.retention != RetentionPolicy::default()).then_some(PrivilegedAction::Common(
+            CommonAction::SetRetention {
+                keep_last: self.config.retention.keep_last.max(1),
+                max_total_bytes: self.config.retention.max_total_bytes,
+            },
+        ))
     }
 
     /// Plano exclusivo de remoção de backup(s) antigo(s) da pasta protegida.

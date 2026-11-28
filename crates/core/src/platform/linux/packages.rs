@@ -34,6 +34,7 @@ pub(super) const SIMULATE_KEY: &str = "pkg.simulate";
 struct Rules {
     apt: Vec<Rule>,
     dnf: Vec<Rule>,
+    zypper: Vec<Rule>,
     pacman: Vec<Rule>,
 }
 
@@ -63,6 +64,7 @@ pub(super) fn classify(manager: PackageManagerKind, name: &str) -> Option<Packag
     let rules = match manager {
         PackageManagerKind::Apt => &RULES.apt,
         PackageManagerKind::Dnf => &RULES.dnf,
+        PackageManagerKind::Zypper => &RULES.zypper,
         PackageManagerKind::Pacman => &RULES.pacman,
     };
     rules
@@ -86,7 +88,7 @@ pub(super) fn list_spec(manager: PackageManagerKind) -> CommandSpec {
             "-W",
             r"-f=${Package}\t${Version}\t${Architecture}\t${Status}\n",
         ]),
-        PackageManagerKind::Dnf => {
+        PackageManagerKind::Dnf | PackageManagerKind::Zypper => {
             CommandSpec::read_only(LIST_KEY, Tool::Rpm, "Listar pacotes instalados (rpm)").args([
                 "-qa",
                 "--qf",
@@ -106,7 +108,7 @@ fn parse_rows(manager: PackageManagerKind, text: &str) -> Vec<(String, String, O
     text.lines()
         .filter_map(|line| {
             let (name, version, arch) = match manager {
-                PackageManagerKind::Apt | PackageManagerKind::Dnf => {
+                PackageManagerKind::Apt | PackageManagerKind::Dnf | PackageManagerKind::Zypper => {
                     let mut fields = line.split('\t');
                     let name = fields.next()?;
                     let version = fields.next()?;
@@ -123,7 +125,9 @@ fn parse_rows(manager: PackageManagerKind, text: &str) -> Vec<(String, String, O
                 }
             };
             let version = match manager {
-                PackageManagerKind::Dnf => version.strip_prefix("0:").unwrap_or(version),
+                PackageManagerKind::Dnf | PackageManagerKind::Zypper => {
+                    version.strip_prefix("0:").unwrap_or(version)
+                }
                 _ => version,
             };
             Some((name.to_owned(), version.to_owned(), arch.map(str::to_owned)))
@@ -191,6 +195,13 @@ pub(super) fn check_spec(
         .exit_code(100, ExitMeaning::Success)
         .exit_code(0, ExitMeaning::NothingToDo)
         .timeout(Duration::from_secs(300)),
+        PackageManagerKind::Zypper => CommandSpec::read_only(
+            CHECK_KEY,
+            Tool::Zypper,
+            "Verificar atualizações (zypper list-updates)",
+        )
+        .args(["--non-interactive", "--no-refresh", "list-updates"])
+        .timeout(Duration::from_secs(180)),
         PackageManagerKind::Pacman if has_checkupdates => CommandSpec::read_only(
             CHECK_KEY,
             Tool::Checkupdates,
@@ -230,6 +241,13 @@ pub(super) fn check_all_spec(manager: PackageManagerKind, has_checkupdates: bool
         .exit_code(100, ExitMeaning::Success)
         .exit_code(0, ExitMeaning::NothingToDo)
         .timeout(Duration::from_secs(300)),
+        PackageManagerKind::Zypper => CommandSpec::read_only(
+            CHECK_ALL_KEY,
+            Tool::Zypper,
+            "Verificar atualizações de todos os pacotes (zypper list-updates)",
+        )
+        .args(["--non-interactive", "--no-refresh", "list-updates"])
+        .timeout(Duration::from_secs(180)),
         PackageManagerKind::Pacman if has_checkupdates => CommandSpec::read_only(
             CHECK_ALL_KEY,
             Tool::Checkupdates,
@@ -350,6 +368,29 @@ pub(super) fn parse_dnf_check_update(text: &str) -> Vec<Change> {
     changes
 }
 
+/// `zypper list-updates`: `v | Repo | Name | Current Version | Available Version | Arch`.
+pub(super) fn parse_zypper_updates(text: &str) -> Vec<Change> {
+    text.lines()
+        .filter_map(|line| {
+            let cols: Vec<&str> = line.split('|').map(str::trim).collect();
+            if cols.len() < 6 || cols[0] != "v" {
+                return None;
+            }
+            let (name, current, available, arch) = (cols[2], cols[3], cols[4], cols[5]);
+            if name.is_empty() || available.is_empty() {
+                return None;
+            }
+            Some(Change {
+                kind: ChangeKind::Install,
+                name: name.to_owned(),
+                current: (!current.is_empty()).then(|| current.to_owned()),
+                new: Some(available.to_owned()),
+                arch: (!arch.is_empty()).then(|| arch.to_owned()),
+            })
+        })
+        .collect()
+}
+
 /// `checkupdates` / `pacman -Qu`: `nome atual -> nova` (pacotes `[ignored]` ficam de fora).
 pub(super) fn parse_pacman_updates(text: &str) -> Vec<Change> {
     text.lines()
@@ -422,7 +463,9 @@ fn candidate(pkg: &PackageRef, new_version: &str) -> UpdateCandidate {
 /// Argumento de pacote com versão fixada no formato de cada gerenciador.
 pub(super) fn pinned(manager: PackageManagerKind, spec: &PackageSpec) -> String {
     match (&spec.version, manager) {
-        (Some(v), PackageManagerKind::Apt) => format!("{}={v}", spec.name),
+        (Some(v), PackageManagerKind::Apt | PackageManagerKind::Zypper) => {
+            format!("{}={v}", spec.name)
+        }
         (Some(v), PackageManagerKind::Dnf) => format!("{}-{v}", spec.name),
         _ => spec.name.to_string(),
     }
@@ -488,6 +531,7 @@ impl UpdateSource for DistroPackagesSource {
             _ if output.succeeded() => match manager {
                 PackageManagerKind::Apt => parse_apt_simulation(&text),
                 PackageManagerKind::Dnf => parse_dnf_check_update(&text),
+                PackageManagerKind::Zypper => parse_zypper_updates(&text),
                 PackageManagerKind::Pacman => parse_pacman_updates(&text),
             },
             _ => return Err(ExecError::failed(&spec, &output).into()),
@@ -588,6 +632,7 @@ impl UpdateSource for SystemPackagesSource {
             _ if output.succeeded() => match manager {
                 PackageManagerKind::Apt => parse_apt_simulation(&text),
                 PackageManagerKind::Dnf => parse_dnf_check_update(&text),
+                PackageManagerKind::Zypper => parse_zypper_updates(&text),
                 PackageManagerKind::Pacman => parse_pacman_updates(&text),
             },
             _ => return Err(ExecError::failed(&spec, &output).into()),
@@ -860,5 +905,26 @@ kernel.x86_64  6.11.6-300.fc41  updates\n";
                 "mesa-vulkan-drivers"
             ]
         );
+    }
+
+    #[test]
+    fn parses_zypper_list_updates_and_classifies() {
+        let zypper = "\
+Loading repository data...
+Reading installed packages...
+S | Repository       | Name            | Current Version | Available Version | Arch
+--+------------------+-----------------+-----------------+-------------------+-------
+v | Main Update Repo | kernel-default  | 6.11.4-1.1      | 6.11.5-1.1        | x86_64
+v | Main Update Repo | MozillaFirefox  | 131.0-1.1       | 132.0-1.1         | x86_64
+";
+        let changes = parse_zypper_updates(zypper);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].name, "kernel-default");
+        assert_eq!(changes[0].new.as_deref(), Some("6.11.5-1.1"));
+        assert_eq!(
+            classify(PackageManagerKind::Zypper, "kernel-default"),
+            Some(PackageCategory::Kernel)
+        );
+        assert_eq!(classify(PackageManagerKind::Zypper, "MozillaFirefox"), None);
     }
 }

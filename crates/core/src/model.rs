@@ -110,6 +110,7 @@ pub struct DistroInfo {
 pub enum PackageManagerKind {
     Apt,
     Dnf,
+    Zypper,
     Pacman,
 }
 
@@ -118,6 +119,7 @@ impl fmt::Display for PackageManagerKind {
         f.write_str(match self {
             Self::Apt => "apt",
             Self::Dnf => "dnf",
+            Self::Zypper => "zypper",
             Self::Pacman => "pacman",
         })
     }
@@ -402,6 +404,8 @@ pub enum SourceKind {
     Winget,
     /// Aplicativos instalados via Chocolatey (Windows).
     Chocolatey,
+    /// Aplicativos instalados via Scoop (Windows, sem elevação).
+    Scoop,
     /// Aplicativos instalados via Homebrew (Linux, sem elevação).
     Brew,
     /// Ferramenta oficial de drivers do fabricante da GPU (NVIDIA/Intel), instalada pelo winget.
@@ -419,6 +423,7 @@ impl SourceKind {
                 | Self::Brew
                 | Self::Winget
                 | Self::Chocolatey
+                | Self::Scoop
                 | Self::VendorTools
         )
     }
@@ -547,6 +552,10 @@ pub enum SourceLocator {
         name: String,
         version: String,
     },
+    Scoop {
+        name: String,
+        version: String,
+    },
     Brew {
         name: String,
         kind: BrewKind,
@@ -571,6 +580,7 @@ impl SourceLocator {
             Self::Brew { .. } => SourceKind::Brew,
             Self::Winget { .. } => SourceKind::Winget,
             Self::Chocolatey { .. } => SourceKind::Chocolatey,
+            Self::Scoop { .. } => SourceKind::Scoop,
             Self::VendorTool { .. } => SourceKind::VendorTools,
         }
     }

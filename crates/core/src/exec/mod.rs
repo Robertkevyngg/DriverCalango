@@ -52,6 +52,8 @@ pub enum Tool {
     /// `%SystemRoot%\System32\icacls.exe` — ACL da pasta de backups, sempre por SID
     /// (`*S-1-5-32-544`), nunca por nome ("Administradores" é localizado).
     Icacls,
+    /// `%SystemRoot%\System32\expand.exe` — extração de pacotes `.cab` oficiais (Microsoft Update Catalog).
+    Expand,
     Lspci,
     Lsusb,
     Modinfo,
@@ -59,6 +61,7 @@ pub enum Tool {
     AptGet,
     DpkgQuery,
     Dnf,
+    Zypper,
     Rpm,
     Pacman,
     /// `checkupdates` (pacman-contrib): consulta atualizações sem tocar no banco do sistema.
@@ -69,21 +72,26 @@ pub enum Tool {
     Sudo,
     Snap,
     Flatpak,
+    /// `notify-send` (Linux): notificações discretas em `calango check --notify`.
+    NotifySend,
     /// `winget.exe` do App Installer. Fica na pasta do usuário (alias de execução do MSIX),
     /// por isso **só roda sem elevação**: o `ProcessRunner` do worker elevado recusa.
     Winget,
     /// `choco.exe` em `%ProgramData%\chocolatey\bin` (pasta controlada por administradores).
     Choco,
+    /// `scoop.cmd` em `%USERPROFILE%\scoop\shims` (**só roda sem elevação**).
+    Scoop,
     /// `brew` (Homebrew no Linux, em `/home/linuxbrew` ou `~/.linuxbrew`): **só roda sem
     /// elevação** (o próprio Homebrew recusa rodar como root).
     Brew,
 }
 
 impl Tool {
-    pub const ALL: [Self; 22] = [
+    pub const ALL: [Self; 26] = [
         Self::WindowsPowerShell,
         Self::PnpUtil,
         Self::Icacls,
+        Self::Expand,
         Self::Lspci,
         Self::Lsusb,
         Self::Modinfo,
@@ -91,6 +99,7 @@ impl Tool {
         Self::AptGet,
         Self::DpkgQuery,
         Self::Dnf,
+        Self::Zypper,
         Self::Rpm,
         Self::Pacman,
         Self::Checkupdates,
@@ -101,8 +110,10 @@ impl Tool {
         Self::Snap,
         Self::Flatpak,
         Self::Brew,
+        Self::NotifySend,
         Self::Winget,
         Self::Choco,
+        Self::Scoop,
     ];
 
     /// Nome do executável. A resolução para caminho absoluto é do [`ToolLocator`].
@@ -111,6 +122,7 @@ impl Tool {
             Self::WindowsPowerShell => "powershell.exe",
             Self::PnpUtil => "pnputil.exe",
             Self::Icacls => "icacls.exe",
+            Self::Expand => "expand.exe",
             Self::Lspci => "lspci",
             Self::Lsusb => "lsusb",
             Self::Modinfo => "modinfo",
@@ -118,6 +130,7 @@ impl Tool {
             Self::AptGet => "apt-get",
             Self::DpkgQuery => "dpkg-query",
             Self::Dnf => "dnf",
+            Self::Zypper => "zypper",
             Self::Rpm => "rpm",
             Self::Pacman => "pacman",
             Self::Checkupdates => "checkupdates",
@@ -128,23 +141,29 @@ impl Tool {
             Self::Snap => "snap",
             Self::Flatpak => "flatpak",
             Self::Brew => "brew",
+            Self::NotifySend => "notify-send",
             Self::Winget => "winget.exe",
             Self::Choco => "choco.exe",
+            Self::Scoop => "scoop.cmd",
         }
     }
 
     pub const fn platform(self) -> Platform {
         match self {
-            Self::WindowsPowerShell | Self::PnpUtil | Self::Icacls | Self::Winget | Self::Choco => {
-                Platform::Windows
-            }
+            Self::WindowsPowerShell
+            | Self::PnpUtil
+            | Self::Icacls
+            | Self::Expand
+            | Self::Winget
+            | Self::Choco
+            | Self::Scoop => Platform::Windows,
             _ => Platform::Linux,
         }
     }
 
     /// Ferramentas que nunca rodam no worker elevado (caminho gravável pelo usuário).
     pub const fn user_only(self) -> bool {
-        matches!(self, Self::Winget | Self::Brew)
+        matches!(self, Self::Winget | Self::Brew | Self::Scoop)
     }
 }
 

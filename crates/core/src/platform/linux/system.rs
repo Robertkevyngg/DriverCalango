@@ -113,6 +113,7 @@ pub(super) fn detect_package_manager(
     let usable = |kind: PackageManagerKind| match kind {
         PackageManagerKind::Apt => caps.has(Tool::AptGet) && caps.has(Tool::DpkgQuery),
         PackageManagerKind::Dnf => caps.has(Tool::Dnf) && caps.has(Tool::Rpm),
+        PackageManagerKind::Zypper => caps.has(Tool::Zypper) && caps.has(Tool::Rpm),
         PackageManagerKind::Pacman => caps.has(Tool::Pacman),
     };
     for name in family {
@@ -122,6 +123,9 @@ pub(super) fn detect_package_manager(
             }
             "fedora" | "rhel" | "centos" | "rocky" | "almalinux" | "nobara" => {
                 PackageManagerKind::Dnf
+            }
+            "opensuse" | "opensuse-tumbleweed" | "opensuse-leap" | "suse" | "sles" => {
+                PackageManagerKind::Zypper
             }
             "arch" | "manjaro" | "endeavouros" | "cachyos" | "garuda" => PackageManagerKind::Pacman,
             _ => continue,
@@ -133,6 +137,7 @@ pub(super) fn detect_package_manager(
     [
         PackageManagerKind::Apt,
         PackageManagerKind::Dnf,
+        PackageManagerKind::Zypper,
         PackageManagerKind::Pacman,
     ]
     .into_iter()

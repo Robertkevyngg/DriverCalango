@@ -21,6 +21,8 @@ pub struct SystemToolLocator {
     program_data: PathBuf,
     /// `%LOCALAPPDATA%`: só para o alias do `winget.exe` (executado sem elevação).
     local_app_data: Option<PathBuf>,
+    /// `%USERPROFILE%`: só para `scoop.cmd` em `%USERPROFILE%\scoop\shims` (executado sem elevação).
+    user_profile: Option<PathBuf>,
     /// `$HOME`: para Homebrew em `~/.linuxbrew/bin/brew` (executado sem elevação).
     home_dir: Option<PathBuf>,
     unix_dirs: Vec<PathBuf>,
@@ -39,6 +41,7 @@ impl SystemToolLocator {
             windows_root,
             program_data,
             local_app_data: std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+            user_profile: std::env::var_os("USERPROFILE").map(PathBuf::from),
             home_dir: std::env::var_os("HOME").map(PathBuf::from),
             unix_dirs: Self::UNIX_DIRS.iter().map(PathBuf::from).collect(),
         }
@@ -60,6 +63,14 @@ impl SystemToolLocator {
                 Vec::new()
             };
         }
+        if tool == Tool::Scoop {
+            return match &self.user_profile {
+                Some(dir) if cfg!(windows) => {
+                    vec![dir.join(r"scoop\shims\scoop.cmd")]
+                }
+                _ => Vec::new(),
+            };
+        }
         if tool == Tool::Brew {
             if !cfg!(unix) {
                 return Vec::new();
@@ -77,6 +88,7 @@ impl SystemToolLocator {
             Tool::WindowsPowerShell => Some(r"System32\WindowsPowerShell\v1.0\powershell.exe"),
             Tool::PnpUtil => Some(r"System32\pnputil.exe"),
             Tool::Icacls => Some(r"System32\icacls.exe"),
+            Tool::Expand => Some(r"System32\expand.exe"),
             _ => None,
         };
         match windows_relative {

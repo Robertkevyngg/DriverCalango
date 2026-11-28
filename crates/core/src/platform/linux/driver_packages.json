@@ -30,6 +30,18 @@
     { "match": "prefix", "value": "akmod-", "category": "kernel-module" },
     { "match": "prefix", "value": "kmod-", "category": "kernel-module" }
   ],
+  "zypper": [
+    { "match": "exact", "value": "kernel-firmware", "category": "firmware" },
+    { "match": "prefix", "value": "kernel-firmware-", "category": "firmware" },
+    { "match": "exact", "value": "ucode-intel", "category": "microcode" },
+    { "match": "exact", "value": "ucode-amd", "category": "microcode" },
+    { "match": "exact", "value": "kernel-default", "category": "kernel" },
+    { "match": "exact", "value": "kernel-longterm", "category": "kernel" },
+    { "match": "prefix", "value": "nvidia-driver-", "category": "gpu-driver" },
+    { "match": "prefix", "value": "nvidia-video-", "category": "gpu-driver" },
+    { "match": "prefix", "value": "nvidia-open-driver-", "category": "gpu-driver" },
+    { "match": "suffix", "value": "-kmp-default", "category": "kernel-module" }
+  ],
   "pacman": [
     { "match": "exact", "value": "linux-firmware", "category": "firmware" },
     { "match": "prefix", "value": "linux-firmware-", "category": "firmware" },
