@@ -220,14 +220,27 @@ fn expected_digest(sums: &str, name: &str) -> Option<String> {
     })
 }
 
-/// Verifica a assinatura minisign da lista de SHA-256.
-fn verify_sums(public_key: &str, sums: &[u8], signature: &str) -> Result<()> {
+/// Verifica a assinatura minisign da lista de SHA-256 e confere que o `trusted comment`
+/// contém `expected_comment` (ex.: `"DriverCalango v0.2.0"`), impedindo replay de um
+/// `SHA256SUMS` assinado de outra versão.
+fn verify_sums(
+    public_key: &str,
+    sums: &[u8],
+    signature: &str,
+    expected_comment: &str,
+) -> Result<()> {
     let key = minisign_verify::PublicKey::from_base64(public_key.trim())
         .map_err(|e| UpdateError::Signature(format!("chave pública: {e}")))?;
     let signature = minisign_verify::Signature::decode(signature)
         .map_err(|e| UpdateError::Signature(e.to_string()))?;
     key.verify(sums, &signature, false)
-        .map_err(|e| UpdateError::Signature(e.to_string()))
+        .map_err(|e| UpdateError::Signature(e.to_string()))?;
+    if !signature.trusted_comment().contains(expected_comment) {
+        return Err(UpdateError::Signature(format!(
+            "assinatura não corresponde a {expected_comment}"
+        )));
+    }
+    Ok(())
 }
 
 /// Loja de certificados do sistema (proxy corporativo incluído). Windows: SChannel.
@@ -364,6 +377,7 @@ impl Updater {
             public_key,
             &sums,
             std::str::from_utf8(&signature).map_err(|e| UpdateError::Signature(e.to_string()))?,
+            &format!("DriverCalango {}", release.tag),
         )?;
         let sums = String::from_utf8_lossy(&sums);
         let expected =
@@ -371,37 +385,37 @@ impl Updater {
 
         let asset = Self::asset(release, &name)?;
         let dir = tempfile_dir()?;
-        let path = dir.join(&name);
-        if let Err(err) = self.download(asset, &path, &expected, progress) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(err);
-        }
+        let path = dir.path().join(&name);
+        self.download(asset, &path, &expected, progress)?;
 
         match &self.installation {
             Installation::Msi { .. } => {
-                std::process::Command::new(system_tool("msiexec.exe"))
+                // O msiexec continua lendo o pacote em background após o spawn: preserva a pasta.
+                let kept_dir = dir.keep();
+                let kept_path = kept_dir.join(&name);
+                if let Err(err) = std::process::Command::new(system_tool("msiexec.exe"))
                     .args(["/i"])
-                    .arg(&path)
+                    .arg(&kept_path)
                     .args(["/passive", "/norestart"])
-                    .spawn()?;
+                    .spawn()
+                {
+                    let _ = std::fs::remove_dir_all(&kept_dir);
+                    return Err(err.into());
+                }
                 Ok(Installed::InstallerStarted {
                     version: release.version.clone(),
                 })
             }
             Installation::Portable { exe } => {
-                let extracted = dir.join("extracted");
-                let result = std::fs::create_dir_all(&extracted)
-                    .map_err(UpdateError::from)
-                    .and_then(|()| extract(&path, &extracted))
-                    .and_then(|()| replace_binaries(exe, &extracted));
-                let _ = std::fs::remove_dir_all(&dir);
-                result?;
+                let extracted = dir.path().join("extracted");
+                std::fs::create_dir_all(&extracted)?;
+                extract(&path, &extracted)?;
+                replace_binaries(exe, &extracted)?;
                 Ok(Installed::Replaced {
                     version: release.version.clone(),
                 })
             }
             Installation::Package { .. } => {
-                let _ = std::fs::remove_dir_all(&dir);
                 Err(UpdateError::ManagedInstall("instalado por pacote".into()))
             }
         }
@@ -454,17 +468,11 @@ impl Updater {
     }
 }
 
-/// Pasta temporária nova (removida pelo sistema; o pacote já foi verificado antes do uso).
-fn tempfile_dir() -> Result<PathBuf> {
-    let dir = std::env::temp_dir().join(format!(
-        "drivercalango-update-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    std::fs::create_dir_all(&dir)?;
-    Ok(dir)
+/// Pasta temporária imprevisível (CSPRNG via `tempfile`), removida automaticamente no drop.
+fn tempfile_dir() -> Result<tempfile::TempDir> {
+    Ok(tempfile::Builder::new()
+        .prefix("drivercalango-update-")
+        .tempdir()?)
 }
 
 /// Programa do sistema por caminho absoluto (nunca pelo PATH).
@@ -481,19 +489,34 @@ const BINARIES: [&str; 2] = if cfg!(windows) {
     ["calango", "calango-gui"]
 };
 
+fn copy_capped<R: Read>(mut reader: R, dest: &Path, remaining: &mut u64) -> Result<()> {
+    let mut out = std::fs::File::create(dest)?;
+    let limit = *remaining;
+    let copied = std::io::copy(&mut reader.by_ref().take(limit.saturating_add(1)), &mut out)?;
+    if copied > limit {
+        let _ = std::fs::remove_file(dest);
+        return Err(UpdateError::Parse(
+            "pacote excede o limite de tamanho ao descompactar".into(),
+        ));
+    }
+    *remaining = remaining.saturating_sub(copied);
+    Ok(())
+}
+
 #[cfg(unix)]
 fn extract(archive: &Path, dest: &Path) -> Result<()> {
     let file = std::fs::File::open(archive)?;
     let mut tar = tar::Archive::new(flate2::read::GzDecoder::new(file));
+    let mut remaining = MAX_PACKAGE;
     for entry in tar.entries()? {
-        let mut entry = entry?;
+        let entry = entry?;
         let path = entry.path()?.into_owned();
         // Só os binários conhecidos, achatados (nada de caminhos do pacote no disco).
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         if BINARIES.contains(&name) && entry.header().entry_type().is_file() {
-            entry.unpack(dest.join(name))?;
+            copy_capped(entry, &dest.join(name), &mut remaining)?;
         }
     }
     Ok(())
@@ -503,8 +526,9 @@ fn extract(archive: &Path, dest: &Path) -> Result<()> {
 fn extract(archive: &Path, dest: &Path) -> Result<()> {
     let file = std::fs::File::open(archive)?;
     let mut zip = zip::ZipArchive::new(file).map_err(|e| UpdateError::Parse(e.to_string()))?;
+    let mut remaining = MAX_PACKAGE;
     for index in 0..zip.len() {
-        let mut entry = zip
+        let entry = zip
             .by_index(index)
             .map_err(|e| UpdateError::Parse(e.to_string()))?;
         let Some(name) = entry
@@ -514,8 +538,7 @@ fn extract(archive: &Path, dest: &Path) -> Result<()> {
             continue;
         };
         if entry.is_file() && BINARIES.contains(&name.as_str()) {
-            let mut out = std::fs::File::create(dest.join(&name))?;
-            std::io::copy(&mut entry, &mut out)?;
+            copy_capped(entry, &dest.join(&name), &mut remaining)?;
         }
     }
     Ok(())
@@ -628,14 +651,16 @@ mod tests {
 RUQf6LRCGA9i559r3g7V1qNyJDApGip8MfqcadIgT9CuhV3EMhHoN1mGTkUidF/z7SrlQgXdy8ofjb7bNJJylDOocrCo8KLzZwo=\n\
 trusted comment: timestamp:1633700835\tfile:test\tprehashed\n\
 wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJAgAooBQ==\n";
-        assert!(verify_sums(public, b"test", signature).is_ok());
-        assert!(verify_sums(public, b"adulterado", signature).is_err());
+        assert!(verify_sums(public, b"test", signature, "file:test").is_ok());
+        assert!(verify_sums(public, b"test", signature, "DriverCalango v9.9.9").is_err());
+        assert!(verify_sums(public, b"adulterado", signature, "file:test").is_err());
         // Outra chave: recusada.
         assert!(
             verify_sums(
                 "RWTAPRW2qy9FjsBiMVkYtpTMjWQ9KEbHPD2BKhNMjsBlkg8BBf4tnXEN",
                 b"test",
-                signature
+                signature,
+                "file:test",
             )
             .is_err()
         );
