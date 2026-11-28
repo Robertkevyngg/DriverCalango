@@ -7,6 +7,7 @@ use comfy_table::presets::UTF8_FULL_CONDENSED;
 use comfy_table::{ContentArrangement, Table};
 
 use calango_core::backup::{BackupSummary, ExportSummary, RestorePointStatus};
+use calango_core::diagnostics::{RegressionFinding, RegressionKind};
 use calango_core::diff::ScanDiff;
 use calango_core::engine::{
     ActionPreview, PlanPreview, SelectionOutcome, UpdatePreview, UpdateSearch,
@@ -192,6 +193,31 @@ pub fn scan(report: &ScanReport) {
         println!();
         println!(
             "⚠ Reinício pendente detectado: reinicie o computador para concluir atualizações anteriores."
+        );
+    }
+    if !report.inventory.broken_dkms_modules.is_empty() {
+        println!();
+        println!(
+            "⚠ Módulo(s) DKMS não instalado(s) para o kernel em uso: {}",
+            report.inventory.broken_dkms_modules.join(", ")
+        );
+        println!("  Reparar com backup: calango repair-dkms --dry-run");
+    }
+    if report.system.distro.as_ref().is_some_and(|d| d.immutable) {
+        println!();
+        println!(
+            "ℹ Sistema Linux imutável detectado (rpm-ostree / transactional-update): firmware LVFS, Flatpak e Brew continuam ativos."
+        );
+    }
+    if let Some(power) = report.capabilities.power
+        && !power.on_ac
+    {
+        let pct = power
+            .battery_percent
+            .map_or_else(String::new, |p| format!(" ({p}%)"));
+        println!();
+        println!(
+            "⚠ Rodando na bateria{pct}: conecte o carregador antes de gravar firmware UEFI/BIOS."
         );
     }
     let error_hints: Vec<(String, u32, &str)> = report
@@ -648,13 +674,22 @@ fn record(op: &RecordOp) -> String {
 pub fn doctor(system: &SystemInfo, capabilities: &Capabilities, warnings_list: &[ScanWarning]) {
     println!("{}", system_line(system));
     if let Some(distro) = &system.distro {
+        let imm = if distro.immutable {
+            " · sistema imutável"
+        } else {
+            ""
+        };
         println!(
-            "Distro: {} {} · gerenciador de pacotes: {}",
+            "Distro: {} {}{imm} · gerenciador de pacotes: {}",
             distro.id,
             distro.version_id.as_deref().unwrap_or(""),
-            distro
-                .package_manager
-                .map_or_else(|| "não identificado".into(), |m| m.to_string())
+            if distro.immutable {
+                "imutável (rpm-ostree / transactional-update)".into()
+            } else {
+                distro
+                    .package_manager
+                    .map_or_else(|| "não identificado".into(), |m| m.to_string())
+            }
         );
     }
     if capabilities.reboot_required == Some(true) {
@@ -709,7 +744,14 @@ pub fn doctor(system: &SystemInfo, capabilities: &Capabilities, warnings_list: &
         tools.add_row(vec![
             tool.executable().to_owned(),
             match status {
-                ToolStatus::Available { path, .. } => path.display().to_string(),
+                ToolStatus::Available {
+                    path,
+                    version: Some(ver),
+                } => format!("{} (v{ver})", path.display()),
+                ToolStatus::Available {
+                    path,
+                    version: None,
+                } => path.display().to_string(),
                 ToolStatus::Missing => "não encontrada".into(),
                 ToolStatus::Unusable { reason } => format!("inutilizável: {reason}"),
             },
@@ -817,12 +859,45 @@ pub fn history(entries: &[HistoryEntry]) {
     println!("Para restaurar um backup do histórico: calango rollback <BACKUP_ID> --dry-run");
 }
 
-pub fn diff(diff: &ScanDiff) {
+fn format_device_status(status: &DeviceStatus) -> String {
+    match status {
+        DeviceStatus::Ok => "ok".into(),
+        DeviceStatus::NoDriver => "SEM DRIVER".into(),
+        DeviceStatus::Disabled => "desativado".into(),
+        DeviceStatus::Error { code } => format!("ERRO {code}"),
+        DeviceStatus::Unknown => "?".into(),
+    }
+}
+
+pub fn diff(diff: &ScanDiff, regressions: &[RegressionFinding]) {
     println!(
         "Comparação: {} → {}",
         diff.before_at.strftime("%Y-%m-%d %H:%M UTC"),
         diff.after_at.strftime("%Y-%m-%d %H:%M UTC")
     );
+    if !regressions.is_empty() {
+        println!();
+        println!(
+            "⚠ REGRESSÃO DETECTADA ({} dispositivo(s) afetado(s) desde o scan anterior):",
+            regressions.len()
+        );
+        for reg in regressions {
+            let detail = match reg.kind {
+                RegressionKind::DeviceError { code } => {
+                    let hint = calango_core::diagnostics::windows_error_explanation(code, true)
+                        .map(|h| format!(" — {h}"))
+                        .unwrap_or_default();
+                    format!("passou de OK para ERRO {code}{hint}")
+                }
+                RegressionKind::LostDriver => "passou de OK para SEM DRIVER".into(),
+                RegressionKind::DeviceRemoved => "hardware crítico desapareceu do sistema".into(),
+            };
+            println!("  ✖ [{}] {}: {detail}", class(&reg.class), reg.device_name);
+        }
+        println!(
+            "  Para desfazer a última atualização: veja `calango backups` e rode `calango rollback <ID> --dry-run`."
+        );
+    }
     if diff.is_empty() {
         println!("Nenhuma diferença encontrada em dispositivos, drivers, firmware ou pacotes.");
         return;
@@ -867,8 +942,8 @@ pub fn diff(diff: &ScanDiff) {
         for ch in &diff.status_changes {
             t.add_row(vec![
                 ch.device_name.clone(),
-                format!("{:?}", ch.before),
-                format!("{:?}", ch.after),
+                format_device_status(&ch.before),
+                format_device_status(&ch.after),
             ]);
         }
         println!("{t}");
@@ -965,8 +1040,12 @@ pub fn driver_store(packages: &[DriverStorePackage], selected: &[OemInf]) {
         if is_selected {
             reclaimable_bytes = reclaimable_bytes.saturating_add(pkg.size_bytes);
         }
-        let state = if pkg.in_use {
+        let state = if pkg.dch_extension {
+            "em uso (extensão DCH)"
+        } else if pkg.in_use {
             "em uso"
+        } else if pkg.disconnected {
+            "periférico desconectado"
         } else if is_selected {
             "obsoleto (selecionado)"
         } else if pkg.superseded {

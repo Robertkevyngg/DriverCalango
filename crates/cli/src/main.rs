@@ -107,6 +107,13 @@ fn main() -> ExitCode {
         return worker::main(&args[2..]);
     }
     let cli = Cli::parse();
+    // `completions` é puro e não precisa de runtime Tokio nem pastas de log/usuário.
+    if let Command::Completions(args) = &cli.command {
+        use clap::CommandFactory;
+        let mut cmd = Cli::command();
+        clap_complete::generate(args.shell, &mut cmd, "calango", &mut std::io::stdout());
+        return ExitCode::SUCCESS;
+    }
     match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -166,12 +173,8 @@ async fn run(cli: Cli) -> ExitCode {
         Command::Schedule(args) => session.schedule(args).await,
         Command::Cleanup(args) => session.cleanup(args).await,
         Command::RestoreKit(args) => session.restore_kit(args).await,
-        Command::Completions(args) => {
-            use clap::CommandFactory;
-            let mut cmd = Cli::command();
-            clap_complete::generate(args.shell, &mut cmd, "calango", &mut std::io::stdout());
-            Ok(Outcome::Success)
-        }
+        Command::RepairDkms(args) => session.repair_dkms(args).await,
+        Command::Completions(_) => Ok(Outcome::Success),
         Command::Doctor(args) if args.collect_fixtures.is_some() => {
             session.collect_fixtures(args).await
         }

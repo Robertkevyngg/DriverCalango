@@ -34,8 +34,8 @@ use calango_core::validate::{BackupSlotName, OemInf};
 
 use crate::args::{
     ApplyArgs, BackupArgs, BackupsArgs, CleanupArgs, DiffArgs, HistoryArgs, IgnoreArgs,
-    RestoreKitArgs, RollbackArgs, ScanArgs, ScheduleArgs, ScheduleCommand, SourceArgs, UpdateArgs,
-    UpdatesArgs,
+    RepairDkmsArgs, RestoreKitArgs, RollbackArgs, ScanArgs, ScheduleArgs, ScheduleCommand,
+    SourceArg, SourceArgs, UpdateArgs, UpdatesArgs,
 };
 use crate::render;
 
@@ -92,6 +92,7 @@ pub struct Session {
 #[derive(Default)]
 struct EngineBuildOpts<'a> {
     sources: Option<&'a SourceArgs>,
+    restore_mode: bool,
     allow_without_restore_point: bool,
     allow_firmware_on_battery: bool,
     retention: calango_core::backup::RetentionPolicy,
@@ -159,6 +160,25 @@ impl Session {
             real = Arc::new(calango_core::exec::RecordingRunner::new(real, dir));
         }
         let runner: Arc<dyn CommandRunner> = Arc::new(DryRunRunner::new(real));
+        let wants_local_inf = opts
+            .sources
+            .is_some_and(|s| s.sources.contains(&SourceArg::LocalInf));
+        let local_inf_dir =
+            match opts.sources.and_then(|s| s.inf_dir.as_ref()) {
+                Some(dir) => Some(std::path::absolute(dir).with_context(|| {
+                    format!("caminho inválido para --inf-dir: {}", dir.display())
+                })?),
+                None if wants_local_inf => {
+                    return Err(UsageError(
+                        "--source local-inf exige informar --inf-dir <PASTA>".into(),
+                    )
+                    .into());
+                }
+                None => None,
+            };
+        let vendor_tools = opts
+            .sources
+            .is_some_and(|s| s.vendor_tools || s.sources.contains(&SourceArg::Vendor));
         let backend = native_backend(BackendEnv {
             runner,
             locator,
@@ -167,9 +187,9 @@ impl Session {
                 query_microsoft_directly: opts.sources.is_some_and(|s| s.windows_update_direct),
             },
             sources: SourceOptions {
-                local_inf_dir: opts.sources.and_then(|s| s.inf_dir.clone()),
-                restore_mode: false,
-                vendor_tools: opts.sources.is_some_and(|s| s.vendor_tools),
+                local_inf_dir,
+                restore_mode: opts.restore_mode,
+                vendor_tools,
                 winget_include_unknown: !opts.sources.is_some_and(|s| s.no_unknown_apps),
             },
         })?;
@@ -288,7 +308,7 @@ impl Session {
             if let Some(parent) = html_path.parent()
                 && !parent.as_os_str().is_empty()
             {
-                calango_core::fsutil::create_dir_checked(parent, false)?;
+                calango_core::fsutil::ensure_user_dir_nolink(parent)?;
             }
             let html = diagnostics::render_html_report(&report, None);
             calango_core::fsutil::write_nofollow(html_path, html.as_bytes())?;
@@ -366,6 +386,7 @@ impl Session {
     pub async fn update(&self, args: &UpdateArgs) -> Result<Outcome> {
         let engine = self.engine_full(EngineBuildOpts {
             sources: Some(&args.sources),
+            restore_mode: false,
             allow_without_restore_point: args.allow_without_restore_point,
             allow_firmware_on_battery: args.allow_firmware_on_battery,
             retention: args.retention.policy(),
@@ -501,7 +522,7 @@ impl Session {
         }
         if !self.confirm(apply)? {
             println!("Nada foi alterado.");
-            return Ok((Outcome::Success, None));
+            return Ok((Outcome::Cancelled, None));
         }
 
         let mut result = UpdateOutcome {
@@ -606,12 +627,54 @@ impl Session {
         }
         let plan = engine.plan_backup(&report, &targets)?;
         let preview = engine.preview(&plan, &self.ctx).await?;
-        let (outcome, backup_id) = self
-            .run_elevated_with_backup(&engine, &report, &preview, &args.apply)
-            .await?;
-        if let (Some(dest), Some(id)) = (&args.export, backup_id)
-            && !args.apply.dry_run
-        {
+        let wrapped = UpdatePreview {
+            elevated: Some(preview.clone()),
+            user: None,
+        };
+        if args.apply.dry_run {
+            let secure_boot = report.capabilities.secure_boot == Some(true);
+            if self.json {
+                Self::print_json(&json!({
+                    "preview": wrapped,
+                    "export_destination": args.export,
+                }))?;
+            } else {
+                render::preview(&wrapped, None, true, report.system.elevated, secure_boot);
+                if let Some(dest) = &args.export {
+                    println!(
+                        "\nApós o backup, o Kit de Formatação seria exportado para {}.",
+                        dest.display()
+                    );
+                }
+                println!("\nNada foi alterado (--dry-run).");
+            }
+            return Ok(Outcome::Success);
+        }
+        if !self.json {
+            let secure_boot = report.capabilities.secure_boot == Some(true);
+            render::preview(&wrapped, None, false, report.system.elevated, secure_boot);
+        }
+        if !self.confirm(&args.apply)? {
+            println!("Nada foi alterado.");
+            return Ok(Outcome::Cancelled);
+        }
+        let elevator = self.elevator(&report)?;
+        if !self.json {
+            match elevator.method() {
+                calango_core::exec::ElevationMethod::AlreadyElevated => {
+                    eprintln!("\nIniciando o worker (já elevado)…");
+                }
+                method => eprintln!("\nPedindo elevação ({method})…"),
+            }
+        }
+        let executed = engine
+            .apply(&preview.plan, &*elevator, &self.ctx)
+            .await
+            .context("o backup não foi concluído")?;
+        let backup_id = executed.backup.clone();
+        let outcome = Outcome::of(&[&executed]);
+        let mut export_res = None;
+        if let (Some(dest), Some(id)) = (&args.export, backup_id) {
             let store = FsBackupStore::new(&SystemPaths::native().backups);
             let summary = export_kit(&store, &id, dest, Some(&report)).with_context(|| {
                 format!(
@@ -619,15 +682,19 @@ impl Session {
                     dest.display()
                 )
             })?;
-            if !self.json {
+            export_res = Some(summary);
+        }
+        if self.json {
+            Self::print_json(&json!({
+                "preview": wrapped,
+                "result": UpdateOutcome { elevated: Some(executed), user: None },
+                "export": export_res,
+            }))?;
+        } else {
+            render::report("Sistema (worker elevado)", &executed, &summaries(&preview));
+            if let Some(summary) = &export_res {
                 println!();
-                render::export_summary(&summary);
-            } else {
-                eprintln!(
-                    "Kit de Formatação exportado para {} ({} arquivo(s)).",
-                    summary.destination.display(),
-                    summary.files_copied
-                );
+                render::export_summary(summary);
             }
         }
         Ok(outcome)
@@ -686,6 +753,27 @@ impl Session {
         }
         if let (Some(id), Some(dest)) = (&args.export, &args.to) {
             let id = parse_backup_id(id)?;
+            if args.apply.dry_run {
+                let verified = store
+                    .verify(&id)
+                    .with_context(|| format!("o backup {id} não passou na conferência"))?;
+                let manifest = verified.get();
+                if self.json {
+                    Self::print_json(&json!({
+                        "dry_run": true,
+                        "backup_id": id,
+                        "destination": dest,
+                        "files": manifest.file_count(),
+                    }))?;
+                } else {
+                    println!(
+                        "Simulação (--dry-run): o backup {id} está íntegro ({} arquivo(s)) e seria exportado para {}.",
+                        manifest.file_count(),
+                        dest.display()
+                    );
+                }
+                return Ok(Outcome::Success);
+            }
             let last_scan = self.load_last_report();
             let summary = export_kit(&store, &id, dest, last_scan.as_ref())
                 .with_context(|| format!("não foi possível exportar o backup {id}"))?;
@@ -815,13 +903,43 @@ impl Session {
                 let _ = runner.run(&spec, &self.ctx).await;
             }
         }
+        let failed_sources: Vec<(String, String)> = search
+            .sources
+            .iter()
+            .filter_map(|s| {
+                s.error
+                    .as_ref()
+                    .map(|e| (render::source_name(s.kind).to_owned(), e.clone()))
+            })
+            .collect();
+        let attempted = search
+            .sources
+            .iter()
+            .filter(|s| {
+                !matches!(
+                    s.availability,
+                    calango_core::platform::Availability::Unavailable { .. }
+                )
+            })
+            .count();
+        let all_failed = attempted > 0 && failed_sources.len() == attempted;
+
         if self.json {
             Self::print_json(&json!({
                 "total": total,
                 "drivers": drivers.len(),
                 "apps": apps.len(),
                 "candidates": search.candidates,
+                "errors": failed_sources.iter().map(|(s, e)| json!({ "source": s, "error": e })).collect::<Vec<_>>(),
             }))?;
+        } else if total == 0 && !failed_sources.is_empty() {
+            println!(
+                "DriverCalango: não foi possível consultar {} fonte(s) (0 atualizações confirmadas):",
+                failed_sources.len()
+            );
+            for (src, err) in &failed_sources {
+                println!("  • {src}: {err}");
+            }
         } else if total == 0 {
             println!("DriverCalango: tudo em dia (0 atualizações pendentes).");
         } else {
@@ -830,8 +948,15 @@ impl Session {
                 drivers.len(),
                 apps.len()
             );
+            for (src, err) in &failed_sources {
+                eprintln!("aviso: fonte {src} falhou: {err}");
+            }
         }
-        Ok(Outcome::Success)
+        Ok(if all_failed {
+            Outcome::Failed
+        } else {
+            Outcome::Success
+        })
     }
 
     pub async fn find_driver(&self, args: &crate::args::FindDriverArgs) -> Result<Outcome> {
@@ -892,7 +1017,11 @@ impl Session {
         let verified = store
             .verify(&id)
             .with_context(|| format!("o backup {id} não passou na conferência de SHA-256"))?;
-        let engine = self.engine(None, args.allow_without_restore_point)?;
+        let engine = self.engine_full(EngineBuildOpts {
+            allow_without_restore_point: args.allow_without_restore_point,
+            retention: args.retention.policy(),
+            ..EngineBuildOpts::default()
+        })?;
         let report = self.scan_for_plan(&engine).await?;
         let plan = engine
             .plan_rollback(&report, &verified)
@@ -1010,13 +1139,26 @@ impl Session {
             .scan(&ScanOptions::default(), &self.ctx)
             .await
             .context("falha no scan atual")?;
-        self.save_report(&after);
+        // Comparar contra um arquivo externo (`--against`) não deve sobrescrever o baseline local.
+        if args.against.is_none() {
+            self.save_report(&after);
+        }
 
         let diff = diff_scans(&before, &after);
+        let regressions = diagnostics::detect_regressions(&diff, &after);
         if self.json {
-            Self::print_json(&diff)?;
+            #[derive(serde::Serialize)]
+            struct DiffJson<'a> {
+                #[serde(flatten)]
+                diff: &'a calango_core::diff::ScanDiff,
+                regressions: &'a [diagnostics::RegressionFinding],
+            }
+            Self::print_json(&DiffJson {
+                diff: &diff,
+                regressions: &regressions,
+            })?;
         } else {
-            render::diff(&diff);
+            render::diff(&diff, &regressions);
         }
         Ok(Outcome::Success)
     }
@@ -1130,7 +1272,7 @@ impl Session {
         } else {
             packages
                 .iter()
-                .filter(|p| !p.in_use && (args.all_unused || p.superseded))
+                .filter(|p| !p.in_use && !p.disconnected && (args.all_unused || p.superseded))
                 .filter_map(|p| OemInf::from_str(&p.published_name).ok())
                 .collect()
         };
@@ -1159,10 +1301,12 @@ impl Session {
     }
 
     pub async fn restore_kit(&self, args: &RestoreKitArgs) -> Result<Outcome> {
-        let kit = verify_kit(&args.kit_dir).with_context(|| {
+        let abs_kit = std::path::absolute(&args.kit_dir)
+            .with_context(|| format!("caminho inválido para o kit: {}", args.kit_dir.display()))?;
+        let kit = verify_kit(&abs_kit).with_context(|| {
             format!(
                 "o Kit de Formatação em {} não passou na conferência de integridade SHA-256",
-                args.kit_dir.display()
+                abs_kit.display()
             )
         })?;
         if !self.json {
@@ -1217,7 +1361,7 @@ impl Session {
 
         let sources = SourceArgs {
             sources: vec![crate::args::SourceArg::LocalInf],
-            drivers_only: true,
+            drivers_only: false,
             apps_only: false,
             windows_update_direct: false,
             no_unknown_apps: true,
@@ -1226,19 +1370,32 @@ impl Session {
         };
         let engine = self.engine_full(EngineBuildOpts {
             sources: Some(&sources),
+            restore_mode: true,
             allow_without_restore_point: args.allow_without_restore_point,
+            retention: args.retention.policy(),
             ..EngineBuildOpts::default()
         })?;
         let report = self.scan_for_plan(&engine).await?;
         let search = engine
             .find_updates(&report, &[SourceKind::LocalInfRepository], &self.ctx)
             .await;
+        if !self.json {
+            for src in &search.sources {
+                if let Some(err) = &src.error {
+                    eprintln!("aviso: fonte do kit falhou: {err}");
+                }
+                for w in &src.warnings {
+                    eprintln!("aviso [{}]: {}", w.origin, w.message);
+                }
+            }
+        }
         if search.candidates.is_empty() {
             if self.json {
                 Self::print_json(&json!({
                     "verified": true,
                     "kit": kit,
                     "candidates": [],
+                    "sources": search.sources,
                 }))?;
             } else {
                 println!(
@@ -1253,6 +1410,39 @@ impl Session {
             .run_update_with_backup(&engine, &report, &plan, &preview, None, &args.apply)
             .await?;
         Ok(exit)
+    }
+
+    pub async fn repair_dkms(&self, args: &RepairDkmsArgs) -> Result<Outcome> {
+        let engine = self.engine_full(EngineBuildOpts {
+            retention: args.retention.policy(),
+            ..EngineBuildOpts::default()
+        })?;
+        let report = self.scan_for_plan(&engine).await?;
+        let broken = Engine::broken_dkms_modules(&report);
+        if broken.is_empty() && !args.force {
+            if self.json {
+                Self::print_json(&json!({
+                    "broken_dkms_modules": [],
+                    "repaired": false,
+                }))?;
+            } else {
+                println!(
+                    "Nenhum módulo DKMS pendente para o kernel atual (use --force para executar `dkms autoinstall` mesmo assim)."
+                );
+            }
+            return Ok(Outcome::Success);
+        }
+        if !self.json && !broken.is_empty() {
+            println!(
+                "Módulo(s) DKMS ausente(s) no kernel em uso: {}",
+                broken.join(", ")
+            );
+            println!();
+        }
+        let plan = engine.plan_dkms_repair(&report)?;
+        let preview = engine.preview(&plan, &self.ctx).await?;
+        self.run_elevated(&engine, &report, &preview, &args.apply)
+            .await
     }
 }
 
@@ -1286,7 +1476,11 @@ impl Session {
                 "can_install": installable.is_ok(),
                 "cannot_install_reason": installable.as_ref().err().map(ToString::to_string),
             }))?;
-            return Ok(Outcome::Success);
+            return Ok(if !args.check && installable.is_err() {
+                Outcome::Failed
+            } else {
+                Outcome::Success
+            });
         }
         if !self.json {
             println!(
@@ -1299,6 +1493,11 @@ impl Session {
             }
         }
         if args.check {
+            if !self.json
+                && let Err(reason) = &installable
+            {
+                println!("Instalação automática indisponível: {reason}");
+            }
             return Ok(Outcome::Success);
         }
         installable.map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1308,7 +1507,7 @@ impl Session {
         };
         if !self.confirm(&apply)? {
             println!("Nada foi alterado.");
-            return Ok(Outcome::Success);
+            return Ok(Outcome::Cancelled);
         }
         let show_progress = !self.json && !self.quiet;
         let installed = tokio::task::spawn_blocking(move || {

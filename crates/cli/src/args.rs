@@ -67,6 +67,8 @@ pub enum Command {
     Cleanup(CleanupArgs),
     /// Valida (SHA-256) e restaura um Kit de Formatação exportado para pasta/pendrive.
     RestoreKit(RestoreKitArgs),
+    /// Linux: recompila módulos DKMS ausentes para o kernel em uso (`dkms autoinstall`, com backup).
+    RepairDkms(RepairDkmsArgs),
     /// Gera script de autocompletar para bash, zsh, fish, powershell ou elvish.
     Completions(CompletionsArgs),
     /// Ferramentas disponíveis, privilégios e pastas usadas.
@@ -141,15 +143,20 @@ impl From<SourceArg> for SourceKind {
 #[derive(Debug, Args)]
 pub struct SourceArgs {
     /// Consultar só estas fontes (pode repetir).
-    #[arg(long = "source", value_enum, value_name = "FONTE")]
+    #[arg(
+        long = "source",
+        value_enum,
+        value_name = "FONTE",
+        conflicts_with_all = ["drivers_only", "apps_only"]
+    )]
     pub sources: Vec<SourceArg>,
 
     /// Só drivers e firmware (deixa os aplicativos de fora).
-    #[arg(long, conflicts_with = "apps_only")]
+    #[arg(long, conflicts_with_all = ["apps_only", "sources"])]
     pub drivers_only: bool,
 
     /// Só aplicativos (deixa drivers e firmware de fora).
-    #[arg(long, conflicts_with = "drivers_only")]
+    #[arg(long, conflicts_with_all = ["drivers_only", "sources"])]
     pub apps_only: bool,
 
     /// Windows: consultar o Windows Update da Microsoft mesmo com WSUS/política corporativa.
@@ -361,11 +368,11 @@ pub struct IgnoreArgs {
     pub ids: Vec<String>,
 
     /// Remove os IDs informados da lista de ignorados.
-    #[arg(long, conflicts_with = "clear")]
+    #[arg(long, requires = "ids", conflicts_with = "clear")]
     pub remove: bool,
 
     /// Limpa toda a lista de atualizações ignoradas.
-    #[arg(long, conflicts_with = "remove")]
+    #[arg(long, conflicts_with_all = ["remove", "ids"])]
     pub clear: bool,
 }
 
@@ -437,6 +444,9 @@ pub struct RollbackArgs {
     /// desfazer uma atualização nas últimas 24 h).
     #[arg(long)]
     pub allow_without_restore_point: bool,
+
+    #[command(flatten)]
+    pub retention: RetentionArgs,
 }
 
 #[derive(Debug, Args)]
@@ -451,6 +461,22 @@ pub struct RestoreKitArgs {
     /// Windows: seguir mesmo sem ponto de restauração novo.
     #[arg(long)]
     pub allow_without_restore_point: bool,
+
+    #[command(flatten)]
+    pub retention: RetentionArgs,
+}
+
+#[derive(Debug, Args)]
+pub struct RepairDkmsArgs {
+    /// Executar `dkms autoinstall` mesmo que nenhum módulo quebrado tenha sido detectado.
+    #[arg(long)]
+    pub force: bool,
+
+    #[command(flatten)]
+    pub apply: ApplyArgs,
+
+    #[command(flatten)]
+    pub retention: RetentionArgs,
 }
 
 #[derive(Debug, Args)]
@@ -557,7 +583,14 @@ mod tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["calango", "restore-kit", "/tmp/kit", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["calango", "repair-dkms", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["calango", "completions", "bash"]).is_ok());
         assert!(Cli::try_parse_from(["calango", "scan", "--html", "/tmp/report.html"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["calango", "updates", "--source", "winget", "--drivers-only"])
+                .is_err()
+        );
+        assert!(Cli::try_parse_from(["calango", "ignore", "--remove"]).is_err());
+        assert!(Cli::try_parse_from(["calango", "ignore", "--clear", "pkg:a"]).is_err());
     }
 }
