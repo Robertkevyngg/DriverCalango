@@ -235,27 +235,36 @@ impl Session {
         Ok(())
     }
 
-    /// Guarda o último scan na pasta de dados (preservando o anterior em `previous-scan.json`).
+    /// Guarda o último scan na pasta de dados (preservando o anterior em `previous-scan.json`),
+    /// sempre de forma atômica e sem seguir links simbólicos.
     fn save_report(&self, report: &ScanReport) {
         let Some(paths) = &self.user_paths else {
             return;
         };
         let last = paths.data.join("last-scan.json");
         let prev = paths.data.join("previous-scan.json");
-        let result = std::fs::create_dir_all(&paths.data).and_then(|()| {
-            if last.is_file() {
-                let _ = std::fs::copy(&last, &prev);
+        let payload = match serde_json::to_vec_pretty(report) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(error = %err, "não foi possível serializar o relatório do scan");
+                return;
             }
-            std::fs::write(&last, serde_json::to_vec_pretty(report).unwrap_or_default())
-        });
-        if let Err(err) = result {
+        };
+        if let Err(err) = calango_core::fsutil::ensure_user_dir_nolink(&paths.data) {
+            tracing::warn!(error = %err, "não foi possível preparar a pasta de dados do scan");
+            return;
+        }
+        if let Ok(prev_bytes) = calango_core::fsutil::read_limited(&last, 32 * 1024 * 1024) {
+            let _ = calango_core::fsutil::write_atomic(&prev, &prev_bytes);
+        }
+        if let Err(err) = calango_core::fsutil::write_atomic(&last, &payload) {
             tracing::warn!(error = %err, "não foi possível salvar o relatório do scan");
         }
     }
 
     fn load_last_report(&self) -> Option<ScanReport> {
         let path = self.user_paths.as_ref()?.data.join("last-scan.json");
-        let data = std::fs::read(&path).ok()?;
+        let data = calango_core::fsutil::read_limited(&path, 32 * 1024 * 1024).ok()?;
         serde_json::from_slice(&data).ok()
     }
 
@@ -369,9 +378,25 @@ impl Session {
             let before = search.candidates.len();
             search.candidates.retain(|c| !cfg.is_ignored(&c.id));
             hidden_ignored = before.saturating_sub(search.candidates.len());
+            for src in &mut search.sources {
+                src.found = search
+                    .candidates
+                    .iter()
+                    .filter(|c| c.locator.kind() == src.kind)
+                    .count();
+            }
         }
         if self.json {
-            Self::print_json(&search)?;
+            #[derive(serde::Serialize)]
+            struct UpdatesJson<'a> {
+                #[serde(flatten)]
+                search: &'a calango_core::engine::UpdateSearch,
+                hidden_ignored: usize,
+            }
+            Self::print_json(&UpdatesJson {
+                search: &search,
+                hidden_ignored,
+            })?;
         } else {
             render::updates(&search);
             if hidden_ignored > 0 {
@@ -531,7 +556,7 @@ impl Session {
         };
         if let Some(elevated) = &plan.elevated {
             let elevator = self.elevator(report)?;
-            if !self.json {
+            if !self.json && !self.quiet {
                 match elevator.method() {
                     calango_core::exec::ElevationMethod::AlreadyElevated => {
                         eprintln!("\nIniciando o worker (já elevado)…");
@@ -659,7 +684,7 @@ impl Session {
             return Ok(Outcome::Cancelled);
         }
         let elevator = self.elevator(&report)?;
-        if !self.json {
+        if !self.json && !self.quiet {
             match elevator.method() {
                 calango_core::exec::ElevationMethod::AlreadyElevated => {
                     eprintln!("\nIniciando o worker (já elevado)…");
@@ -672,29 +697,40 @@ impl Session {
             .await
             .context("o backup não foi concluído")?;
         let backup_id = executed.backup.clone();
-        let outcome = Outcome::of(&[&executed]);
+        let mut outcome = Outcome::of(&[&executed]);
         let mut export_res = None;
-        if let (Some(dest), Some(id)) = (&args.export, backup_id) {
+        let mut export_err: Option<String> = None;
+        if let (Some(dest), Some(id)) = (&args.export, backup_id.clone()) {
             let store = FsBackupStore::new(&SystemPaths::native().backups);
-            let summary = export_kit(&store, &id, dest, Some(&report)).with_context(|| {
-                format!(
-                    "não foi possível exportar o Kit de Formatação para {}",
-                    dest.display()
-                )
-            })?;
-            export_res = Some(summary);
+            match export_kit(&store, &id, dest, Some(&report)) {
+                Ok(summary) => export_res = Some(summary),
+                Err(err) => {
+                    export_err = Some(format!(
+                        "backup {id} criado com sucesso, mas a exportação do Kit de Formatação para {} falhou: {err}",
+                        dest.display()
+                    ));
+                    if outcome == Outcome::Success {
+                        outcome = Outcome::Partial;
+                    }
+                }
+            }
         }
         if self.json {
             Self::print_json(&json!({
                 "preview": wrapped,
                 "result": UpdateOutcome { elevated: Some(executed), user: None },
+                "backup_id": backup_id,
                 "export": export_res,
+                "export_error": export_err,
             }))?;
         } else {
             render::report("Sistema (worker elevado)", &executed, &summaries(&preview));
             if let Some(summary) = &export_res {
                 println!();
                 render::export_summary(summary);
+            }
+            if let Some(err) = &export_err {
+                eprintln!("\nerro na exportação: {err}");
             }
         }
         Ok(outcome)
@@ -903,14 +939,10 @@ impl Session {
                 let _ = runner.run(&spec, &self.ctx).await;
             }
         }
-        let failed_sources: Vec<(String, String)> = search
+        let failed_sources: Vec<(SourceKind, String)> = search
             .sources
             .iter()
-            .filter_map(|s| {
-                s.error
-                    .as_ref()
-                    .map(|e| (render::source_name(s.kind).to_owned(), e.clone()))
-            })
+            .filter_map(|s| s.error.as_ref().map(|e| (s.kind, e.clone())))
             .collect();
         let attempted = search
             .sources
@@ -930,15 +962,18 @@ impl Session {
                 "drivers": drivers.len(),
                 "apps": apps.len(),
                 "candidates": search.candidates,
-                "errors": failed_sources.iter().map(|(s, e)| json!({ "source": s, "error": e })).collect::<Vec<_>>(),
+                "errors": failed_sources
+                    .iter()
+                    .map(|(kind, e)| json!({ "source": kind, "error": e }))
+                    .collect::<Vec<_>>(),
             }))?;
         } else if total == 0 && !failed_sources.is_empty() {
             println!(
                 "DriverCalango: não foi possível consultar {} fonte(s) (0 atualizações confirmadas):",
                 failed_sources.len()
             );
-            for (src, err) in &failed_sources {
-                println!("  • {src}: {err}");
+            for (kind, err) in &failed_sources {
+                println!("  • {}: {err}", render::source_name(*kind));
             }
         } else if total == 0 {
             println!("DriverCalango: tudo em dia (0 atualizações pendentes).");
@@ -948,12 +983,16 @@ impl Session {
                 drivers.len(),
                 apps.len()
             );
-            for (src, err) in &failed_sources {
-                eprintln!("aviso: fonte {src} falhou: {err}");
+            if !self.quiet {
+                for (kind, err) in &failed_sources {
+                    eprintln!("aviso: fonte {} falhou: {err}", render::source_name(*kind));
+                }
             }
         }
         Ok(if all_failed {
             Outcome::Failed
+        } else if !failed_sources.is_empty() {
+            Outcome::Partial
         } else {
             Outcome::Success
         })
@@ -1019,6 +1058,7 @@ impl Session {
             .with_context(|| format!("o backup {id} não passou na conferência de SHA-256"))?;
         let engine = self.engine_full(EngineBuildOpts {
             allow_without_restore_point: args.allow_without_restore_point,
+            allow_firmware_on_battery: args.allow_firmware_on_battery,
             retention: args.retention.policy(),
             ..EngineBuildOpts::default()
         })?;
@@ -1047,7 +1087,7 @@ impl Session {
             ))
             .into());
         }
-        std::fs::create_dir_all(dir)
+        calango_core::fsutil::ensure_user_dir_nolink(dir)
             .with_context(|| format!("não foi possível criar {}", dir.display()))?;
         let engine = self.engine_recording(None, false, Some(dir))?;
         let report = engine
@@ -1055,10 +1095,13 @@ impl Session {
             .await
             .context("falha no scan")?;
         let search = engine.find_updates(&report, &[], &self.ctx).await;
-        std::fs::write(dir.join("scan.json"), serde_json::to_vec_pretty(&report)?)?;
-        std::fs::write(
-            dir.join("updates.json"),
-            serde_json::to_vec_pretty(&search)?,
+        calango_core::fsutil::write_nofollow(
+            &dir.join("scan.json"),
+            &serde_json::to_vec_pretty(&report)?,
+        )?;
+        calango_core::fsutil::write_nofollow(
+            &dir.join("updates.json"),
+            &serde_json::to_vec_pretty(&search)?,
         )?;
         let files = std::fs::read_dir(dir).map(Iterator::count).unwrap_or(0);
         if self.json {
@@ -1121,28 +1164,52 @@ impl Session {
     }
 
     pub async fn diff(&self, args: &DiffArgs) -> Result<Outcome> {
-        let before_path = match &args.against {
-            Some(path) => path.clone(),
-            None => self.data_dir().join("last-scan.json"),
-        };
-        let before_bytes = std::fs::read(&before_path).map_err(|_| {
-            UsageError(format!(
-                "scan anterior não encontrado em {}; rode `calango scan` primeiro ou informe `--against <arquivo>`",
-                before_path.display()
-            ))
-        })?;
-        let before: ScanReport = serde_json::from_slice(&before_bytes)
-            .with_context(|| format!("arquivo de scan inválido: {}", before_path.display()))?;
+        let (before, after) = if args.saved {
+            let prev_path = self.data_dir().join("previous-scan.json");
+            let last_path = self.data_dir().join("last-scan.json");
+            let prev_bytes =
+                calango_core::fsutil::read_limited(&prev_path, 32 * 1024 * 1024).map_err(|_| {
+                    UsageError(format!(
+                        "scan anterior não encontrado em {}; são necessários pelo menos dois `calango scan` salvos",
+                        prev_path.display()
+                    ))
+                })?;
+            let last_bytes = calango_core::fsutil::read_limited(&last_path, 32 * 1024 * 1024)
+                .map_err(|_| {
+                    UsageError(format!(
+                        "último scan não encontrado em {}; rode `calango scan` primeiro",
+                        last_path.display()
+                    ))
+                })?;
+            let before: ScanReport = serde_json::from_slice(&prev_bytes)
+                .with_context(|| format!("arquivo de scan inválido: {}", prev_path.display()))?;
+            let after: ScanReport = serde_json::from_slice(&last_bytes)
+                .with_context(|| format!("arquivo de scan inválido: {}", last_path.display()))?;
+            (before, after)
+        } else {
+            let before_path = match &args.against {
+                Some(path) => path.clone(),
+                None => self.data_dir().join("last-scan.json"),
+            };
+            let before_bytes = calango_core::fsutil::read_limited(&before_path, 32 * 1024 * 1024)
+                .map_err(|_| {
+                    UsageError(format!(
+                        "scan anterior não encontrado em {}; rode `calango scan` primeiro ou informe `--against <arquivo>`",
+                        before_path.display()
+                    ))
+                })?;
+            let before: ScanReport = serde_json::from_slice(&before_bytes)
+                .with_context(|| format!("arquivo de scan inválido: {}", before_path.display()))?;
 
-        let engine = self.engine(None, false)?;
-        let after = engine
-            .scan(&ScanOptions::default(), &self.ctx)
-            .await
-            .context("falha no scan atual")?;
-        // Comparar contra um arquivo externo (`--against`) não deve sobrescrever o baseline local.
-        if args.against.is_none() {
-            self.save_report(&after);
-        }
+            // `calango diff` é estritamente somente-leitura: nunca sobrescreve `last-scan.json`
+            // para que rodá-lo duas vezes produza sempre o mesmo diff.
+            let engine = self.engine(None, false)?;
+            let after = engine
+                .scan(&ScanOptions::default(), &self.ctx)
+                .await
+                .context("falha no scan atual")?;
+            (before, after)
+        };
 
         let diff = diff_scans(&before, &after);
         let regressions = diagnostics::detect_regressions(&diff, &after);
@@ -1160,7 +1227,11 @@ impl Session {
         } else {
             render::diff(&diff, &regressions);
         }
-        Ok(Outcome::Success)
+        Ok(if args.fail_on_regression && !regressions.is_empty() {
+            Outcome::Partial
+        } else {
+            Outcome::Success
+        })
     }
 
     pub fn ignore(&self, args: &IgnoreArgs) -> Result<Outcome> {
@@ -1317,6 +1388,39 @@ impl Session {
         }
 
         let Some(drivers_dir) = kit.drivers_dir.clone() else {
+            // Linux: restauração automatizada de pacotes da distro, Snaps e Flatpaks do kit.
+            if calango_core::model::Platform::current()
+                == Some(calango_core::model::Platform::Linux)
+                && kit.manifest.system.platform == calango_core::model::Platform::Linux
+            {
+                let engine = self.engine_full(EngineBuildOpts {
+                    retention: args.retention.policy(),
+                    ..EngineBuildOpts::default()
+                })?;
+                let report = self.scan_for_plan(&engine).await?;
+                match engine.plan_restore_kit_linux(&report, &kit) {
+                    Ok(plan) => {
+                        let preview = engine.preview(&plan, &self.ctx).await?;
+                        return self
+                            .run_elevated(&engine, &report, &preview, &args.apply)
+                            .await;
+                    }
+                    Err(calango_core::CoreError::Policy(msg)) => {
+                        if self.json {
+                            Self::print_json(&json!({
+                                "verified": true,
+                                "kit": kit,
+                                "restored": false,
+                                "note": msg,
+                            }))?;
+                        } else {
+                            println!("{msg}");
+                        }
+                        return Ok(Outcome::Success);
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
             if self.json {
                 Self::print_json(&json!({
                     "verified": true,

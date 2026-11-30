@@ -24,11 +24,11 @@ pub struct Cli {
     pub json: bool,
 
     /// Mais detalhes no stderr (-v, -vv).
-    #[arg(short, long, action = ArgAction::Count, global = true)]
+    #[arg(short, long, action = ArgAction::Count, global = true, conflicts_with = "quiet")]
     pub verbose: u8,
 
     /// Sem mensagens de progresso.
-    #[arg(short, long, global = true)]
+    #[arg(short, long, global = true, conflicts_with = "verbose")]
     pub quiet: bool,
 
     #[command(subcommand)]
@@ -116,7 +116,7 @@ pub enum SourceArg {
     Choco,
     /// Aplicativos instalados via Scoop (Windows).
     Scoop,
-    /// Ferramenta oficial de drivers do fabricante da GPU (NVIDIA/Intel), instalada pelo winget.
+    /// Ferramenta oficial de drivers da GPU (NVIDIA/Intel/AMD) e OEM (Dell/Lenovo/HP), instalada pelo winget.
     Vendor,
 }
 
@@ -152,11 +152,11 @@ pub struct SourceArgs {
     pub sources: Vec<SourceArg>,
 
     /// Só drivers e firmware (deixa os aplicativos de fora).
-    #[arg(long, conflicts_with_all = ["apps_only", "sources"])]
+    #[arg(long, conflicts_with_all = ["apps_only", "sources", "vendor_tools"])]
     pub drivers_only: bool,
 
     /// Só aplicativos (deixa drivers e firmware de fora).
-    #[arg(long, conflicts_with_all = ["drivers_only", "sources"])]
+    #[arg(long, conflicts_with_all = ["drivers_only", "sources", "inf_dir"])]
     pub apps_only: bool,
 
     /// Windows: consultar o Windows Update da Microsoft mesmo com WSUS/política corporativa.
@@ -199,10 +199,20 @@ pub struct ApplyArgs {
     pub yes: bool,
 }
 
+fn parse_min_one(raw: &str) -> Result<usize, String> {
+    let n: usize = raw
+        .parse()
+        .map_err(|_| format!("valor inteiro inválido: `{raw}`"))?;
+    if n == 0 {
+        return Err("o valor mínimo é 1".into());
+    }
+    Ok(n)
+}
+
 #[derive(Debug, Args, Clone, Copy, Default)]
 pub struct RetentionArgs {
-    /// Quantos backups recentes manter na limpeza automática (padrão: 10).
-    #[arg(long, value_name = "N")]
+    /// Quantos backups recentes manter na limpeza automática (mínimo 1; padrão: 10).
+    #[arg(long, value_name = "N", value_parser = parse_min_one)]
     pub keep_backups: Option<usize>,
 
     /// Limite aproximado de espaço total dos backups em GiB (0 = sem limite; padrão: 20).
@@ -269,7 +279,7 @@ pub struct UpdateArgs {
     #[arg(long)]
     pub allow_without_restore_point: bool,
 
-    /// Windows: permitir atualização de firmware (UEFI/BIOS) mesmo fora da tomada.
+    /// Permitir atualização de firmware (UEFI/BIOS/LVFS) mesmo rodando na bateria.
     #[arg(long)]
     pub allow_firmware_on_battery: bool,
 
@@ -281,7 +291,7 @@ pub struct UpdateArgs {
 }
 
 #[derive(Debug, Args)]
-#[command(group(ArgGroup::new("selection").required(true).multiple(true).args(["all", "target"])))]
+#[command(group(ArgGroup::new("selection").required(true).multiple(false).args(["all", "target"])))]
 pub struct BackupArgs {
     /// Windows: todos os drivers de terceiros. Linux: todos os pacotes de driver/firmware.
     #[arg(long)]
@@ -336,7 +346,7 @@ pub struct BackupsArgs {
     pub delete_old: bool,
 
     /// Quantos backups mais recentes manter com `--delete-old` (mínimo 1).
-    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(usize), requires = "delete_old")]
+    #[arg(long, default_value_t = 1, value_parser = parse_min_one, requires = "delete_old")]
     pub keep: usize,
 
     #[command(flatten)]
@@ -357,8 +367,16 @@ pub struct HistoryArgs {
 #[derive(Debug, Args)]
 pub struct DiffArgs {
     /// Arquivo JSON de scan anterior para comparar (padrão: `last-scan.json` salvo).
-    #[arg(long, value_name = "ARQUIVO")]
+    #[arg(long, value_name = "ARQUIVO", conflicts_with = "saved")]
     pub against: Option<PathBuf>,
+
+    /// Comparar os dois últimos scans salvos (`previous-scan.json` vs `last-scan.json`), sem rodar novo scan.
+    #[arg(long, conflicts_with = "against")]
+    pub saved: bool,
+
+    /// Retornar código de saída 3 se alguma regressão de dispositivo/driver for detectada.
+    #[arg(long)]
+    pub fail_on_regression: bool,
 }
 
 #[derive(Debug, Args)]
@@ -414,11 +432,15 @@ pub enum ScheduleCommand {
 #[derive(Debug, Args)]
 pub struct CleanupArgs {
     /// Incluir qualquer pacote `oemNN.inf` sem dispositivo ativo (além das versões substituídas).
-    #[arg(long)]
+    #[arg(long, conflicts_with = "packages")]
     pub all_unused: bool,
 
     /// Pacotes específicos (`oem12.inf`) para limpar (pode repetir).
-    #[arg(long = "package", value_name = "OEM.INF")]
+    #[arg(
+        long = "package",
+        value_name = "OEM.INF",
+        conflicts_with = "all_unused"
+    )]
     pub packages: Vec<String>,
 
     #[command(flatten)]
@@ -444,6 +466,10 @@ pub struct RollbackArgs {
     /// desfazer uma atualização nas últimas 24 h).
     #[arg(long)]
     pub allow_without_restore_point: bool,
+
+    /// Permitir downgrade de firmware (UEFI/BIOS/LVFS) mesmo rodando na bateria.
+    #[arg(long)]
+    pub allow_firmware_on_battery: bool,
 
     #[command(flatten)]
     pub retention: RetentionArgs,
@@ -592,5 +618,48 @@ mod tests {
         );
         assert!(Cli::try_parse_from(["calango", "ignore", "--remove"]).is_err());
         assert!(Cli::try_parse_from(["calango", "ignore", "--clear", "pkg:a"]).is_err());
+        // Novos conflitos e validações v0.5.0:
+        assert!(Cli::try_parse_from(["calango", "-q", "-v", "scan"]).is_err());
+        assert!(Cli::try_parse_from(["calango", "backup", "--all", "--target", "linux"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "calango",
+                "cleanup",
+                "--all-unused",
+                "--package",
+                "oem1.inf"
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["calango", "updates", "--drivers-only", "--vendor-tools"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["calango", "updates", "--apps-only", "--inf-dir", "/tmp"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["calango", "backups", "--delete-old", "--keep", "0"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["calango", "update", "--all", "--keep-backups", "0"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["calango", "diff", "--saved", "--fail-on-regression"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["calango", "diff", "--saved", "--against", "a.json"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "calango",
+                "rollback",
+                "20261127T120000Z-0193a3f2",
+                "--allow-firmware-on-battery",
+                "--dry-run"
+            ])
+            .is_ok()
+        );
     }
 }

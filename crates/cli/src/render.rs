@@ -479,7 +479,8 @@ fn plan_touches_dkms_or_proprietary(plan: &calango_core::plan::ExecutionPlan) ->
         ) => true,
         PrivilegedAction::Linux(
             LinuxAction::UpgradePackages { packages, .. }
-            | LinuxAction::InstallPackages { packages, .. },
+            | LinuxAction::InstallPackages { packages, .. }
+            | LinuxAction::RestorePackages { packages, .. },
         ) => packages.iter().any(|p| {
             let n = p.name.as_str().to_ascii_lowercase();
             n.contains("dkms") || n.contains("nvidia") || n.contains("akmod")
@@ -663,8 +664,8 @@ fn record(op: &RecordOp) -> String {
             max_total_bytes,
         } => match max_total_bytes {
             Some(bytes) => format!(
-                "configurar retenção: manter últimos {keep_last} backup(s), limite {} GiB",
-                bytes / (1024 * 1024 * 1024)
+                "configurar retenção: manter últimos {keep_last} backup(s), limite {}",
+                size(*bytes)
             ),
             None => format!("configurar retenção: manter últimos {keep_last} backup(s)"),
         },
@@ -917,20 +918,29 @@ pub fn diff(diff: &ScanDiff, regressions: &[RegressionFinding]) {
         println!("Drivers alterados ({}):", diff.driver_changes.len());
         let mut t = table(&["Dispositivo", "Antes", "Depois"]);
         for ch in &diff.driver_changes {
-            let before = format!(
-                "{} {}",
-                ch.before_driver.as_deref().unwrap_or("-"),
-                ch.before_version.as_deref().unwrap_or("")
-            );
-            let after = format!(
-                "{} {}",
-                ch.after_driver.as_deref().unwrap_or("-"),
-                ch.after_version.as_deref().unwrap_or("")
-            );
+            let fmt_side = |drv: Option<&str>, ver: Option<&str>, inf: Option<&str>| {
+                let mut s = format!("{} {}", drv.unwrap_or("-"), ver.unwrap_or(""))
+                    .trim()
+                    .to_owned();
+                if let Some(inf) = inf
+                    && ch.before_inf != ch.after_inf
+                {
+                    let _ = write!(s, " ({inf})");
+                }
+                s
+            };
             t.add_row(vec![
                 ch.device_name.clone(),
-                before.trim().to_owned(),
-                after.trim().to_owned(),
+                fmt_side(
+                    ch.before_driver.as_deref(),
+                    ch.before_version.as_deref(),
+                    ch.before_inf.as_deref(),
+                ),
+                fmt_side(
+                    ch.after_driver.as_deref(),
+                    ch.after_version.as_deref(),
+                    ch.after_inf.as_deref(),
+                ),
             ]);
         }
         println!("{t}");
@@ -988,6 +998,22 @@ pub fn diff(diff: &ScanDiff, regressions: &[RegressionFinding]) {
                 pkg.after_version.as_deref().unwrap_or("(removido)")
             );
         }
+    }
+    if !diff.broken_dkms_added.is_empty() {
+        println!();
+        println!(
+            "⚠ Novo(s) módulo(s) DKMS quebrado(s) ({}): {}",
+            diff.broken_dkms_added.len(),
+            diff.broken_dkms_added.join(", ")
+        );
+    }
+    if !diff.broken_dkms_resolved.is_empty() {
+        println!();
+        println!(
+            "✔ Módulo(s) DKMS reparado(s) ({}): {}",
+            diff.broken_dkms_resolved.len(),
+            diff.broken_dkms_resolved.join(", ")
+        );
     }
 }
 
