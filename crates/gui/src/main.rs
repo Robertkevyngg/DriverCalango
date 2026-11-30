@@ -65,7 +65,7 @@ fn main() -> ExitCode {
     setup.native_adapter_selector = Some(Arc::new(select_adapter));
     let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("DriverCalango — Vice Edition")
+            .with_title("DriverCalango")
             .with_app_id("drivercalango")
             .with_icon(icon)
             .with_drag_and_drop(true)

@@ -41,6 +41,16 @@ impl Language {
 fn detect_system_language() -> ResolvedLang {
     static DETECTED: OnceLock<ResolvedLang> = OnceLock::new();
     *DETECTED.get_or_init(|| {
+        // Detecção nativa multiplataforma (GetUserDefaultLocaleName no Windows, locale no Unix).
+        if let Some(locale) = sys_locale::get_locale() {
+            let lower = locale.trim().to_ascii_lowercase();
+            if lower.starts_with("pt") {
+                return ResolvedLang::PtBr;
+            }
+            if lower.starts_with("en") {
+                return ResolvedLang::EnUs;
+            }
+        }
         for var in ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
             if let Ok(val) = std::env::var(var) {
                 for entry in val.split(':') {

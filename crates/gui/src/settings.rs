@@ -108,6 +108,25 @@ impl Settings {
         }
     }
 
+    /// Aplica uma alteração incremental na lista de atualizações ignoradas recarregando
+    /// `config.json` antes de salvar, para nunca sobrescrever alterações feitas pela CLI.
+    pub fn toggle_ignored(&mut self, config_dir: Option<&Path>, id: &str) -> bool {
+        let mut shared = UserConfig::load(config_dir);
+        let now_ignored = if shared.is_ignored(id) || self.ignored_updates.contains(id) {
+            shared.unignore(id);
+            false
+        } else {
+            shared.ignore(id.to_owned());
+            true
+        };
+        self.ignored_updates = shared.ignored_updates.clone();
+        self.save_gui_only(config_dir);
+        if let Err(err) = shared.save(config_dir) {
+            tracing::warn!(error = %err, "não foi possível sincronizar config.json");
+        }
+        now_ignored
+    }
+
     pub fn save(&self, config_dir: Option<&Path>) {
         self.save_gui_only(config_dir);
         let Some(dir) = config_dir else {
@@ -177,5 +196,29 @@ mod tests {
         let reloaded = Settings::load(Some(tmp.path()));
         assert_eq!(reloaded.theme, ThemeMode::MiamiDaylight);
         assert!(reloaded.ignored_updates.contains("winget:Foo.Bar"));
+    }
+
+    #[test]
+    fn toggle_ignored_merges_with_external_cli_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut gui = Settings::default();
+        gui.save(Some(tmp.path()));
+
+        // CLI ignora um item enquanto a GUI está aberta.
+        let mut cli_cfg = UserConfig::load(Some(tmp.path()));
+        cli_cfg.ignore("pkg:mesa-vulkan-drivers");
+        cli_cfg.save(Some(tmp.path())).unwrap();
+
+        // GUI alterna outro item — o item da CLI deve ser preservado.
+        assert!(gui.toggle_ignored(Some(tmp.path()), "winget:Git.Git"));
+        let shared = UserConfig::load(Some(tmp.path()));
+        assert!(shared.is_ignored("pkg:mesa-vulkan-drivers"));
+        assert!(shared.is_ignored("winget:Git.Git"));
+
+        // Desmarcar na GUI remove só aquele item.
+        assert!(!gui.toggle_ignored(Some(tmp.path()), "winget:Git.Git"));
+        let shared = UserConfig::load(Some(tmp.path()));
+        assert!(shared.is_ignored("pkg:mesa-vulkan-drivers"));
+        assert!(!shared.is_ignored("winget:Git.Git"));
     }
 }
