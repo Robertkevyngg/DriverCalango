@@ -11,7 +11,7 @@
 | `drivercalango-<versão>-aarch64-pc-windows-msvc-gui.exe` | Windows ARM64: executável único da interface gráfica |
 | `drivercalango-<versão>-aarch64-pc-windows-msvc.zip` | Windows ARM64 portátil (GUI + CLI + completion PowerShell) |
 | `drivercalango_<versão>_amd64.deb` | Debian, Ubuntu, Mint, Pop!_OS… (x86_64, glibc 2.35+) |
-| `drivercalango_<versão>_arm64.deb` | Debian, Ubuntu, Raspberry Pi OS… (ARM64 nativo em `ubuntu-24.04-arm`) |
+| `drivercalango_<versão>_arm64.deb` | Debian, Ubuntu, Raspberry Pi OS… (ARM64 nativo em `ubuntu-22.04-arm`, glibc 2.35+) |
 | `drivercalango-<versão>-1.x86_64.rpm` | Fedora, RHEL, openSUSE… (x86_64) |
 | `drivercalango-<versão>-1.aarch64.rpm` | Fedora, RHEL, openSUSE… (ARM64 nativo) |
 | `drivercalango-<versão>-x86_64.AppImage` | Qualquer Linux x86_64 (portátil, runtime fixado com SHA-256, fallback `libxkbcommon-x11`, clique duplo ou `--cli`) |
@@ -117,7 +117,7 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
    git push origin v0.5.0
    ```
 
-3. O workflow **Release** compila nativamente em `ubuntu-22.04` (x86_64), `ubuntu-24.04-arm`
+3. O workflow **Release** compila nativamente em `ubuntu-22.04` (x86_64), `ubuntu-22.04-arm`
    (ARM64) e `windows-latest` (x64 + ARM64), testa `.deb`, `.AppImage` e `.msi`, extrai os GUIDs
    `ProductCode` para o manifesto WinGet, gera `SHA256SUMS`, assina com minisign (e SignPath no
    Windows, se configurado) e publica a release com as notas geradas pelo GitHub.

@@ -1,7 +1,7 @@
 # Maintainer: DriverCalango <https://github.com/Robertkevyngg/DriverCalango>
 # Atualize pkgver e sha256sums_* (usando SHA256SUMS da release) antes de publicar no AUR.
 pkgname=drivercalango-bin
-pkgver=0.5.0
+pkgver=0.5.1
 pkgrel=1
 pkgdesc='Atualizador seguro de drivers, firmware e apps com backup e rollback (CLI/GUI)'
 arch=('x86_64' 'aarch64')

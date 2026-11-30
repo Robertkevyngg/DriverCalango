@@ -50,14 +50,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # x86_64 em 22.04 (glibc 2.35 = máxima compatibilidade); ARM64 nativo em 24.04-arm.
+          # x86_64 em 22.04 (glibc 2.35 = máxima compatibilidade); ARM64 nativo em 22.04-arm (mesma glibc).
           - target: x86_64-unknown-linux-gnu
             runner: ubuntu-22.04
             deb_arch: amd64
             rpm_arch: x86_64
             build_appimage: true
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
             deb_arch: arm64
             rpm_arch: aarch64
             build_appimage: false
