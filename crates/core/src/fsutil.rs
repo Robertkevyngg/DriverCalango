@@ -318,7 +318,13 @@ pub fn hashed_files(dir: &Path, base: &Path) -> Result<Vec<BackupFile>> {
                 let relative = path
                     .strip_prefix(base)
                     .map_err(|_| CoreError::Policy(format!("{} fora do backup", path.display())))?
-                    .to_path_buf();
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    // Sempre `/`: o manifesto é o mesmo em qualquer SO (e `\` é recusado na
+                    // validação de caminhos).
+                    .join("/")
+                    .into();
                 files.push(BackupFile {
                     path: relative,
                     sha256,

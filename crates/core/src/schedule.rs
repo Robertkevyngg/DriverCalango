@@ -161,7 +161,8 @@ fn validate_cli_exe(cli_exe: &Path, forbid_quotes: bool) -> Result<String> {
             && b[1] == b':'
             && (b[2] == b'\\' || b[2] == b'/')
     };
-    if !cli_exe.is_absolute() && !looks_windows_abs {
+    // Sintaxe dos dois SOs (os testes do agendamento Linux também rodam no Windows).
+    if !cli_exe.is_absolute() && !looks_windows_abs && !text.starts_with('/') {
         return Err(CoreError::Policy(
             "caminho do executável precisa ser absoluto para o agendamento".into(),
         ));
