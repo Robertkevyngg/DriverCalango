@@ -23,6 +23,8 @@ on:
       - 'scripts/**'
       - '.github/workflows/release.yml'
       - 'crates/updater/**'
+      - 'crates/cli/Cargo.toml'
+      - 'crates/*/build.rs'
   workflow_dispatch:
 
 concurrency:
@@ -37,37 +39,32 @@ env:
   CALANGO_UPDATE_PUBKEY: ${{ vars.MINISIGN_PUBLIC_KEY }}
   APPIMAGETOOL_TAG: '1.9.1'
   APPIMAGETOOL_SHA256: 'ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0'
+  APPIMAGE_RUNTIME_TAG: '20251108'
+  APPIMAGE_RUNTIME_SHA256: '2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d'
 
 jobs:
   linux:
     name: Linux (${{ matrix.target }})
-    # 22.04: glibc mais antiga = binários que rodam em mais distros.
-    runs-on: ubuntu-22.04
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
+          # x86_64 em 22.04 (glibc 2.35 = máxima compatibilidade); ARM64 nativo em 24.04-arm.
           - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
             deb_arch: amd64
             rpm_arch: x86_64
-            cross: false
+            build_appimage: true
           - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
             deb_arch: arm64
             rpm_arch: aarch64
-            cross: true
+            build_appimage: false
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - name: toolchain
-        run: |
-          rustup toolchain install
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            rustup target add "${{ matrix.target }}"
-          fi
-      - name: linker cross-compile (ARM64)
-        if: matrix.cross
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu
+        run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: release-${{ matrix.target }}
@@ -85,28 +82,14 @@ jobs:
             fi
           fi
       - name: compilar
-        env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
-          CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
-        run: |
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            cargo build --release --target "${{ matrix.target }}" -p calango-cli -p calango-gui
-          else
-            cargo build --release -p calango-cli -p calango-gui
-          fi
+        run: cargo build --release -p calango-cli -p calango-gui
       - name: gerar completions de shell
         run: |
           set -euo pipefail
-          mkdir -p target/completions
-          if [ "${{ matrix.cross }}" = "true" ]; then
-            cargo build -p calango-cli
-            cli_bin="./target/debug/calango"
-          else
-            cli_bin="./target/release/calango"
-          fi
-          "$cli_bin" completions bash > target/completions/calango.bash
-          "$cli_bin" completions zsh > target/completions/_calango
-          "$cli_bin" completions fish > target/completions/calango.fish
+          mkdir -p target/release/completions
+          ./target/release/calango completions bash > target/release/completions/calango.bash
+          ./target/release/calango completions zsh > target/release/completions/_calango
+          ./target/release/calango completions fish > target/release/completions/calango.fish
       - name: ferramentas de empacotamento
         run: |
           cargo install cargo-deb --version 3.8.0 --locked
@@ -117,34 +100,35 @@ jobs:
           TARGET: ${{ matrix.target }}
           DEB_ARCH: ${{ matrix.deb_arch }}
           RPM_ARCH: ${{ matrix.rpm_arch }}
-          CROSS: ${{ matrix.cross }}
+          BUILD_APPIMAGE: ${{ matrix.build_appimage }}
         run: |
           set -euo pipefail
-          if [ "$CROSS" = "true" ]; then
-            bin_dir="target/$TARGET/release"
-          else
-            bin_dir="target/release"
-          fi
+          bin_dir="target/release"
           mkdir -p dist "stage/drivercalango-$VERSION/completions"
           cp "$bin_dir/calango" "$bin_dir/calango-gui" README.md LICENSE-MIT LICENSE-APACHE \
              packaging/linux/drivercalango.desktop packaging/linux/drivercalango.svg \
              packaging/linux/io.github.robertkevyngg.drivercalango.metainfo.xml \
              "stage/drivercalango-$VERSION/"
-          cp target/completions/calango.bash target/completions/_calango target/completions/calango.fish \
+          cp target/release/completions/calango.bash target/release/completions/_calango \
+             target/release/completions/calango.fish \
              "stage/drivercalango-$VERSION/completions/"
           tar -C stage -czf "dist/drivercalango-$VERSION-$TARGET.tar.gz" "drivercalango-$VERSION"
-          if [ "$CROSS" = "true" ]; then
-            cargo deb -p calango-cli --no-build --no-strip --target "$TARGET" --variant "$DEB_ARCH" \
-              --output "dist/drivercalango_${VERSION}_${DEB_ARCH}.deb"
-            cargo generate-rpm -p crates/cli --target "$TARGET" \
-              --output "dist/drivercalango-$VERSION-1.${RPM_ARCH}.rpm"
-          else
-            cargo deb -p calango-cli --no-build --output "dist/drivercalango_${VERSION}_${DEB_ARCH}.deb"
-            cargo generate-rpm -p crates/cli --output "dist/drivercalango-$VERSION-1.${RPM_ARCH}.rpm"
+          cargo deb -p calango-cli --no-build --output "dist/drivercalango_${VERSION}_${DEB_ARCH}.deb"
+          cargo generate-rpm -p crates/cli --output "dist/drivercalango-$VERSION-1.${RPM_ARCH}.rpm"
+          if [ "$BUILD_APPIMAGE" = "true" ]; then
             # AppImage portável (x86_64): clique duplo em qualquer distro Linux (ou symlink `calango` / `--cli`).
-            mkdir -p AppDir/usr/bin AppDir/usr/share/applications AppDir/usr/share/metainfo \
+            sudo apt-get update
+            sudo apt-get install -y libxkbcommon-x11-0 libxkbcommon0
+            mkdir -p AppDir/usr/bin AppDir/usr/lib AppDir/usr/share/applications AppDir/usr/share/metainfo \
               AppDir/usr/share/icons/hicolor/scalable/apps
             cp "$bin_dir/calango" "$bin_dir/calango-gui" AppDir/usr/bin/
+            # Embute libxkbcommon(-x11) como fallback para distros sem essa biblioteca pré-instalada.
+            for lib in libxkbcommon-x11.so.0 libxkbcommon.so.0; do
+              src="$(ldconfig -p | awk -v name="$lib" '$1 == name && $2 ~ /x86-64/ { print $NF; exit }')"
+              if [ -n "$src" ] && [ -e "$src" ]; then
+                cp -L "$src" "AppDir/usr/lib/$lib"
+              fi
+            done
             cp packaging/linux/drivercalango.desktop AppDir/drivercalango.desktop
             cp packaging/linux/drivercalango.desktop AppDir/usr/share/applications/drivercalango.desktop
             cp packaging/linux/drivercalango.svg AppDir/drivercalango.svg
@@ -152,6 +136,8 @@ jobs:
             cp packaging/linux/drivercalango.svg AppDir/usr/share/icons/hicolor/scalable/apps/drivercalango.svg
             cp packaging/linux/io.github.robertkevyngg.drivercalango.metainfo.xml \
               AppDir/usr/share/metainfo/io.github.robertkevyngg.drivercalango.metainfo.xml
+            cp packaging/linux/io.github.robertkevyngg.drivercalango.metainfo.xml \
+              AppDir/usr/share/metainfo/drivercalango.appdata.xml
             cat <<'EOF' > AppDir/AppRun
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
@@ -163,6 +149,9 @@ jobs:
             shift
             exec "$HERE/usr/bin/calango" "$@"
           fi
+          if [ -d "$HERE/usr/lib" ] && ! ldconfig -p 2>/dev/null | grep -q 'libxkbcommon-x11\.so\.0'; then
+            export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HERE/usr/lib"
+          fi
           exec "$HERE/usr/bin/calango-gui" "$@"
           EOF
             chmod +x AppDir/AppRun
@@ -170,14 +159,20 @@ jobs:
               "https://github.com/AppImage/appimagetool/releases/download/${APPIMAGETOOL_TAG}/appimagetool-x86_64.AppImage"
             echo "${APPIMAGETOOL_SHA256}  /tmp/appimagetool" | sha256sum -c -
             chmod +x /tmp/appimagetool
-            ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool AppDir \
-              "dist/drivercalango-${VERSION}-x86_64.AppImage"
+            curl -fsSL -o /tmp/runtime-x86_64 \
+              "https://github.com/AppImage/type2-runtime/releases/download/${APPIMAGE_RUNTIME_TAG}/runtime-x86_64"
+            echo "${APPIMAGE_RUNTIME_SHA256}  /tmp/runtime-x86_64" | sha256sum -c -
+            ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 /tmp/appimagetool \
+              --runtime-file /tmp/runtime-x86_64 \
+              AppDir "dist/drivercalango-${VERSION}-x86_64.AppImage"
+            chmod +x "dist/drivercalango-${VERSION}-x86_64.AppImage"
+            APPIMAGE_EXTRACT_AND_RUN=1 "dist/drivercalango-${VERSION}-x86_64.AppImage" --cli --version
           fi
           ls -la dist
           dpkg-deb --info dist/*.deb
       - name: conferir o pacote .deb
-        if: "!matrix.cross"
         run: |
+          set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y ./dist/*.deb
           calango --version
@@ -238,6 +233,18 @@ jobs:
           else
             cargo build --release -p calango-cli -p calango-gui
           fi
+      - name: gerar completion PowerShell
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p target/completions
+          if [ "${{ matrix.cross }}" = "true" ]; then
+            cargo build -p calango-cli
+            cli_bin="./target/debug/calango.exe"
+          else
+            cli_bin="./target/release/calango.exe"
+          fi
+          "$cli_bin" completions powershell > target/completions/calango.ps1
       - name: conferir ícone embutido (.rsrc)
         shell: pwsh
         env:
@@ -289,14 +296,36 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $triple = $env:TARGET
           $binDir = if ($env:CROSS -eq 'true') { Join-Path $PWD "target\$triple\release" } else { Join-Path $PWD 'target\release' }
-          New-Item -ItemType Directory -Force dist, "stage\drivercalango-$env:VERSION" | Out-Null
+          $completionsDir = Join-Path $PWD 'target\completions'
+          New-Item -ItemType Directory -Force dist, msi-meta, "stage\drivercalango-$env:VERSION\completions" | Out-Null
           Copy-Item (Join-Path $binDir 'calango.exe'), (Join-Path $binDir 'calango-gui.exe'), README.md, LICENSE-MIT, LICENSE-APACHE "stage\drivercalango-$env:VERSION\"
+          Copy-Item (Join-Path $completionsDir 'calango.ps1') "stage\drivercalango-$env:VERSION\completions\"
           Compress-Archive -Path "stage\drivercalango-$env:VERSION\*" -DestinationPath "dist\drivercalango-$env:VERSION-$triple.zip"
           Copy-Item (Join-Path $binDir 'calango-gui.exe') "dist\drivercalango-$env:VERSION-$triple-gui.exe"
+          $msiOut = Join-Path $PWD "dist\drivercalango-$env:VERSION-$triple.msi"
           wix build packaging\windows\drivercalango.wxs -arch $env:WIX_ARCH `
-            -d "Version=$env:VERSION" -d "BinDir=$binDir" -d "DocDir=$PWD" `
-            -o "dist\drivercalango-$env:VERSION-$triple.msi"
+            -d "Version=$env:VERSION" -d "BinDir=$binDir" -d "DocDir=$PWD" -d "CompletionsDir=$completionsDir" `
+            -o $msiOut
           Remove-Item dist\*.wixpdb -ErrorAction SilentlyContinue
+          # Extrai o GUID ProductCode gerado pelo WiX para preencher o manifesto WinGet automaticamente.
+          $installer = New-Object -ComObject WindowsInstaller.Installer
+          $db = $installer.OpenDatabase($msiOut, 0)
+          $view = $db.OpenView("SELECT Value FROM Property WHERE Property = 'ProductCode'")
+          $view.Execute()
+          $record = $view.Fetch()
+          $productCode = $record.StringData(1).Trim()
+          $view.Close()
+          [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($record)
+          [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($view)
+          [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($db)
+          [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
+          [GC]::Collect()
+          [GC]::WaitForPendingFinalizers()
+          if ($productCode -notmatch '^\{[0-9A-Fa-f-]{36}\}$') {
+            throw "ProductCode MSI inesperado: $productCode"
+          }
+          Write-Output "MSI ProductCode ($($env:WIX_ARCH)): $productCode"
+          Set-Content -Path "msi-meta\product-code-$($env:WIX_ARCH).txt" -Value $productCode -NoNewline -Encoding ascii
           Get-ChildItem dist
       - name: verificar configuração do SignPath
         id: signpath
@@ -390,10 +419,15 @@ jobs:
           SIGNPATH_ENABLED: ${{ steps.signpath.outputs.enabled }}
           IS_RELEASE: ${{ steps.signpath.outputs.is_release }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $msi = (Get-ChildItem dist\*.msi).FullName
           $p = Start-Process msiexec.exe -ArgumentList "/i `"$msi`" /qn /l*v install.log" -Wait -PassThru
           if ($p.ExitCode -ne 0) { Get-Content install.log -Tail 50; exit $p.ExitCode }
           & "$env:ProgramFiles\DriverCalango\calango.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw "calango.exe --version falhou com exit $LASTEXITCODE" }
+          if (-not (Test-Path "$env:ProgramFiles\DriverCalango\completions\calango.ps1")) {
+            throw "Completion PowerShell não instalada pelo MSI!"
+          }
           if ($env:SIGNPATH_ENABLED -eq 'true') {
             foreach ($bin in @('calango.exe', 'calango-gui.exe')) {
               $binPath = Join-Path "$env:ProgramFiles\DriverCalango" $bin
@@ -414,6 +448,12 @@ jobs:
           name: dist-windows-${{ matrix.target }}
           path: dist/*
           if-no-files-found: error
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: msi-meta-${{ matrix.wix_arch }}
+          path: msi-meta/*
+          retention-days: 1
+          if-no-files-found: error
 
   publish:
     needs: [linux, windows]
@@ -427,20 +467,33 @@ jobs:
           pattern: dist-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: msi-meta-*
+          path: msi-meta
+          merge-multiple: true
       - name: SHA256SUMS
         working-directory: dist
         run: |
           set -euo pipefail
           find . -maxdepth 1 -type f ! -name 'SHA256SUMS*' -printf '%f\n' | LC_ALL=C sort | xargs -r sha256sum -- > SHA256SUMS
           cat SHA256SUMS
-      - name: gerar manifestos (winget, Scoop, AUR) com SHA-256 reais
+      - name: gerar manifestos (winget, Scoop, AUR) com SHA-256 e ProductCode reais
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
             VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
           fi
-          python3 scripts/update-manifests.py --version "$VERSION" --sums dist/SHA256SUMS --strict
+          CODE_X64="$(cat msi-meta/product-code-x64.txt)"
+          CODE_ARM64="$(cat msi-meta/product-code-arm64.txt)"
+          python3 scripts/update-manifests.py \
+            --version "$VERSION" \
+            --sums dist/SHA256SUMS \
+            --product-code-x64 "$CODE_X64" \
+            --product-code-arm64 "$CODE_ARM64" \
+            --strict
           tar -czf "dist/drivercalango-${VERSION}-package-manifests.tar.gz" \
             packaging/winget packaging/scoop packaging/aur
           cd dist
@@ -475,4 +528,5 @@ jobs:
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           files: dist/*
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true

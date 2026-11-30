@@ -903,7 +903,7 @@ Comment[pt_BR]=Detecta, faz backup e atualiza drivers, firmware e aplicativos po
 Exec=\"{exec_escaped}\"\n\
 Icon=drivercalango\n\
 Terminal=false\n\
-Categories=System;HardwareSettings;\n\
+Categories=Settings;HardwareSettings;\n\
 Keywords=driver;firmware;fwupd;update;atualização;\n\
 StartupWMClass=drivercalango\n"
         );

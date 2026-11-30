@@ -13,14 +13,16 @@ Arquitetura em [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) · releases e assina
 
 Na página de [Releases](https://github.com/robertkevyngg/DriverCalango/releases):
 
-- **Windows (x64 e ARM64):** `drivercalango-<versão>-<arch>-pc-windows-msvc.msi` (instalador),
-  `drivercalango-<versão>-<arch>-pc-windows-msvc-gui.exe` (executável avulso só da janela, sem
-  instalar) ou o `.zip` portátil (GUI + CLI). Manifestos prontos para **winget** e **Scoop** em
-  `packaging/winget/` e `packaging/scoop/`.
+- **Windows (x64 e ARM64):** `drivercalango-<versão>-<arch>-pc-windows-msvc.msi` (instalador,
+  inclui completion PowerShell), `drivercalango-<versão>-<arch>-pc-windows-msvc-gui.exe`
+  (executável avulso só da janela, sem instalar) ou o `.zip` portátil (GUI + CLI + completion
+  PowerShell). Manifestos prontos para **winget** e **Scoop** em `packaging/winget/` e
+  `packaging/scoop/`.
 - **Linux (x86_64 e ARM64):** `drivercalango_<versão>_{amd64,arm64}.deb` (Debian/Ubuntu/Mint) ·
   `drivercalango-<versão>-1.{x86_64,aarch64}.rpm` (Fedora/openSUSE) ·
-  `drivercalango-<versão>-x86_64.AppImage` (AppImage portável — clique duplo ou `--cli`) ·
-  `.tar.gz` portátil (inclui completions bash/zsh/fish) · `packaging/aur/PKGBUILD` (Arch/AUR).
+  `drivercalango-<versão>-x86_64.AppImage` (AppImage portável com `libxkbcommon-x11` embutida
+  como fallback — clique duplo ou `--cli`) · `.tar.gz` portátil (inclui completions
+  bash/zsh/fish) · `packaging/aur/PKGBUILD` (Arch/AUR).
 
 Confira a integridade com o `SHA256SUMS` (assinado com minisign). Depois de instalado, o
 próprio DriverCalango avisa quando sai versão nova e se atualiza com a assinatura conferida
@@ -38,17 +40,20 @@ sistema imutável, reinício pendente, alerta automático de **regressão pós-a
 rollback em 1 clique), **reparo automático de módulos DKMS** no Linux, exporta relatórios
 `.md` e `.html` autocontidos e compara com o scan anterior (**antes → depois**). Em
 **Atualizações**, marque o que quer atualizar (com filtros, lista de ignorados sincronizada com
-a CLI e painel de detalhes) — no Windows você também pode **arrastar e soltar** uma pasta ou
-arquivos `.inf`/`.zip`/`.cab` direto na janela — e clique em **Revisar e atualizar**: a janela
-mostra exatamente o que será feito (backup primeiro) e só então pede a senha de administrador
-uma única vez. Em **Backups**, cada backup pode ser verificado, restaurado, **exportado como
-Kit de Formatação** (para pendrive, com drivers, relatório e guia de restauração), **restaurado
-a partir de um Kit** ou apagado, além da **limpeza segura do Windows Driver Store** (pacotes
-`oemNN.inf` antigos sem uso, com detecção de extensões DCH e dispositivos USB desconectados).
-Em **Histórico**, veja a trilha de auditoria com botão direto de rollback. Em
-**Configurações**, escolha entre 4 temas (**Vice Sunset**, **Leonida Midnight**, **Miami
-Daylight** claro com contraste WCAG AA ou **Clássico**), escala da interface (**90%–130%**),
-idioma (**Português / English**), retenção de backups e **verificação automática nativa**
+a CLI, painel de detalhes e tabelas virtualizadas) — você também pode **arrastar e soltar** um
+**Kit de Formatação** (Windows e Linux) ou arquivos `.inf`/`.zip`/`.cab` (Windows) direto na
+janela — e clique em **Revisar e atualizar**: a janela mostra exatamente o que será feito (com
+validade ao vivo do plano e backup primeiro) e só então pede a senha de administrador uma única
+vez, exibindo a saída dos comandos ao vivo no **Registro**. Em **Backups**, cada backup pode ser
+verificado, restaurado, **exportado como Kit de Formatação** (para pendrive, com drivers,
+relatório e guia de restauração), **restaurado a partir de um Kit** (drivers WHQL offline no
+Windows; reinstalação de pacotes da distro, Snaps e Flatpaks ausentes no Linux) ou apagado, além
+da **limpeza segura do Windows Driver Store** (pacotes `oemNN.inf` antigos sem uso, com detecção
+de extensões DCH e dispositivos USB desconectados). Em **Histórico**, veja a trilha de auditoria
+com botão direto de rollback. Em **Configurações**, escolha entre 4 temas (**Vice Sunset**,
+**Leonida Midnight**, **Miami Daylight** claro ou **Clássico** — todos com contraste WCAG AA e
+foco de teclado), escala da interface (**90%–130%**), idioma (**Português / English** com
+detecção nativa de locale do SO), retenção de backups e **verificação automática nativa**
 (Agendador de Tarefas no Windows / `systemd --user` no Linux, sem serviço residente).
 
 ## Linha de comando
@@ -56,10 +61,11 @@ idioma (**Português / English**), retenção de backups e **verificação autom
 ```bash
 calango scan                                 # dispositivos, drivers, firmware (sem privilégios)
 calango scan --html ./relatorio.html         # gera relatório HTML autocontido com diagnósticos
-calango diff                                 # compara o scan anterior com o estado atual (+ regressões)
+calango diff                                 # compara o scan anterior com o estado atual (somente leitura)
+calango diff --saved --fail-on-regression    # compara previous-scan vs last-scan (exit 3 em regressão)
 calango find-driver                          # links oficiais de download para dispositivos sem driver
 calango refresh                              # atualiza índices de pacotes (apt/dnf/zypper) e fwupd/LVFS
-calango updates                              # drivers/firmware e aplicativos com atualização
+calango updates                              # drivers/firmware e aplicativos com atualização (inclui leitura de ostree/transactional-update)
 calango updates --apps-only                  # só aplicativos (distro, Snap, Flatpak, Brew, winget, Choco, Scoop)
 calango ignore                               # lista/adiciona/remove IDs ignorados (sincronizado com a GUI)
 calango check --notify                       # verificação rápida com notificação de desktop
@@ -71,10 +77,10 @@ calango repair-dkms --dry-run                # Linux: recompila módulos DKMS au
 calango backup --all --export D:\KitDrivers  # backup + exportação portátil (Kit de Formatação)
 calango backups                              # lista os backups (sem privilégios)
 calango backups --export <ID> --to ./kit     # exporta backup existente como Kit de Formatação
-calango restore-kit ./kit --dry-run          # verifica SHA-256 e restaura drivers de um Kit de Formatação
+calango restore-kit ./kit --dry-run          # verifica SHA-256 e restaura drivers (Windows) ou pacotes/Snap/Flatpak (Linux)
 calango backups --delete-old --dry-run       # apaga backups antigos (mantém o mais recente)
 calango cleanup --dry-run                    # Windows: lista/limpa oemNN.inf obsoletos do Driver Store (c/ backup)
-calango rollback <ID> --dry-run              # volta ao estado de um backup
+calango rollback <ID> --dry-run              # volta ao estado de um backup (--allow-firmware-on-battery p/ firmware)
 calango history                              # histórico de planos executados (trilha de auditoria JSONL)
 calango completions bash                     # gera autocompletar para bash, zsh, fish ou powershell
 calango self-update --check                  # há versão nova do DriverCalango?

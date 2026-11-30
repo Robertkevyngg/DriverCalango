@@ -4,20 +4,20 @@
 
 | Arquivo | Para quem |
 |---|---|
-| `drivercalango-<versão>-x86_64-pc-windows-msvc.msi` | Windows x64: instala em `Program Files`, atalho no Menu Iniciar, `calango` no PATH |
+| `drivercalango-<versão>-x86_64-pc-windows-msvc.msi` | Windows x64: instala em `Program Files`, atalho no Menu Iniciar, `calango` no PATH e completion PowerShell |
 | `drivercalango-<versão>-x86_64-pc-windows-msvc-gui.exe` | Windows x64: executável único da interface gráfica (clique duplo e use, sem instalar) |
-| `drivercalango-<versão>-x86_64-pc-windows-msvc.zip` | Windows x64 portátil (GUI + CLI, sem instalar) |
+| `drivercalango-<versão>-x86_64-pc-windows-msvc.zip` | Windows x64 portátil (GUI + CLI + completion PowerShell, sem instalar) |
 | `drivercalango-<versão>-aarch64-pc-windows-msvc.msi` | Windows ARM64 (Snapdragon/ARM): instalador MSI nativo |
 | `drivercalango-<versão>-aarch64-pc-windows-msvc-gui.exe` | Windows ARM64: executável único da interface gráfica |
-| `drivercalango-<versão>-aarch64-pc-windows-msvc.zip` | Windows ARM64 portátil (GUI + CLI) |
-| `drivercalango_<versão>_amd64.deb` | Debian, Ubuntu, Mint, Pop!_OS… (x86_64) |
-| `drivercalango_<versão>_arm64.deb` | Debian, Ubuntu, Raspberry Pi OS… (ARM64) |
+| `drivercalango-<versão>-aarch64-pc-windows-msvc.zip` | Windows ARM64 portátil (GUI + CLI + completion PowerShell) |
+| `drivercalango_<versão>_amd64.deb` | Debian, Ubuntu, Mint, Pop!_OS… (x86_64, glibc 2.35+) |
+| `drivercalango_<versão>_arm64.deb` | Debian, Ubuntu, Raspberry Pi OS… (ARM64 nativo em `ubuntu-24.04-arm`) |
 | `drivercalango-<versão>-1.x86_64.rpm` | Fedora, RHEL, openSUSE… (x86_64) |
-| `drivercalango-<versão>-1.aarch64.rpm` | Fedora, RHEL, openSUSE… (ARM64) |
-| `drivercalango-<versão>-x86_64.AppImage` | Qualquer Linux x86_64 (portátil, clique duplo ou `--cli` para CLI) |
+| `drivercalango-<versão>-1.aarch64.rpm` | Fedora, RHEL, openSUSE… (ARM64 nativo) |
+| `drivercalango-<versão>-x86_64.AppImage` | Qualquer Linux x86_64 (portátil, runtime fixado com SHA-256, fallback `libxkbcommon-x11`, clique duplo ou `--cli`) |
 | `drivercalango-<versão>-x86_64-unknown-linux-gnu.tar.gz` | Qualquer Linux x86_64 (portátil, inclui completions bash/zsh/fish) |
 | `drivercalango-<versão>-aarch64-unknown-linux-gnu.tar.gz` | Qualquer Linux ARM64 (portátil, inclui completions bash/zsh/fish) |
-| `drivercalango-<versão>-package-manifests.tar.gz` | Manifestos atualizados (winget, Scoop, AUR) com os SHA-256 da release |
+| `drivercalango-<versão>-package-manifests.tar.gz` | Manifestos atualizados (winget com `ProductCode`, Scoop, AUR) com os SHA-256 da release |
 | `SHA256SUMS` | SHA-256 de todos os arquivos acima |
 | `SHA256SUMS.minisig` | Assinatura [minisign](https://jedisct1.github.io/minisign/) da lista |
 
@@ -103,19 +103,24 @@ Free code signing provided by [SignPath.io](https://signpath.io/), certificate b
 
 ## Publicar uma versão
 
-1. Atualize `version` em `Cargo.toml` (`[workspace.package]`) e faça o commit.
-2. Crie e envie a tag:
+1. Atualize `version` em `Cargo.toml` (`[workspace.package]`), adicione a entrada em
+   `packaging/linux/io.github.robertkevyngg.drivercalango.metainfo.xml`, rode
+   `python3 scripts/update-manifests.py --version <versão>` e faça o commit.
+2. Crie e envie a tag (pré-releases com `-`, como `v0.5.0-rc.1`, são marcadas automaticamente como
+   *prerelease* no GitHub e ignoradas pelo `calango-updater`):
 
    ```bash
-   git tag v0.2.0
+   git tag v0.5.0
    ```
 
    ```bash
-   git push origin v0.2.0
+   git push origin v0.5.0
    ```
 
-3. O workflow **Release** compila nos dois sistemas, testa a instalação do `.deb` e do `.msi`,
-   gera `SHA256SUMS`, assina e publica a release com as notas geradas pelo GitHub.
+3. O workflow **Release** compila nativamente em `ubuntu-22.04` (x86_64), `ubuntu-24.04-arm`
+   (ARM64) e `windows-latest` (x64 + ARM64), testa `.deb`, `.AppImage` e `.msi`, extrai os GUIDs
+   `ProductCode` para o manifesto WinGet, gera `SHA256SUMS`, assina com minisign (e SignPath no
+   Windows, se configurado) e publica a release com as notas geradas pelo GitHub.
 
 Pushes de branch que mexem em `packaging/`, no atualizador ou no próprio workflow rodam tudo,
 menos a publicação — os pacotes ficam como artefatos da execução.

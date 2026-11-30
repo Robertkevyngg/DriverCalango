@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   Instalador MSI do DriverCalango (WiX Toolset v5: `wix build`).
-  Variáveis: -d Version=0.1.0 -d BinDir=<pasta com calango.exe e calango-gui.exe> -d DocDir=<raiz do repositório>
+  Variáveis: -d Version=0.5.0 -d BinDir=<pasta com calango.exe e calango-gui.exe> -d DocDir=<raiz do repositório> -d CompletionsDir=<pasta com calango.ps1>
   O UpgradeCode NUNCA muda: é o que faz a versão nova substituir a antiga (MajorUpgrade).
 -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
@@ -39,6 +39,11 @@
         <Component Id="LicenseApache">
           <File Id="LicenseApache" Source="$(DocDir)\LICENSE-APACHE" KeyPath="yes" />
         </Component>
+        <Directory Id="COMPLETIONSFOLDER" Name="completions">
+          <Component Id="CompletionsPs1">
+            <File Id="CompletionsPs1" Source="$(CompletionsDir)\calango.ps1" KeyPath="yes" />
+          </Component>
+        </Directory>
       </Directory>
     </StandardDirectory>
 
@@ -60,6 +65,7 @@
       <ComponentRef Id="Readme" />
       <ComponentRef Id="LicenseMit" />
       <ComponentRef Id="LicenseApache" />
+      <ComponentRef Id="CompletionsPs1" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>
   </Package>

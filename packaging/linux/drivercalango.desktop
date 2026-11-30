@@ -8,6 +8,6 @@ Comment[pt_BR]=Detecta, faz backup e atualiza drivers, firmware e aplicativos po
 Exec=calango-gui
 Icon=drivercalango
 Terminal=false
-Categories=System;Settings;HardwareSettings;
+Categories=Settings;HardwareSettings;
 Keywords=driver;firmware;fwupd;update;atualização;
 StartupWMClass=drivercalango

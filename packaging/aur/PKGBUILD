@@ -1,20 +1,22 @@
 # Maintainer: DriverCalango <https://github.com/Robertkevyngg/DriverCalango>
 # Atualize pkgver e sha256sums_* (usando SHA256SUMS da release) antes de publicar no AUR.
 pkgname=drivercalango-bin
-pkgver=0.4.0
+pkgver=0.5.0
 pkgrel=1
-pkgdesc='Detecção, backup e atualização segura de drivers, firmware e aplicativos por canais oficiais (CLI e GUI)'
+pkgdesc='Atualizador seguro de drivers, firmware e apps com backup e rollback (CLI/GUI)'
 arch=('x86_64' 'aarch64')
 url='https://github.com/Robertkevyngg/DriverCalango'
 license=('MIT OR Apache-2.0')
-depends=('glibc' 'gcc-libs' 'libxkbcommon-x11')
+options=('!strip' '!debug')
+depends=('glibc' 'gcc-libs' 'libxkbcommon-x11' 'hicolor-icon-theme')
 optdepends=(
   'fwupd: atualização de firmware via LVFS'
   'polkit: elevação gráfica via pkexec'
+  'pacman-contrib: verificação de atualizações sem root via checkupdates'
   'dkms: reparo automático de módulos de kernel DKMS'
   'flatpak: detecção e atualização de aplicativos Flatpak'
   'snapd: detecção e atualização de pacotes Snap'
-  'zenity: seletor de pastas na interface gráfica'
+  'xdg-desktop-portal: seletor nativo de pastas na interface gráfica'
 )
 provides=('drivercalango')
 conflicts=('drivercalango')

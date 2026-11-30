@@ -1,9 +1,12 @@
 # DriverCalango — Arquitetura
 
-> **Status:** Etapas 1–5 implementadas — detecção, busca (drivers, firmware **e aplicativos**),
-> backup obrigatório, aplicação pelo worker elevado, rollback, GUI, pacotes de instalação e
-> autoatualização assinada. O que foi testado de verdade e o que ainda não foi está em §13 e
-> §14. Publicação de releases e chave de assinatura: [RELEASES.md](RELEASES.md).
+> **Status (v0.5.0):** Implementação completa em produção (Etapas 1–5 + hardening v0.4.0/v0.5.0)
+> — detecção, busca (drivers, firmware **e aplicativos**), backup obrigatório com SHA-256, Kit de
+> Formatação com restauração offline (Windows WHQL) e online (Linux pacotes/Snap/Flatpak),
+> execução via worker elevado com streaming ao vivo, rollback, reparo DKMS, GUI acessível
+> (4 temas WCAG AA, pt-BR/en-US, tabelas virtualizadas), pacotes de instalação e autoatualização
+> assinada com minisign. O que foi testado de verdade está em §13. Publicação de releases e
+> assinatura: [RELEASES.md](RELEASES.md).
 
 Atualizador de drivers e firmware para **Windows 10/11 e Linux**, em Rust, open-source e sem
 bloatware. O fluxo lembra o Driver Booster / Snappy Driver Installer; a filosofia, não.
@@ -106,9 +109,10 @@ DriverCalango/
 | `uuid` (v7) | 1.29.3 | core | IDs de scan/plano ordenáveis por tempo; também o `UpdateID` (GUID) do Windows Update |
 | `sha2`, `hex` | 0.11.2, 0.4.3 | core | SHA-256 de backups e pacotes |
 | `base64` | 0.23.1 | core | `powershell.exe -EncodedCommand` |
-| `clap` (derive) | 4.6.10 | cli | Subcomandos, `--dry-run`, `--json` |
+| `clap` (derive), `clap_complete` | 4.6.10, 4.6 | cli | Subcomandos, `--dry-run`, `--json`, completions (bash/zsh/fish/PowerShell) |
 | `comfy-table` | 8.0.1 | cli | Tabelas no terminal |
-| `eframe`, `egui_extras` | 0.37.0 | gui | GUI nativa (§11) |
+| `eframe`, `egui_extras` | 0.37.0 | gui | GUI nativa com tabelas virtualizadas e AccessKit (§11) |
+| `rfd`, `sys-locale` | 0.18.0, 0.3.2 | gui | Seletor nativo de pastas (XDG Desktop Portal / Win32) e detecção de idioma do SO |
 | `insta` | 1.49.0 | testes | Snapshots dos parsers e da saída do dry-run |
 | `tempfile`, `pretty_assertions` | 3.27.0, 1.4.1 | testes | Diretórios temporários (backup); diffs legíveis |
 
@@ -184,24 +188,28 @@ impl Engine {
         -> UpdateSearch;                       // fontes em paralelo; erro de uma não derruba as outras
     fn select(candidates: &[UpdateCandidate], selection: &Selection) -> SelectionOutcome;
                                                // AllSafe deixa risco alto de fora
-    fn plan_update(&self, report: &ScanReport, selected: &[UpdateCandidate]) -> Result<ExecutionPlan>;
+    fn plan_update(&self, report: &ScanReport, selected: &[UpdateCandidate]) -> Result<UpdatePlan>;
     fn plan_backup(&self, report: &ScanReport, targets: &[UpdateTarget]) -> Result<ExecutionPlan>;
+    fn plan_rollback(&self, report: &ScanReport, backup: &Verified<BackupManifest>) -> Result<ExecutionPlan>;
+    fn plan_restore_kit_linux(&self, report: &ScanReport, kit: &VerifiedKit) -> Result<ExecutionPlan>;
+    fn plan_dkms_repair(&self, report: &ScanReport) -> Result<ExecutionPlan>;
     async fn preview(&self, plan: &ExecutionPlan, ctx: &OpContext) -> Result<PlanPreview>; // --dry-run
-    // Etapa 3: apply(plan) via Elevator, plan_rollback(backup)
+    async fn apply(&self, plan: &ExecutionPlan, elevator: &dyn Elevator, ctx: &OpContext) -> Result<ExecutionReport>;
 }
 ```
 
-Na CLI, a cadeia de runners é `ProcessRunner → AuditingRunner → DryRunRunner`. Nesta etapa o
-`DryRunRunner` fica **sempre** por fora: a CLI não consegue executar nada que altere o sistema,
-nem por engano.
+Na CLI e na GUI, a cadeia de runners padrão é `ProcessRunner → AuditingRunner → DryRunRunner`: o
+`DryRunRunner` fica sempre por fora nos fluxos não elevados, garantindo que nenhuma ação de
+sistema escape para fora do worker elevado (enquanto `apply_user` executa atualizações de
+aplicativos por usuário sem elevação).
 
 Três decisões de tipo que sustentam a segurança:
 
 | Mecanismo | Garantia |
 |---|---|
 | `CommandSpec` é `Serialize` mas **não** `Deserialize`; `Tool` é um enum fechado | Nenhum comando entra no binário vindo de fora — nem de um plano adulterado |
-| `PrivilegedAction` só com newtypes validados no `Deserialize` (`OemInf`, `PackageName`, `SafePath`, `FwupdDeviceId`, `Sha256Digest`…), `deny_unknown_fields` | Plano adulterado **nem desserializa** (já testado em `plan::tests`) |
-| `Verified<T>` sem construtor público; `plan_rollback` e as funções de instalação (Etapa 3) exigem `Verified<_>` | Restaurar backup ou instalar pacote não verificado **não compila** |
+| `PrivilegedAction` só com newtypes validados no `Deserialize` (`OemInf`, `PackageName`, `SafePath`, `FwupdDeviceId`, `Sha256Digest`…), `deny_unknown_fields` | Plano adulterado **nem desserializa** (testado em `plan::tests`), inclusive rejeitando sufixo `-` do APT e separando listas de pacotes com `--` |
+| `Verified<T>` sem construtor público; `plan_rollback` e as funções de instalação exigem `Verified<_>` | Restaurar backup ou instalar pacote não verificado **não compila** |
 
 ## 5. Modelo de dados (Windows × Linux)
 
@@ -359,14 +367,18 @@ um checkout no Windows).
 
 Gerenciador escolhido por `ID`/`ID_LIKE` do `os-release` + presença do binário.
 
-| | apt (Debian/Ubuntu) | dnf (Fedora/RHEL) | pacman (Arch) |
-|---|---|---|---|
-| Quais pacotes | regras em `driver_packages.json` (kernel, `linux-firmware`/`firmware-*`, microcódigo, `nvidia-*`, `*-dkms`) | idem (`kernel*`, `*-firmware`, `akmod-*`) | idem (`linux*`, `*-ucode`, `nvidia*`) |
-| Snapshot | `dpkg-query -W '-f=${Package}\t${Version}\t${Architecture}\t${Status}\n' <pkgs>` | `rpm -q --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}…' <pkgs>` | `pacman -Q <pkgs>` |
-| Há atualização? (sem root) | `apt-get -s install --only-upgrade <pkgs>` | `dnf check-update <pkgs>` (exit **100** = há atualizações) | `checkupdates` (pacman-contrib, não toca no banco do sistema); sem ele, `pacman -Qu` com aviso |
-| Atualizar | `apt-get install -y --only-upgrade <pkg>=<versão>` (**versão fixada**) | `dnf upgrade -y <pkg>-<versão>` | só `pacman -Syu`, com aviso: o Arch **não suporta atualização parcial** (`-Sy <pkg>` nunca é gerado) |
-| Rollback | `apt-get install -y --allow-downgrades <pkg>=<versão>` | `dnf downgrade -y <pkg>-<versão>` | `pacman -U --noconfirm` dos arquivos exatos de `/var/cache/pacman/pkg/` (o planner localiza `<nome>-<versão>-<arch>.pkg.tar.*`; sem o arquivo, recusa) |
-| Todos os pacotes (aplicativos) | `apt-get -s upgrade` | `dnf check-update` | `checkupdates` |
+| | apt (Debian/Ubuntu) | dnf (Fedora/RHEL) | zypper (openSUSE) | pacman (Arch) |
+|---|---|---|---|---|
+| Quais pacotes | regras em `driver_packages.json` (kernel, `linux-firmware`/`firmware-*`, microcódigo, `nvidia-*`, `*-dkms`) | idem (`kernel*`, `*-firmware`, `akmod-*`) | idem (`kernel*`, `kernel-firmware*`, `nvidia*`) | idem (`linux*`, `*-ucode`, `nvidia*`) |
+| Snapshot | `dpkg-query -W '-f=${binary:Package}\t${Version}\t${Architecture}\t${Status}\n' <pkgs>` (normaliza Multi-Arch `:amd64` preservando `:i386`) | `rpm -q --qf '%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}…' <pkgs>` | idem (`rpm -q`) | `pacman -Q <pkgs>` |
+| Há atualização? (sem root) | `apt-get -s install --only-upgrade <pkgs>` | `dnf check-update <pkgs>` (exit **100** = há atualizações) | `zypper --non-interactive --xmlout list-updates` | `checkupdates` (pacman-contrib); sem ele, `pacman -Qu` com aviso |
+| Atualizar | `apt-get install -y --only-upgrade -- <pkg>=<versão>` (**versão fixada**) | `dnf upgrade -y -- <pkg>-<versão>` | `zypper --non-interactive update -- <pkg>=<versão>` (exit 102/103 = reinício pendente) | só `pacman -Syu`, com aviso: o Arch **não suporta atualização parcial** |
+| Rollback | `apt-get install -y --allow-downgrades -- <pkg>=<versão>` | `dnf downgrade -y -- <pkg>-<versão>` (com multi-kernel `install --oldpackage` quando aplicável) | `zypper --non-interactive install --oldpackage -- <pkg>=<versão>` | `pacman -U --noconfirm --` dos arquivos exatos de `/var/cache/pacman/pkg/` |
+| Todos os pacotes (aplicativos) | `apt-get -s upgrade` | `dnf check-update` | `zypper --non-interactive --xmlout list-updates` | `checkupdates` |
+
+Sistemas Linux imutáveis (Fedora Silverblue/Kinoite/Bazzite, openSUSE MicroOS/Aeon, SteamOS) são
+detectados automaticamente e exibem visibilidade somente leitura de atualizações disponíveis via
+`rpm-ostree upgrade --check` / `transactional-update status`, sem tentar mutar a raiz imutável.
 
 Além dos pacotes de driver, a fonte **pacotes do sistema** lista todas as demais atualizações
 (navegador, bibliotecas, ferramentas) e as aplica na **mesma transação** do gerenciador, com as
@@ -398,12 +410,16 @@ snapshot registra isso e o dry-run do rollback avisa quando não há como voltar
 - Plano pelo stdin; eventos e relatório pelo stdout (JSON Lines). `pkexec` reseta o ambiente e
   exige caminho absoluto: o worker não depende de variáveis de ambiente. Recusa/cancelamento do
   polkit (126) ou senha errada no sudo → `ElevationDenied`.
-- Pastas: `/var/lib/drivercalango` e `backups/` 0755 (o usuário lista os backups sem root),
-  `runs/` e `/var/log/drivercalango` 0700. O worker só escreve dentro delas (conferido em cada
-  passo de registro) e nunca segue links.
-- Pendente: recusar rodar se o próprio executável puder ser alterado por um usuário comum
-  (hoje o pacote instala em `/usr/bin`, que só o root escreve; o `.tar.gz` fica a critério de
-  quem instala).
+- Pastas: `/var/lib/drivercalango`, `backups/` e `/var/log/drivercalango` 0755 (o usuário lista
+  backups e consulta o histórico de auditoria sem root; `runs/` e `runs/packages/` ficam em 0700
+  exclusivos do root). O worker só escreve dentro delas (conferido em cada passo de registro),
+  nunca segue links e limpa diretórios temporários de staging ao final de cada plano.
+- Em Windows elevado, o `ProcessRunner` isola `TEMP`/`TMP` para `%SystemRoot%\Temp` e força
+  `SystemRoot`/`ProgramData`/`ChocolateyInstall` para caminhos confiáveis do sistema, prevenindo
+  escalonamento via variáveis de ambiente do usuário que acionou o UAC.
+- Validação WHQL (`verify_signature.ps1` + `is_trusted_whql_chain`): exige cadeia completa válida
+  sem erros (`$chainError`), correspondência exata do certificado folha (`$norm -eq $targetLeaf`),
+  raiz Microsoft Root Authority não vazia e rejeição explícita de `Microsoft Testing Root`.
 
 ### 7.5 Armadilhas conhecidas
 
@@ -412,7 +428,7 @@ snapshot registra isso e o dry-run do rollback avisa quando não há como voltar
 | Saída localizada (`lspci`, `apt`, `dkms`) | `LC_ALL=C` em todo comando cuja saída texto é interpretada |
 | `dkms status` mudou de formato (`nvidia, 550.90.07, …` → `nvidia/550.90.07, …`) | Parser aceita os dois; fixtures de ambos |
 | Exit codes "não-zero de sucesso" (`dnf check-update` 100, `fwupdmgr` 2) | `CommandSpec::exit_codes` → `ExitMeaning` por comando |
-| Secure Boot + módulos DKMS/proprietários precisam de assinatura MOK | `modinfo -F signer` no inventário; detectar Secure Boot (`mokutil --sb-state`) e avisar antes de instalar (Etapa 3) |
+| Secure Boot + módulos DKMS/proprietários precisam de assinatura MOK | `modinfo -F signer` no inventário; detecção de Secure Boot (`mokutil --sb-state` / sysfs EFI) com aviso antes de instalar/restaurar módulos DKMS |
 | `PATH` do usuário com um `apt-get` falso | Programas só de `/usr/bin`, `/usr/sbin`, `/bin`, `/sbin` |
 
 ## 8. Plano, dry-run e execução
@@ -525,7 +541,7 @@ Fora do escopo: proteger contra malware que já é administrador/root.
 
 Pastas do usuário via `directories::ProjectDirs::from("", "", "DriverCalango")`.
 
-## 11. GUI (Etapa 4)
+## 11. GUI
 
 **eframe/egui 0.37**, binário `calango-gui`, sempre sem privilégios:
 
@@ -536,47 +552,54 @@ thread da UI (egui)                         runtime tokio (2 threads, criado no 
   botão Cancelar ─────────► CancellationToken
 ```
 
-- Telas: **Visão geral** (sistema, energia, Secure Boot, contagens, avisos, exportar `.md`,
-  comparar com scan anterior) · **Dispositivos** · **Atualizações** (drivers/firmware e aplicativos
-  em tabelas separadas, caixas de seleção, lista de ignorados compartilhada com a CLI, risco alto
-  desmarcado por padrão; Drag & Drop de `.inf`/`.zip`/`.cab` no Windows) · **Backups** (verificar,
-  exportar Kit de Formatação, restaurar, apagar, "fazer backup agora", limpeza segura do Windows
-  Driver Store) · **Histórico** (trilha de auditoria JSONL com rollback direto) · **Registro**
-  (eventos ao vivo, inclusive as últimas linhas de cada comando do worker) · **Configurações**
-  (apps, pasta de `.inf`, ferramentas de fabricante, WSUS, ponto de restauração, firmware na
-  bateria, retenção e agendamento nativo `schtasks`/`systemd --user`).
-- "Revisar e atualizar" abre uma janela com **exatamente** o plano (passos fixos, comandos,
-  simulação do apt) antes de qualquer elevação; "Aplicar" usa o mesmo `Elevator` da CLI (pkexec
-  no Linux, UAC no Windows) e o próprio `calango-gui` vira o worker (`calango-gui __worker`).
+- Telas: **Visão geral** (sistema, energia, Secure Boot, imutabilidade, contagens, avisos,
+  regressões pós-atualização com rollback em 1 clique, reparo DKMS, exportar `.md`/`.html`,
+  comparar com scan anterior) · **Dispositivos** (tabela virtualizada + busca oficial por Hardware
+  ID) · **Atualizações** (drivers/firmware e aplicativos em tabelas virtualizadas separadas, dock
+  inferior fixo sempre visível, caixas de seleção, lista de ignorados sincronizada com a CLI via
+  `toggle_ignored`, risco alto desmarcado por padrão; Drag & Drop de Kits de Formatação em Linux e
+  Windows + `.inf`/`.zip`/`.cab` no Windows) · **Backups** (verificar, exportar Kit de Formatação,
+  restaurar backup ou Kit em Linux e Windows, apagar, "fazer backup agora", limpeza segura do
+  Windows Driver Store) · **Histórico** (trilha de auditoria JSONL virtualizada com rollback
+  direto) · **Registro** (streaming ao vivo de stdout/stderr do worker com coloração semântica) ·
+  **Configurações** (4 temas WCAG AA, escala 90%–130%, idioma pt-BR/en-US via `sys-locale`, apps,
+  pasta de `.inf` via `rfd` nativo, ferramentas de fabricante, WSUS, ponto de restauração, firmware
+  na bateria, retenção com salvamento debounced e agendamento nativo `schtasks`/`systemd --user`).
+- "Revisar e atualizar" abre um modal com **exatamente** o plano (passos fixos, comandos,
+  simulação do apt ou aviso de falha de simulação, contagem regressiva ao vivo da validade do
+  plano) antes de qualquer elevação; "Aplicar" usa o mesmo `Elevator` da CLI (pkexec no Linux, UAC
+  no Windows) e o próprio `calango-gui` vira o worker (`calango-gui __worker`).
 - **Renderer wgpu** com `native_adapter_selector`: GPU de verdade primeiro; sem nenhuma (VM,
   servidor, "Microsoft Basic Display Adapter"), o rasterizador por software (WARP no Windows,
-  llvmpipe/lavapipe no Linux). Testado num Xvfb com llvmpipe: janela, busca, revisão e
-  aplicação real funcionando.
-- Preferências em `<config>/gui.json`. Windows: `windows_subsystem = "windows"` em release (sem
-  console). Linux: precisa de `libxkbcommon-x11` em tempo de execução (dependência do `.deb`/`.rpm`).
-- Aviso de versão nova no topo (Etapa 5), com botão "Instalar".
+  llvmpipe/lavapipe no Linux).
+- Preferências em `<config>/gui.json` (e ignorados compartilhados em `<config>/config.json`).
+  Windows: `windows_subsystem = "windows"` em release (sem console). Linux: precisa de
+  `libxkbcommon-x11` em tempo de execução (dependência do `.deb`/`.rpm` e fallback embutido no
+  `.AppImage`).
+- Aviso de versão nova no topo com botão "Instalar" e banner pós-atualização para reiniciar o
+  aplicativo antes de novas elevações.
 
 ## 12. CLI
 
 | Comando | Faz |
 |---|---|
 | `calango scan [--no-usb] [--no-firmware] [--no-modules] [--all-devices] [--html <arquivo>]` | Inventário sem privilégios; preserva `previous-scan.json`, salva `last-scan.json` e opcionalmente exporta HTML autocontido |
-| `calango diff [--against <arquivo>]` | Comparação antes/depois entre dois scans (kernel/SO, drivers, status, dispositivos, firmware, pacotes e regressões) |
+| `calango diff [--against <arquivo>] [--saved] [--fail-on-regression]` | Comparação somente leitura antes/depois entre dois scans (kernel/SO, drivers/INF, status, dispositivos, firmware, pacotes, DKMS e regressões; exit 3 com `--fail-on-regression`) |
 | `calango repair-dkms [--dry-run] [--yes]` | Linux: recompila módulos DKMS ausentes para o kernel em execução (com backup obrigatório) |
-| `calango restore-kit <pasta> [--dry-run] [--yes]` | Verifica o SHA-256 de um Kit de Formatação exportado e restaura drivers WHQL (Windows) ou lista o manifesto (Linux) |
+| `calango restore-kit <pasta> [--dry-run] [--yes]` | Verifica o SHA-256 de um Kit de Formatação exportado e restaura drivers WHQL offline (Windows) ou pacotes da distro/Snaps/Flatpaks ausentes (Linux) |
 | `calango completions <shell>` | Gera script de autocompletar para `bash`, `zsh`, `fish` ou `powershell` |
-| `calango updates [--source …] [--drivers-only] [--inf-dir <pasta>] [--vendor-tools] [--include-ignored]` | Situação de cada fonte + candidatos em duas tabelas: drivers/firmware e aplicativos |
+| `calango updates [--source …] [--drivers-only \| --apps-only] [--inf-dir <pasta>] [--vendor-tools] [--include-ignored]` | Situação de cada fonte + candidatos em duas tabelas: drivers/firmware e aplicativos |
 | `calango ignore [ID...] [--remove \| --clear]` | Lista de atualizações ignoradas em `<config>/config.json`, sincronizada com a GUI |
 | `calango schedule (status \| enable [--interval daily\|weekly] \| disable)` | Agendamento nativo (`schtasks` / `systemd --user`) para `calango check --notify`, sem daemon residente |
-| `calango update (--all \| --candidate <id>… \| --target <alvo>…) [--dry-run] [--yes] [--allow-firmware-on-battery]` | Mostra o plano (backup + verificação + instalação, comandos exatos); sem `--dry-run`, confirma e aplica |
+| `calango update (--all \| --candidate <id>… \| --target <alvo>…) [--dry-run] [--yes] [--allow-firmware-on-battery]` | Mostra o plano (backup + verificação + instalação, comandos exatos); sem `--dry-run`, confirma e aplica com streaming ao vivo |
 | `calango backup (--all \| --target <alvo>…) [--export <pasta>] [--dry-run] [--yes]` | Só backup, com exportação opcional do Kit de Formatação |
 | `calango backups [--verify <id>] [--export <id> --to <pasta>] [--delete <id> \| --delete-old]` | Lista, verifica SHA-256, exporta Kit de Formatação ou remove backups |
-| `calango cleanup [--all-unused] [--package <oemNN.inf>] [--dry-run] [--yes]` | Windows: lista e remove pacotes obsoletos do Driver Store (com backup obrigatório, sem `/force`) |
+| `calango cleanup [--all-unused \| --package <oemNN.inf>] [--dry-run] [--yes]` | Windows: lista e remove pacotes obsoletos do Driver Store (com backup obrigatório, sem `/force`) |
 | `calango history [--limit N] [--include-dry-run]` | Histórico agregado da trilha de auditoria JSONL (usuário + worker elevado) |
-| `calango rollback <id> [--dry-run] [--yes]` | Volta ao backup, fazendo antes um backup do estado atual |
-| `calango doctor` | Ferramentas encontradas, privilégio, distro/gerenciador, Proteção do Sistema, WSUS, pastas |
-| `calango doctor --collect-fixtures <pasta>` | Scan + busca gravando a saída real de cada comando (sem MachineGuid/números de série), para anexar a um relato de problema — vira fixture de teste |
-| `calango self-update [--check] [--yes]` | Versão nova no GitHub; instala só com assinatura válida (Etapa 5) |
+| `calango rollback <id> [--dry-run] [--yes] [--allow-firmware-on-battery]` | Volta ao backup, fazendo antes um backup do estado atual |
+| `calango doctor` | Ferramentas encontradas, privilégio, distro/gerenciador, Proteção do Sistema, WSUS, energia, Secure Boot, pastas |
+| `calango doctor --collect-fixtures <pasta>` | Scan + busca gravando a saída real de cada comando (sem MachineGuid/números de série), para anexar a um relato de problema |
+| `calango self-update [--check] [--yes]` | Versão nova no GitHub; instala só com assinatura minisign válida |
 | `calango __worker …` | Oculto: o worker elevado (iniciado pelo próprio DriverCalango) |
 
 - Globais: `--json` (stdout só com JSON; progresso vai para o stderr), `-v`/`-vv`, `-q`.
@@ -625,13 +648,19 @@ fixtures); winget real; a pasta local de `.inf` num Windows real.
 - ~~**Etapa 4** — GUI eframe; pacotes `.msi`/`.zip`/`.deb`/`.rpm`/`.tar.gz` e workflow de
   release (§15).~~
 - ~~**Etapa 5** — autoatualização assinada (§15).~~
+- ~~**v0.4.0** — Zypper (openSUSE), i18n pt-BR/en-US, Secure Boot + MOK/DKMS, auto-reparo DKMS,
+  detecção de regressões, limpeza do Driver Store, Kit de Formatação, SignPath.io, 4 temas.~~
+- ~~**v0.5.0** — Hardening de segurança (cadeia WHQL estrita, ambiente elevado isolado no Windows,
+  proteção contra injeção de opções e APT Multi-Arch), streaming ao vivo no worker, restauração de
+  Kits no Linux (pacotes/Snap/Flatpak), visibilidade de atualizações em Linux imutável, tabelas
+  virtualizadas e acessibilidade WCAG AA na GUI, `rfd` nativo, ARM64 nativo e AppImage/WinGet
+  endurecidos.~~
 
-Pendências conhecidas (não prometidas como feitas):
+Fora de escopo de propósito:
 
 - APIs de download dos fabricantes de GPU: não implementadas de propósito (§6.3).
-- Assinatura Authenticode dos `.exe`/`.msi` (evita o aviso do SmartScreen; exige certificado).
-- Secure Boot + DKMS: detectar (`mokutil --sb-state`) e avisar antes de instalar módulo.
-- zypper (openSUSE); i18n além do pt-BR.
+- Aprovação de credenciais SignPath.io: o workflow já suporta assinatura Authenticode completa
+  quando `SIGNPATH_API_TOKEN` e `SIGNPATH_ORGANIZATION_ID` estão configurados (§15 / `RELEASES.md`).
 
 Decisões da Etapa 1 (tomadas com os padrões propostos):
 

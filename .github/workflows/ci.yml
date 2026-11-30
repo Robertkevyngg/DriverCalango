@@ -5,7 +5,7 @@ on:
   pull_request:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -49,21 +49,87 @@ jobs:
       - name: testes
         run: cargo test --workspace
 
+      - name: validar metadados e empacotamento (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          python3 -m py_compile scripts/update-manifests.py
+          sudo apt-get update
+          sudo apt-get install -y desktop-file-utils appstream
+          desktop-file-validate packaging/linux/drivercalango.desktop
+          appstreamcli validate --no-net packaging/linux/io.github.robertkevyngg.drivercalango.metainfo.xml
+          python3 - <<'PY'
+          import json, shutil, subprocess, tempfile, xml.etree.ElementTree as ET
+          from pathlib import Path
+          import yaml
+
+          root = Path(".")
+          json.loads((root / "packaging/scoop/drivercalango.json").read_text(encoding="utf-8"))
+          ET.parse(root / "packaging/linux/io.github.robertkevyngg.drivercalango.metainfo.xml")
+          ET.parse(root / "packaging/windows/drivercalango.wxs")
+          for yml in sorted((root / "packaging/winget").glob("*.yaml")):
+              yaml.safe_load(yml.read_text(encoding="utf-8"))
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_root = Path(tmp)
+              shutil.copytree(root / "packaging", tmp_root / "packaging")
+              sums = tmp_root / "SHA256SUMS"
+              h = "a" * 64
+              sums.write_text(
+                  f"{h}  drivercalango-9.9.9-x86_64-pc-windows-msvc.zip\n"
+                  f"{h}  drivercalango-9.9.9-aarch64-pc-windows-msvc.zip\n"
+                  f"{h}  drivercalango-9.9.9-x86_64-pc-windows-msvc.msi\n"
+                  f"{h}  drivercalango-9.9.9-aarch64-pc-windows-msvc.msi\n"
+                  f"{h}  drivercalango-9.9.9-x86_64-unknown-linux-gnu.tar.gz\n"
+                  f"{h}  drivercalango-9.9.9-aarch64-unknown-linux-gnu.tar.gz\n",
+                  encoding="utf-8",
+              )
+              subprocess.run(
+                  [
+                      "python3",
+                      "scripts/update-manifests.py",
+                      "--root",
+                      str(tmp_root),
+                      "--version",
+                      "v9.9.9",
+                      "--sums",
+                      str(sums),
+                      "--product-code-x64",
+                      "{11111111-2222-3333-4444-555555555555}",
+                      "--product-code-arm64",
+                      "{66666666-7777-8888-9999-AAAAAAAAAAAA}",
+                      "--strict",
+                  ],
+                  check=True,
+              )
+              inst = yaml.safe_load(
+                  (tmp_root / "packaging/winget/Robertkevyngg.DriverCalango.installer.yaml").read_text(encoding="utf-8")
+              )
+              assert inst["PackageVersion"] == "9.9.9"
+              assert inst["Installers"][0]["InstallerSha256"] == "A" * 64
+              assert inst["Installers"][0]["ProductCode"] == "{11111111-2222-3333-4444-555555555555}"
+              assert inst["Installers"][1]["ProductCode"] == "{66666666-7777-8888-9999-AAAAAAAAAAAA}"
+          PY
+
       # Detecção real, somente leitura: valida os scripts PowerShell num Windows de verdade
       # e o sysfs/lspci num Linux de verdade.
-      - name: validar scripts Python
-        if: runner.os == 'Linux'
-        run: python3 -m py_compile scripts/update-manifests.py
       - name: smoke test — doctor
         run: cargo run -q -p calango-cli -- doctor
       - name: smoke test — completions
         if: runner.os == 'Linux'
-        run: cargo run -q -p calango-cli -- completions bash > /dev/null
+        run: |
+          set -euo pipefail
+          for sh in bash zsh fish powershell; do
+            cargo run -q -p calango-cli -- completions "$sh" > /dev/null
+          done
       - name: smoke test — scan
         run: cargo run -q -p calango-cli -- scan
       - name: smoke test — scan --json
         shell: bash
-        run: cargo run -q -p calango-cli -- -q --json scan > scan-${{ runner.os }}.json
+        run: |
+          set -euo pipefail
+          cargo run -q -p calango-cli -- -q --json scan > scan-${{ runner.os }}.json
+          jq -e '(.system.platform == "linux" or .system.platform == "windows") and (.inventory.devices | type == "array")' scan-${{ runner.os }}.json > /dev/null
       - name: smoke test — updates (fontes podem estar indisponíveis no runner)
         continue-on-error: true
         timeout-minutes: 10
