@@ -14,8 +14,10 @@
 | `drivercalango_<versão>_arm64.deb` | Debian, Ubuntu, Raspberry Pi OS… (ARM64) |
 | `drivercalango-<versão>-1.x86_64.rpm` | Fedora, RHEL, openSUSE… (x86_64) |
 | `drivercalango-<versão>-1.aarch64.rpm` | Fedora, RHEL, openSUSE… (ARM64) |
-| `drivercalango-<versão>-x86_64-unknown-linux-gnu.tar.gz` | Qualquer Linux x86_64 (portátil) |
-| `drivercalango-<versão>-aarch64-unknown-linux-gnu.tar.gz` | Qualquer Linux ARM64 (portátil) |
+| `drivercalango-<versão>-x86_64.AppImage` | Qualquer Linux x86_64 (portátil, clique duplo ou `--cli` para CLI) |
+| `drivercalango-<versão>-x86_64-unknown-linux-gnu.tar.gz` | Qualquer Linux x86_64 (portátil, inclui completions bash/zsh/fish) |
+| `drivercalango-<versão>-aarch64-unknown-linux-gnu.tar.gz` | Qualquer Linux ARM64 (portátil, inclui completions bash/zsh/fish) |
+| `drivercalango-<versão>-package-manifests.tar.gz` | Manifestos atualizados (winget, Scoop, AUR) com os SHA-256 da release |
 | `SHA256SUMS` | SHA-256 de todos os arquivos acima |
 | `SHA256SUMS.minisig` | Assinatura [minisign](https://jedisct1.github.io/minisign/) da lista |
 
@@ -120,13 +122,15 @@ menos a publicação — os pacotes ficam como artefatos da execução.
 
 ## Como a autoatualização decide
 
-- Consulta só `api.github.com/repos/robertkevyngg/DriverCalango/releases/latest`.
+- Consulta só `api.github.com/repos/robertkevyngg/DriverCalango/releases/latest` (com suporte opcional a `CALANGO_GITHUB_TOKEN` para repositórios privados ou aumento de rate limit).
 - Ignora rascunhos e pré-releases; só aceita versão **maior** que a instalada (nunca faz
   downgrade nem reinstala a mesma versão).
-- Verifica a assinatura de `SHA256SUMS` e, depois do download, o SHA-256 do pacote.
-- Instalação portátil (`.zip`/`.tar.gz`): troca os binários no lugar.
+- Verifica a assinatura de `SHA256SUMS` (conferindo a tag no `trusted comment` em fronteiras de
+  token) e, depois do download, o SHA-256 do pacote.
+- Instalação portátil (`.zip`/`.tar.gz`): troca os binários no lugar (identificados explicitamente por `BinaryKind::{Cli, Gui}`).
 - Windows instalado pelo `.msi`: abre o `.msi` novo no `msiexec` (que pede o UAC).
-- Linux instalado por `.deb`/`.rpm` (binário em `/usr/bin`): **não** se sobrescreve — a
-  atualização vem pelo gerenciador de pacotes; o DriverCalango só avisa.
+- Linux instalado por `.deb`/`.rpm` (binário em `/usr/bin`), `.AppImage` (FUSE somente-leitura) ou
+  Windows instalado via Scoop: **não** se sobrescreve — a atualização vem pelo gerenciador ou
+  download direto; o DriverCalango só avisa e oferece o link da release.
 
 Uso: `calango self-update --check`, `calango self-update` (pergunta antes) ou o aviso na janela.

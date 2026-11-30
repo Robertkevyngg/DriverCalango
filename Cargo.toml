@@ -6,7 +6,7 @@ members = ["crates/core", "crates/cli", "crates/gui", "crates/updater"]
 default-members = ["crates/core", "crates/cli", "crates/updater"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 # Piso imposto pelo eframe/egui 0.37 (core e cli sozinhos aceitariam 1.89).
 rust-version = "1.95"
@@ -69,6 +69,9 @@ eframe = { version = "0.37.0", default-features = false, features = [
     "x11",
 ] }
 egui_extras = "0.37.0" # TableBuilder
+
+# --- Build (Windows) ------------------------------------------------------------
+winresource = "0.1"
 
 # --- Testes ----------------------------------------------------------------------
 insta = { version = "1.49.0", features = ["json"] } # snapshots de parsers e do dry-run

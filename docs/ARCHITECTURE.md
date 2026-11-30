@@ -508,7 +508,7 @@ Fora do escopo: proteger contra malware que já é administrador/root.
 
 ## 10. Logs, auditoria e pastas
 
-- **Logs de diagnóstico** (`tracing`): legíveis no stderr (nível via `--log-level`/`RUST_LOG`)
+- **Logs de diagnóstico** (`tracing`): legíveis no stderr (nível via `-v`/`-vv`/`-q` ou `RUST_LOG`)
   e JSON em arquivo rotativo diário.
 - **Auditoria** (`AuditSink`, JSON Lines): uma linha por evento — plano criado, elevação pedida e
   concedida, cada comando (programa, argumentos, exit code, duração, trechos de stdout/stderr +
@@ -560,8 +560,11 @@ thread da UI (egui)                         runtime tokio (2 threads, criado no 
 
 | Comando | Faz |
 |---|---|
-| `calango scan [--no-usb] [--no-firmware] [--no-modules] [--all-devices]` | Inventário sem privilégios; preserva `previous-scan.json` e salva `last-scan.json` |
-| `calango diff [--against <arquivo>]` | Comparação antes/depois entre dois scans (kernel/SO, drivers, status, dispositivos, firmware e pacotes) |
+| `calango scan [--no-usb] [--no-firmware] [--no-modules] [--all-devices] [--html <arquivo>]` | Inventário sem privilégios; preserva `previous-scan.json`, salva `last-scan.json` e opcionalmente exporta HTML autocontido |
+| `calango diff [--against <arquivo>]` | Comparação antes/depois entre dois scans (kernel/SO, drivers, status, dispositivos, firmware, pacotes e regressões) |
+| `calango repair-dkms [--dry-run] [--yes]` | Linux: recompila módulos DKMS ausentes para o kernel em execução (com backup obrigatório) |
+| `calango restore-kit <pasta> [--dry-run] [--yes]` | Verifica o SHA-256 de um Kit de Formatação exportado e restaura drivers WHQL (Windows) ou lista o manifesto (Linux) |
+| `calango completions <shell>` | Gera script de autocompletar para `bash`, `zsh`, `fish` ou `powershell` |
 | `calango updates [--source …] [--drivers-only] [--inf-dir <pasta>] [--vendor-tools] [--include-ignored]` | Situação de cada fonte + candidatos em duas tabelas: drivers/firmware e aplicativos |
 | `calango ignore [ID...] [--remove \| --clear]` | Lista de atualizações ignoradas em `<config>/config.json`, sincronizada com a GUI |
 | `calango schedule (status \| enable [--interval daily\|weekly] \| disable)` | Agendamento nativo (`schtasks` / `systemd --user`) para `calango check --notify`, sem daemon residente |

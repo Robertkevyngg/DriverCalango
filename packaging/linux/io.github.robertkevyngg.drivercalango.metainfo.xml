@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.robertkevyngg.drivercalango</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT OR Apache-2.0</project_license>
+  <name>DriverCalango</name>
+  <summary>Inspect, back up, and update drivers, firmware, and apps via official channels</summary>
+  <summary xml:lang="pt_BR">Detecta, faz backup e atualiza drivers, firmware e aplicativos por canais oficiais</summary>
+  <description>
+    <p>
+      DriverCalango is an open-source, telemetry-free driver, firmware, and application
+      updater for Linux and Windows built in Rust. It uses only official operating system
+      channels (fwupd/LVFS, APT, DNF, Pacman, Zypper, Snap, Flatpak, Homebrew, Windows Update,
+      winget, Chocolatey, and Scoop) and enforces a SHA-256 verified backup before every change.
+    </p>
+    <p xml:lang="pt_BR">
+      O DriverCalango é um atualizador open-source e sem telemetria de drivers, firmware e
+      aplicativos para Linux e Windows em Rust. Usa apenas canais oficiais do sistema e exige
+      backup verificado por SHA-256 antes de qualquer mudança, com pré-visualização exata e rollback.
+    </p>
+  </description>
+  <launchable type="desktop-id">drivercalango.desktop</launchable>
+  <url type="homepage">https://github.com/Robertkevyngg/DriverCalango</url>
+  <url type="bugtracker">https://github.com/Robertkevyngg/DriverCalango/issues</url>
+  <developer id="io.github.robertkevyngg">
+    <name>DriverCalango Contributors</name>
+  </developer>
+  <categories>
+    <category>System</category>
+    <category>Settings</category>
+    <category>HardwareSettings</category>
+  </categories>
+  <provides>
+    <binary>calango</binary>
+    <binary>calango-gui</binary>
+  </provides>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="0.4.0" date="2026-11-29">
+      <description>
+        <p>
+          Security hardening, Linux battery/immutable/universal reboot detection,
+          1-click DKMS repair, post-update regression detector, WCAG AA semantic themes,
+          and hardened packaging with shell completions.
+        </p>
+      </description>
+    </release>
+  </releases>
+</component>

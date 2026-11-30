@@ -18,12 +18,13 @@ Na página de [Releases](https://github.com/robertkevyngg/DriverCalango/releases
   instalar) ou o `.zip` portátil (GUI + CLI). Manifestos prontos para **winget** e **Scoop** em
   `packaging/winget/` e `packaging/scoop/`.
 - **Linux (x86_64 e ARM64):** `drivercalango_<versão>_{amd64,arm64}.deb` (Debian/Ubuntu/Mint) ·
-  `drivercalango-<versão>-1.{x86_64,aarch64}.rpm` (Fedora/openSUSE) · `.tar.gz` portátil ·
-  `packaging/aur/PKGBUILD` (Arch/AUR).
+  `drivercalango-<versão>-1.{x86_64,aarch64}.rpm` (Fedora/openSUSE) ·
+  `drivercalango-<versão>-x86_64.AppImage` (AppImage portável — clique duplo ou `--cli`) ·
+  `.tar.gz` portátil (inclui completions bash/zsh/fish) · `packaging/aur/PKGBUILD` (Arch/AUR).
 
 Confira a integridade com o `SHA256SUMS` (assinado com minisign). Depois de instalado, o
 próprio DriverCalango avisa quando sai versão nova e se atualiza com a assinatura conferida
-(`calango self-update`).
+(`calango self-update`; para repositórios privados, defina `CALANGO_GITHUB_TOKEN`).
 
 > **Assinatura de código no Windows:** Free code signing provided by [SignPath.io](https://signpath.io/),
 > certificate by [SignPath Foundation](https://signpath.org/) — veja a política e a configuração
@@ -32,24 +33,30 @@ próprio DriverCalango avisa quando sai versão nova e se atualiza com a assinat
 ## Interface gráfica
 
 Abra **DriverCalango** no menu (ou `calango-gui`). Ele lê os dispositivos sem pedir senha;
-em **Visão geral**, você confere energia (tomada/bateria), Secure Boot, exporta o relatório `.md` e
-compara com o scan anterior (**antes → depois**). Em **Atualizações**, marque o que quer atualizar
-(com filtros, lista de ignorados sincronizada com a CLI e painel de detalhes) — no Windows você
-também pode **arrastar e soltar** uma pasta ou arquivo `.inf`/`.zip`/`.cab` direto na janela — e
-clique em **Revisar e atualizar**: a janela mostra exatamente o que será feito (backup primeiro) e
-só então pede a senha de administrador uma única vez. Em **Backups**, cada backup pode ser
-verificado, restaurado, **exportado como Kit de Formatação** (para pendrive, com drivers, relatório
-e guia de restauração) ou apagado, além da **limpeza segura do Windows Driver Store** (pacotes
-`oemNN.inf` antigos sem uso). Em **Histórico**, veja a trilha de auditoria com botão direto de
-rollback. Em **Configurações**, escolha tema (**Vice Sunset** ou **Clássico**), idioma
-(**Português / English**), retenção de backups e **verificação automática nativa** (Agendador de
-Tarefas no Windows / `systemd --user` no Linux, sem serviço residente).
+em **Visão geral**, você confere energia (tomada/bateria no Windows e Linux), Secure Boot,
+sistema imutável, reinício pendente, alerta automático de **regressão pós-atualização** (com
+rollback em 1 clique), **reparo automático de módulos DKMS** no Linux, exporta relatórios
+`.md` e `.html` autocontidos e compara com o scan anterior (**antes → depois**). Em
+**Atualizações**, marque o que quer atualizar (com filtros, lista de ignorados sincronizada com
+a CLI e painel de detalhes) — no Windows você também pode **arrastar e soltar** uma pasta ou
+arquivos `.inf`/`.zip`/`.cab` direto na janela — e clique em **Revisar e atualizar**: a janela
+mostra exatamente o que será feito (backup primeiro) e só então pede a senha de administrador
+uma única vez. Em **Backups**, cada backup pode ser verificado, restaurado, **exportado como
+Kit de Formatação** (para pendrive, com drivers, relatório e guia de restauração), **restaurado
+a partir de um Kit** ou apagado, além da **limpeza segura do Windows Driver Store** (pacotes
+`oemNN.inf` antigos sem uso, com detecção de extensões DCH e dispositivos USB desconectados).
+Em **Histórico**, veja a trilha de auditoria com botão direto de rollback. Em
+**Configurações**, escolha entre 4 temas (**Vice Sunset**, **Leonida Midnight**, **Miami
+Daylight** claro com contraste WCAG AA ou **Clássico**), escala da interface (**90%–130%**),
+idioma (**Português / English**), retenção de backups e **verificação automática nativa**
+(Agendador de Tarefas no Windows / `systemd --user` no Linux, sem serviço residente).
 
 ## Linha de comando
 
 ```bash
 calango scan                                 # dispositivos, drivers, firmware (sem privilégios)
-calango diff                                 # compara o scan anterior com o estado atual (antes/depois)
+calango scan --html ./relatorio.html         # gera relatório HTML autocontido com diagnósticos
+calango diff                                 # compara o scan anterior com o estado atual (+ regressões)
 calango find-driver                          # links oficiais de download para dispositivos sem driver
 calango refresh                              # atualiza índices de pacotes (apt/dnf/zypper) e fwupd/LVFS
 calango updates                              # drivers/firmware e aplicativos com atualização
@@ -60,15 +67,18 @@ calango schedule enable --interval weekly    # agendamento nativo (schtasks / sy
 calango update --all --dry-run               # o plano completo, comando a comando, sem alterar nada
 calango update --all --keep-backups 5        # aplica: backup + atualização + retenção personalizada
 calango update --candidate pkg:linux-firmware
+calango repair-dkms --dry-run                # Linux: recompila módulos DKMS ausentes no kernel atual
 calango backup --all --export D:\KitDrivers  # backup + exportação portátil (Kit de Formatação)
 calango backups                              # lista os backups (sem privilégios)
 calango backups --export <ID> --to ./kit     # exporta backup existente como Kit de Formatação
+calango restore-kit ./kit --dry-run          # verifica SHA-256 e restaura drivers de um Kit de Formatação
 calango backups --delete-old --dry-run       # apaga backups antigos (mantém o mais recente)
 calango cleanup --dry-run                    # Windows: lista/limpa oemNN.inf obsoletos do Driver Store (c/ backup)
 calango rollback <ID> --dry-run              # volta ao estado de um backup
 calango history                              # histórico de planos executados (trilha de auditoria JSONL)
+calango completions bash                     # gera autocompletar para bash, zsh, fish ou powershell
 calango self-update --check                  # há versão nova do DriverCalango?
-calango doctor                               # ferramentas, privilégios, energia, Secure Boot e pastas
+calango doctor                               # ferramentas, versões, privilégios, energia, Secure Boot e pastas
 calango doctor --collect-fixtures ./saidas   # saídas reais dos comandos, para relatar um problema
 ```
 

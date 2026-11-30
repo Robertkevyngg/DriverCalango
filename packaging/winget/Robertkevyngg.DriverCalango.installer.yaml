@@ -2,7 +2,7 @@
 # Atualize PackageVersion, InstallerUrl e InstallerSha256 (a partir do SHA256SUMS da release)
 # antes de submeter um PR para https://github.com/microsoft/winget-pkgs
 PackageIdentifier: Robertkevyngg.DriverCalango
-PackageVersion: 0.3.0
+PackageVersion: 0.4.0
 Platform:
   - Windows.Desktop
 MinimumOSVersion: 10.0.19041.0
@@ -15,12 +15,18 @@ InstallModes:
 UpgradeBehavior: install
 Commands:
   - calango
+  - calango-gui
+AppsAndFeaturesEntries:
+  - DisplayName: DriverCalango
+    Publisher: DriverCalango
+    UpgradeCode: '{17AA6E4B-B877-4FB4-970D-D6084E5E84E8}'
+    InstallerType: wix
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/Robertkevyngg/DriverCalango/releases/download/v0.3.0/drivercalango-0.3.0-x86_64-pc-windows-msvc.msi
+    InstallerUrl: https://github.com/Robertkevyngg/DriverCalango/releases/download/v0.4.0/drivercalango-0.4.0-x86_64-pc-windows-msvc.msi
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
   - Architecture: arm64
-    InstallerUrl: https://github.com/Robertkevyngg/DriverCalango/releases/download/v0.3.0/drivercalango-0.3.0-aarch64-pc-windows-msvc.msi
+    InstallerUrl: https://github.com/Robertkevyngg/DriverCalango/releases/download/v0.4.0/drivercalango-0.4.0-aarch64-pc-windows-msvc.msi
     InstallerSha256: 0000000000000000000000000000000000000000000000000000000000000000
 ManifestType: installer
 ManifestVersion: 1.9.0

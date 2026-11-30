@@ -25,7 +25,7 @@ tokio = { workspace = true, features = ["macros", "rt-multi-thread", "signal"] }
 tracing.workspace = true
 
 [target.'cfg(windows)'.build-dependencies]
-winresource = "0.1"
+winresource.workspace = true
 
 [lints]
 workspace = true
@@ -38,24 +38,29 @@ copyright = "Colaboradores do DriverCalango"
 license-file = ["../../LICENSE-MIT", "0"]
 extended-description = """\
 Detecção, backup e atualização de drivers, firmware e aplicativos por canais \
-oficiais (fwupd/LVFS, repositórios da distro, Snap, Flatpak). Backup obrigatório \
-antes de qualquer mudança, rollback e --dry-run com os comandos exatos."""
+oficiais (fwupd/LVFS, repositórios da distro, Snap, Flatpak, Homebrew). Backup obrigatório \
+antes de qualquer mudança, rollback, auto-reparo DKMS e --dry-run com os comandos exatos."""
 section = "admin"
 priority = "optional"
 depends = "$auto, libxkbcommon-x11-0"
-recommends = "fwupd, pkexec | policykit-1"
-suggests = "ubuntu-drivers-common, flatpak, snapd"
+recommends = "fwupd, pkexec | policykit-1, zenity | kdialog"
+suggests = "ubuntu-drivers-common, flatpak, snapd, dkms"
 assets = [
     ["target/release/calango", "usr/bin/", "755"],
     ["target/release/calango-gui", "usr/bin/", "755"],
     ["../../packaging/linux/drivercalango.desktop", "usr/share/applications/", "644"],
     ["../../packaging/linux/drivercalango.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../packaging/linux/io.github.robertkevyngg.drivercalango.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../target/completions/calango.bash", "usr/share/bash-completion/completions/calango", "644"],
+    ["../../target/completions/_calango", "usr/share/zsh/site-functions/_calango", "644"],
+    ["../../target/completions/calango.fish", "usr/share/fish/vendor_completions.d/calango.fish", "644"],
     ["../../README.md", "usr/share/doc/drivercalango/README.md", "644"],
+    ["../../LICENSE-APACHE", "usr/share/doc/drivercalango/LICENSE-APACHE", "644"],
 ]
 
 [package.metadata.deb.variants.arm64]
 name = "drivercalango"
-depends = "libc6 (>= 2.35), libxkbcommon-x11-0"
+depends = "libc6 (>= 2.35), libgcc-s1, libxkbcommon-x11-0"
 
 [package.metadata.generate-rpm]
 name = "drivercalango"
@@ -65,10 +70,14 @@ assets = [
     { source = "target/release/calango-gui", dest = "/usr/bin/calango-gui", mode = "755" },
     { source = "../../packaging/linux/drivercalango.desktop", dest = "/usr/share/applications/drivercalango.desktop", mode = "644" },
     { source = "../../packaging/linux/drivercalango.svg", dest = "/usr/share/icons/hicolor/scalable/apps/drivercalango.svg", mode = "644" },
+    { source = "../../packaging/linux/io.github.robertkevyngg.drivercalango.metainfo.xml", dest = "/usr/share/metainfo/io.github.robertkevyngg.drivercalango.metainfo.xml", mode = "644" },
+    { source = "../../target/completions/calango.bash", dest = "/usr/share/bash-completion/completions/calango", mode = "644" },
+    { source = "../../target/completions/_calango", dest = "/usr/share/zsh/site-functions/_calango", mode = "644" },
+    { source = "../../target/completions/calango.fish", dest = "/usr/share/fish/vendor_completions.d/calango.fish", mode = "644" },
     { source = "../../README.md", dest = "/usr/share/doc/drivercalango/README.md", mode = "644", doc = true },
     { source = "../../LICENSE-MIT", dest = "/usr/share/licenses/drivercalango/LICENSE-MIT", mode = "644", doc = true },
     { source = "../../LICENSE-APACHE", dest = "/usr/share/licenses/drivercalango/LICENSE-APACHE", mode = "644", doc = true },
 ]
 
 [package.metadata.generate-rpm.requires]
-libxkbcommon-x11 = "*"
+"(libxkbcommon-x11 or libxkbcommon-x11-0)" = "*"

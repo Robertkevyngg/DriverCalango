@@ -29,7 +29,7 @@ workspace = true
 # C para compilar); no Linux, rustls com o verificador da plataforma (loja do sistema).
 [target."cfg(windows)".dependencies]
 ureq = { version = "3.5.2", default-features = false, features = ["native-tls", "gzip"] }
-zip = { version = "9.8.2", default-features = false, features = ["deflate"] }
+zip.workspace = true
 
 [target."cfg(unix)".dependencies]
 ureq = { version = "3.5.2", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }

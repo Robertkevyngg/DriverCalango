@@ -1,18 +1,20 @@
 # Maintainer: DriverCalango <https://github.com/Robertkevyngg/DriverCalango>
 # Atualize pkgver e sha256sums_* (usando SHA256SUMS da release) antes de publicar no AUR.
 pkgname=drivercalango-bin
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
 pkgdesc='Detecção, backup e atualização segura de drivers, firmware e aplicativos por canais oficiais (CLI e GUI)'
 arch=('x86_64' 'aarch64')
 url='https://github.com/Robertkevyngg/DriverCalango'
-license=('MIT' 'Apache-2.0')
-depends=('libxkbcommon-x11')
+license=('MIT OR Apache-2.0')
+depends=('glibc' 'gcc-libs' 'libxkbcommon-x11')
 optdepends=(
   'fwupd: atualização de firmware via LVFS'
   'polkit: elevação gráfica via pkexec'
+  'dkms: reparo automático de módulos de kernel DKMS'
   'flatpak: detecção e atualização de aplicativos Flatpak'
   'snapd: detecção e atualização de pacotes Snap'
+  'zenity: seletor de pastas na interface gráfica'
 )
 provides=('drivercalango')
 conflicts=('drivercalango')
@@ -27,6 +29,16 @@ package() {
   install -Dm755 calango-gui "${pkgdir}/usr/bin/calango-gui"
   install -Dm644 drivercalango.desktop "${pkgdir}/usr/share/applications/drivercalango.desktop"
   install -Dm644 drivercalango.svg "${pkgdir}/usr/share/icons/hicolor/scalable/apps/drivercalango.svg"
+  install -Dm644 io.github.robertkevyngg.drivercalango.metainfo.xml "${pkgdir}/usr/share/metainfo/io.github.robertkevyngg.drivercalango.metainfo.xml"
+  if [ -f completions/calango.bash ]; then
+    install -Dm644 completions/calango.bash "${pkgdir}/usr/share/bash-completion/completions/calango"
+  fi
+  if [ -f completions/_calango ]; then
+    install -Dm644 completions/_calango "${pkgdir}/usr/share/zsh/site-functions/_calango"
+  fi
+  if [ -f completions/calango.fish ]; then
+    install -Dm644 completions/calango.fish "${pkgdir}/usr/share/fish/vendor_completions.d/calango.fish"
+  fi
   install -Dm644 README.md "${pkgdir}/usr/share/doc/drivercalango/README.md"
   install -Dm644 LICENSE-MIT "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE-APACHE"
