@@ -67,7 +67,8 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-${{ matrix.target }}
+          # Inclui a imagem do runner: cache de outra versão do Ubuntu quebra o build.
+          key: release-${{ matrix.target }}-${{ matrix.runner }}
       - name: versão e consistência da tag
         id: version
         run: |
