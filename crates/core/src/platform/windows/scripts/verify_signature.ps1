@@ -65,7 +65,7 @@ $script:Data.signature = Invoke-Section 'Get-AuthenticodeSignature' {
                         $verified = $false
                         break
                     }
-                    if ($targetLeaf -and ($norm -eq $targetLeaf -or $norm.EndsWith('\' + $targetLeaf))) {
+                    if ($targetLeaf -and ($norm -eq $targetLeaf)) {
                         $infCovered = $true
                     }
                 }
@@ -78,19 +78,24 @@ $script:Data.signature = Invoke-Section 'Get-AuthenticodeSignature' {
     }
     $cert = $sig.SignerCertificate
     $rootSubject = $null
+    $chainError = $null
     if ($cert) {
         try {
             $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
             $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
             if ($chain.Build($cert) -and $chain.ChainElements.Count -gt 0) {
                 $rootSubject = ConvertTo-Text $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Subject
+            } else {
+                $chainError = 'cadeia X.509 nao validada pelo sistema'
             }
-        } catch { }
+        } catch {
+            $chainError = ConvertTo-Text $_.Exception.Message
+        }
     }
     [ordered]@{
         path        = $path
         status      = $sig.Status.ToString()
-        message     = ConvertTo-Text $sig.StatusMessage
+        message     = $(if ($chainError) { $chainError } else { ConvertTo-Text $sig.StatusMessage })
         signer      = $(if ($cert) { ConvertTo-Text $cert.Subject } else { $null })
         thumbprint  = $(if ($cert) { ConvertTo-Text $cert.Thumbprint } else { $null })
         issuer      = $(if ($cert) { ConvertTo-Text $cert.Issuer } else { $null })

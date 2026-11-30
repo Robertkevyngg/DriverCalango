@@ -59,8 +59,39 @@ static RULES: LazyLock<Rules> = LazyLock::new(|| {
         .expect("driver_packages.json embutido é válido (coberto por teste)")
 });
 
+/// Converte a arquitetura do kernel/Rust (`x86_64`, `aarch64`, …) para o nome Debian
+/// (`amd64`, `arm64`, …) usado em `${binary:Package}`.
+pub(super) fn deb_arch(arch: &str) -> Option<&'static str> {
+    match arch {
+        "x86_64" | "amd64" => Some("amd64"),
+        "aarch64" | "arm64" => Some("arm64"),
+        "x86" | "i686" | "i386" => Some("i386"),
+        "arm" | "armv7l" | "armhf" => Some("armhf"),
+        "riscv64" => Some("riscv64"),
+        "ppc64le" | "powerpc64le" => Some("ppc64el"),
+        "s390x" => Some("s390x"),
+        _ => None,
+    }
+}
+
+/// Remove `:<arch_nativa>` emitido por `dpkg-query` (`${binary:Package}`) em pacotes
+/// `Multi-Arch: same`, mantendo arquiteturas estrangeiras (ex.: `libgl1:i386`).
+pub(super) fn normalize_apt_name<'a>(name: &'a str, native_deb_arch: Option<&str>) -> &'a str {
+    if let (Some(native), Some((base, arch))) = (native_deb_arch, name.split_once(':'))
+        && arch == native
+    {
+        return base;
+    }
+    name
+}
+
 /// Categoria do pacote segundo as regras; `None` = não interessa.
 pub(super) fn classify(manager: PackageManagerKind, name: &str) -> Option<PackageCategory> {
+    let base = if manager == PackageManagerKind::Apt {
+        name.split_once(':').map_or(name, |(b, _)| b)
+    } else {
+        name
+    };
     let rules = match manager {
         PackageManagerKind::Apt => &RULES.apt,
         PackageManagerKind::Dnf => &RULES.dnf,
@@ -70,9 +101,9 @@ pub(super) fn classify(manager: PackageManagerKind, name: &str) -> Option<Packag
     rules
         .iter()
         .find(|rule| match rule.matcher {
-            Matcher::Exact => name == rule.value,
-            Matcher::Prefix => name.starts_with(&rule.value),
-            Matcher::Suffix => name.ends_with(&rule.value),
+            Matcher::Exact => base == rule.value,
+            Matcher::Prefix => base.starts_with(&rule.value),
+            Matcher::Suffix => base.ends_with(&rule.value),
         })
         .map(|rule| rule.category)
 }
@@ -104,7 +135,14 @@ pub(super) fn list_spec(manager: PackageManagerKind) -> CommandSpec {
 }
 
 /// Pacotes instalados (`nome versão arquitetura`), sem os removidos com config restante.
-fn parse_rows(manager: PackageManagerKind, text: &str) -> Vec<(String, String, Option<String>)> {
+fn parse_rows(
+    manager: PackageManagerKind,
+    text: &str,
+    native_arch: Option<&str>,
+) -> Vec<(String, String, Option<String>)> {
+    let native_deb = (manager == PackageManagerKind::Apt)
+        .then(|| native_arch.and_then(deb_arch))
+        .flatten();
     text.lines()
         .filter_map(|line| {
             let (name, version, arch) = match manager {
@@ -117,6 +155,11 @@ fn parse_rows(manager: PackageManagerKind, text: &str) -> Vec<(String, String, O
                     if fields.next()?.split_whitespace().last() != Some("installed") {
                         return None;
                     }
+                    let name = if manager == PackageManagerKind::Apt {
+                        normalize_apt_name(name, native_deb)
+                    } else {
+                        name
+                    };
                     (name, version, arch)
                 }
                 PackageManagerKind::Pacman => {
@@ -136,8 +179,12 @@ fn parse_rows(manager: PackageManagerKind, text: &str) -> Vec<(String, String, O
 }
 
 /// Todos os pacotes instalados; `category` preenchida só para os que casam com as regras.
-pub(super) fn parse_all(manager: PackageManagerKind, text: &str) -> Vec<PackageRef> {
-    parse_rows(manager, text)
+pub(super) fn parse_all(
+    manager: PackageManagerKind,
+    text: &str,
+    native_arch: Option<&str>,
+) -> Vec<PackageRef> {
+    parse_rows(manager, text, native_arch)
         .into_iter()
         .map(|(name, version, arch)| PackageRef {
             manager,
@@ -151,16 +198,24 @@ pub(super) fn parse_all(manager: PackageManagerKind, text: &str) -> Vec<PackageR
 
 /// Pacotes instalados que casam com as regras.
 #[cfg(test)]
-pub(super) fn parse_installed(manager: PackageManagerKind, text: &str) -> Vec<PackageRef> {
-    parse_all(manager, text)
+pub(super) fn parse_installed(
+    manager: PackageManagerKind,
+    text: &str,
+    native_arch: Option<&str>,
+) -> Vec<PackageRef> {
+    parse_all(manager, text, native_arch)
         .into_iter()
         .filter(|p| p.category.is_some())
         .collect()
 }
 
 /// Versões lidas pelo worker no momento do backup (mesmo formato da listagem).
-pub(super) fn parse_snapshot(manager: PackageManagerKind, text: &str) -> Vec<PackageSpec> {
-    parse_rows(manager, text)
+pub(super) fn parse_snapshot(
+    manager: PackageManagerKind,
+    text: &str,
+    native_arch: Option<&str>,
+) -> Vec<PackageSpec> {
+    parse_rows(manager, text, native_arch)
         .into_iter()
         .filter_map(|(name, version, _)| {
             Some(PackageSpec {
@@ -182,7 +237,7 @@ pub(super) fn check_spec(
             Tool::AptGet,
             "Simular a atualização dos pacotes de driver/firmware (apt-get -s, sem root)",
         )
-        .args(["-s", "install", "--only-upgrade"])
+        .args(["-s", "install", "--only-upgrade", "--"])
         .args(packages.iter().copied())
         .timeout(Duration::from_secs(120)),
         PackageManagerKind::Dnf => CommandSpec::read_only(
@@ -190,7 +245,7 @@ pub(super) fn check_spec(
             Tool::Dnf,
             "Verificar atualizações (dnf check-update)",
         )
-        .args(["check-update", "-q"])
+        .args(["check-update", "-q", "--"])
         .args(packages.iter().copied())
         .exit_code(100, ExitMeaning::Success)
         .exit_code(0, ExitMeaning::NothingToDo)
@@ -500,6 +555,98 @@ pub(super) struct DistroPackagesSource {
     pub runner: Arc<dyn CommandRunner>,
 }
 
+impl DistroPackagesSource {
+    /// Visibilidade somente leitura para distros imutáveis (`rpm-ostree` / `transactional-update`).
+    async fn check_immutable(&self, report: &ScanReport, ctx: &OpContext) -> Result<SourceOutcome> {
+        let mut warnings = Vec::new();
+        if report.capabilities.has(Tool::RpmOstree) {
+            let spec = CommandSpec::read_only(
+                "pkg.rpm-ostree-check",
+                Tool::RpmOstree,
+                "Verificar atualizações da imagem do sistema (rpm-ostree upgrade --check)",
+            )
+            .args(["upgrade", "--check"])
+            .exit_code(77, ExitMeaning::NothingToDo)
+            .c_locale()
+            .timeout(Duration::from_secs(180));
+            let output = self.runner.run(&spec, ctx).await?;
+            if output.meaning == ExitMeaning::NothingToDo {
+                return Ok(SourceOutcome::default());
+            }
+            if !output.succeeded() {
+                return Err(ExecError::failed(&spec, &output).into());
+            }
+            if let Some(summary) = parse_rpm_ostree_check(&output.stdout_text()) {
+                warnings.push(warning("rpm-ostree", summary));
+            }
+            return Ok(SourceOutcome {
+                candidates: Vec::new(),
+                warnings,
+            });
+        }
+        if report.capabilities.has(Tool::TransactionalUpdate)
+            && report.capabilities.has(Tool::Zypper)
+        {
+            let spec = check_all_spec(PackageManagerKind::Zypper, false);
+            let output = self.runner.run(&spec, ctx).await?;
+            if output.succeeded() && output.meaning != ExitMeaning::NothingToDo {
+                let changes = parse_zypper_updates(&output.stdout_text());
+                if !changes.is_empty() {
+                    let driver_count = changes
+                        .iter()
+                        .filter(|c| classify(PackageManagerKind::Zypper, &c.name).is_some())
+                        .count();
+                    warnings.push(warning(
+                        "transactional-update",
+                        format!(
+                            "{} atualização(ões) pendente(s) ({driver_count} de kernel/driver/firmware). \
+                             Em distros imutáveis openSUSE, aplique via `sudo transactional-update up` e reinicie.",
+                            changes.len()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(SourceOutcome {
+            candidates: Vec::new(),
+            warnings,
+        })
+    }
+}
+
+pub(super) fn parse_rpm_ostree_check(text: &str) -> Option<String> {
+    let mut version: Option<&str> = None;
+    let mut diff: Option<&str> = None;
+    let mut in_update = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("AvailableUpdate:") {
+            in_update = true;
+            continue;
+        }
+        if !in_update {
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("Version:") {
+            version = Some(v.trim());
+        } else if let Some(d) = trimmed.strip_prefix("Diff:") {
+            diff = Some(d.trim());
+        }
+    }
+    match (version, diff) {
+        (Some(v), Some(d)) => Some(format!(
+            "Atualização de imagem disponível no rpm-ostree: {v} ({d}). Execute `rpm-ostree upgrade` e reinicie."
+        )),
+        (Some(v), None) => Some(format!(
+            "Atualização de imagem disponível no rpm-ostree: {v}. Execute `rpm-ostree upgrade` e reinicie."
+        )),
+        (None, Some(d)) => Some(format!(
+            "Atualização de imagem disponível no rpm-ostree ({d}). Execute `rpm-ostree upgrade` e reinicie."
+        )),
+        (None, None) => None,
+    }
+}
+
 fn manager_of(report: &ScanReport) -> Option<PackageManagerKind> {
     report.system.distro.as_ref()?.package_manager
 }
@@ -518,6 +665,16 @@ impl UpdateSource for DistroPackagesSource {
 
     fn availability(&self, report: &ScanReport) -> Availability {
         if report.system.distro.as_ref().is_some_and(|d| d.immutable) {
+            if report.capabilities.has(Tool::RpmOstree) {
+                return Availability::Degraded {
+                    reason: "distro imutável (rpm-ostree): visibilidade somente leitura; aplique atualizações com `rpm-ostree upgrade`".into(),
+                };
+            }
+            if report.capabilities.has(Tool::TransactionalUpdate) {
+                return Availability::Degraded {
+                    reason: "distro imutável (transactional-update): visibilidade somente leitura; aplique com `sudo transactional-update up`".into(),
+                };
+            }
             return Availability::Unavailable {
                 reason: "distro Linux imutável: atualizações do sistema base são gerenciadas via rpm-ostree / transactional-update".into(),
             };
@@ -537,6 +694,9 @@ impl UpdateSource for DistroPackagesSource {
     }
 
     async fn find_updates(&self, report: &ScanReport, ctx: &OpContext) -> Result<SourceOutcome> {
+        if report.system.distro.as_ref().is_some_and(|d| d.immutable) {
+            return self.check_immutable(report, ctx).await;
+        }
         let Some(manager) = manager_of(report) else {
             return Ok(SourceOutcome::default());
         };
@@ -660,6 +820,11 @@ impl UpdateSource for SystemPackagesSource {
                 reason: "gerenciador de pacotes não identificado (apt, dnf, zypper ou pacman)"
                     .into(),
             },
+            Some(PackageManagerKind::Pacman) if !report.capabilities.has(Tool::Checkupdates) => {
+                Availability::Degraded {
+                    reason: "sem `checkupdates` (pacman-contrib): usando a base local, que pode estar desatualizada".into(),
+                }
+            }
             Some(_) => Availability::Ready,
         }
     }
@@ -814,6 +979,7 @@ pub(super) async fn simulate(
     )
     .args(["-s", "install"])
     .args(mode)
+    .arg("--")
     .args(packages.iter().map(|p| pinned(PackageManagerKind::Apt, p)))
     .c_locale()
     .timeout(Duration::from_secs(120));
@@ -876,10 +1042,60 @@ mod tests {
 linux-firmware\t20240318.git3b128b60-0ubuntu2.3\tamd64\tinstall ok installed\n\
 nvidia-driver-535\t535.183.01-0ubuntu0.24.04.1\tamd64\tdeinstall ok config-files\n\
 nvidia-driver-550\t550.120-0ubuntu0.24.04.1\tamd64\tinstall ok installed\n";
-        let pkgs = parse_installed(PackageManagerKind::Apt, text);
+        let pkgs = parse_installed(PackageManagerKind::Apt, text, Some("x86_64"));
         let names: Vec<&str> = pkgs.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(names, ["linux-firmware", "nvidia-driver-550"]);
         assert_eq!(pkgs[0].category, Some(PackageCategory::Firmware));
+    }
+
+    #[test]
+    fn normalizes_apt_multiarch_same_and_keeps_foreign_arch() {
+        let text = concat!(
+            "libc6:amd64\t2.39-0ubuntu8\tamd64\tinstall ok installed\n",
+            "libc6:i386\t2.39-0ubuntu8\ti386\tinstall ok installed\n",
+            "nvidia-driver-550:amd64\t550.120-0ubuntu0.24.04.1\tamd64\tinstall ok installed\n",
+            "nvidia-driver-550:i386\t550.120-0ubuntu0.24.04.1\ti386\tinstall ok installed\n",
+        );
+        let all = parse_all(PackageManagerKind::Apt, text, Some("x86_64"));
+        let names: Vec<&str> = all.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "libc6",
+                "libc6:i386",
+                "nvidia-driver-550",
+                "nvidia-driver-550:i386"
+            ]
+        );
+        assert_eq!(all[2].category, Some(PackageCategory::GpuDriver));
+        assert_eq!(all[3].category, Some(PackageCategory::GpuDriver));
+
+        let snap = parse_snapshot(PackageManagerKind::Apt, text, Some("x86_64"));
+        let snap_names: Vec<&str> = snap.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            snap_names,
+            [
+                "libc6",
+                "libc6:i386",
+                "nvidia-driver-550",
+                "nvidia-driver-550:i386"
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_rpm_ostree_upgrade_check_summary() {
+        let out = concat!(
+            "State: idle\n",
+            "AvailableUpdate:\n",
+            "  Version: 41.20261128.0 (2026-11-28T01:00:00Z)\n",
+            "  Commit: deadbeef\n",
+            "  Diff: 12 upgraded, 1 added\n",
+        );
+        let summary = parse_rpm_ostree_check(out).expect("deveria detectar update");
+        assert!(summary.contains("41.20261128.0"));
+        assert!(summary.contains("12 upgraded, 1 added"));
+        assert!(parse_rpm_ostree_check("No updates available.\n").is_none());
     }
 
     #[test]
@@ -887,6 +1103,7 @@ nvidia-driver-550\t550.120-0ubuntu0.24.04.1\tamd64\tinstall ok installed\n";
         let pkgs = parse_installed(
             PackageManagerKind::Dnf,
             "kernel-core\t0:6.11.5-300.fc41\tx86_64\tinstalled\n",
+            Some("x86_64"),
         );
         assert_eq!(pkgs[0].version, "6.11.5-300.fc41");
     }

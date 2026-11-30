@@ -10,7 +10,7 @@ use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::model::{Device, DeviceClass, DeviceId, DeviceStatus, Platform, ScanReport};
+use crate::model::{Bus, Device, DeviceClass, DeviceId, DeviceStatus, Platform, ScanReport};
 
 /// Diferenças encontradas entre dois scans.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -27,6 +27,10 @@ pub struct ScanDiff {
     pub status_changes: Vec<StatusChange>,
     pub firmware_changes: Vec<FirmwareChange>,
     pub package_changes: Vec<PackageChange>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broken_dkms_added: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broken_dkms_resolved: Vec<String>,
 }
 
 impl ScanDiff {
@@ -39,6 +43,8 @@ impl ScanDiff {
             + self.status_changes.len()
             + self.firmware_changes.len()
             + self.package_changes.len()
+            + self.broken_dkms_added.len()
+            + self.broken_dkms_resolved.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -46,11 +52,17 @@ impl ScanDiff {
     }
 }
 
+fn default_bus() -> Bus {
+    Bus::Other("unknown".into())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceSummary {
     pub id: DeviceId,
     pub name: String,
     pub class: DeviceClass,
+    #[serde(default = "default_bus")]
+    pub bus: Bus,
     pub driver: Option<String>,
     pub version: Option<String>,
 }
@@ -61,6 +73,7 @@ impl DeviceSummary {
             id: device.id.clone(),
             name: device.name.clone(),
             class: device.class.clone(),
+            bus: device.bus.clone(),
             driver: device.driver.as_ref().map(|d| d.name.clone()),
             version: device.driver.as_ref().and_then(|d| d.version.clone()),
         }
@@ -75,6 +88,10 @@ pub struct DriverChange {
     pub after_driver: Option<String>,
     pub before_version: Option<String>,
     pub after_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_inf: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_inf: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -165,6 +182,8 @@ pub fn diff_scans(before: &ScanReport, after: &ScanReport) -> ScanDiff {
                         after_driver: after_name.map(str::to_owned),
                         before_version: before_ver.map(str::to_owned),
                         after_version: after_ver.map(str::to_owned),
+                        before_inf: before_inf.map(str::to_owned),
+                        after_inf: after_inf.map(str::to_owned),
                     });
                 }
             }
@@ -248,6 +267,27 @@ pub fn diff_scans(before: &ScanReport, after: &ScanReport) -> ScanDiff {
         }
     }
 
+    let before_dkms: BTreeSet<&str> = before
+        .inventory
+        .broken_dkms_modules
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let after_dkms: BTreeSet<&str> = after
+        .inventory
+        .broken_dkms_modules
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let broken_dkms_added: Vec<String> = after_dkms
+        .difference(&before_dkms)
+        .map(|s| (*s).to_owned())
+        .collect();
+    let broken_dkms_resolved: Vec<String> = before_dkms
+        .difference(&after_dkms)
+        .map(|s| (*s).to_owned())
+        .collect();
+
     ScanDiff {
         before_id: before.id,
         after_id: after.id,
@@ -261,6 +301,8 @@ pub fn diff_scans(before: &ScanReport, after: &ScanReport) -> ScanDiff {
         status_changes,
         firmware_changes,
         package_changes,
+        broken_dkms_added,
+        broken_dkms_resolved,
     }
 }
 

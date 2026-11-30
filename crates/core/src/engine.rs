@@ -250,10 +250,13 @@ impl Engine {
         }
 
         let mut found: Vec<(usize, Vec<UpdateCandidate>)> = Vec::new();
+        let mut completed = vec![false; sources.len()];
         while let Some(joined) = tasks.join_next().await {
             let Ok((index, slot, result)) = joined else {
+                tracing::error!("tarefa de consulta de atualizações terminou com pânico");
                 continue;
             };
+            completed[slot] = true;
             match result {
                 Ok(outcome) => {
                     sources[slot].found = outcome.candidates.len();
@@ -261,6 +264,14 @@ impl Engine {
                     found.push((index, outcome.candidates));
                 }
                 Err(err) => sources[slot].error = Some(err.to_string()),
+            }
+        }
+        for (slot, report_item) in sources.iter_mut().enumerate() {
+            if !completed[slot]
+                && !matches!(report_item.availability, Availability::Unavailable { .. })
+                && report_item.error.is_none()
+            {
+                report_item.error = Some("consulta da fonte interrompida inesperadamente".into());
             }
         }
         found.sort_by_key(|(index, _)| *index);
@@ -329,18 +340,8 @@ impl Engine {
                     SourceKind::Fwupd | SourceKind::WindowsUpdate
                 ) || c.risk == RiskLevel::High)
         });
-        if !self.config.allow_firmware_on_battery
-            && flashes_firmware
-            && let Some(power) = report.capabilities.power
-            && !power.on_ac
-        {
-            let pct = power
-                .battery_percent
-                .map_or_else(String::new, |p| format!(" ({p}%)"));
-            return Err(CoreError::Policy(format!(
-                "atualização de firmware (UEFI/BIOS) bloqueada na bateria{pct}; \
-                 conecte o carregador ou use --allow-firmware-on-battery"
-            )));
+        if flashes_firmware {
+            self.check_firmware_power(report, "atualização de firmware (UEFI/BIOS)")?;
         }
         let id = PlanId(Uuid::now_v7());
         let slot = slot_name(Timestamp::now(), id)?;
@@ -564,6 +565,22 @@ impl Engine {
         self.build_plan(report, id, actions.into_iter())
     }
 
+    fn check_firmware_power(&self, report: &ScanReport, op_label: &str) -> Result<()> {
+        if !self.config.allow_firmware_on_battery
+            && let Some(power) = report.capabilities.power
+            && !power.on_ac
+        {
+            let pct = power
+                .battery_percent
+                .map_or_else(String::new, |p| format!(" ({p}%)"));
+            return Err(CoreError::Policy(format!(
+                "{op_label} bloqueada na bateria{pct}; \
+                 conecte o carregador ou use --allow-firmware-on-battery"
+            )));
+        }
+        Ok(())
+    }
+
     /// Rollback para um backup **verificado**. Antes de restaurar, faz backup do estado atual
     /// dos mesmos itens (um rollback também é uma instalação — e pode ser desfeito).
     pub fn plan_rollback(
@@ -576,6 +593,15 @@ impl Engine {
             return Err(CoreError::Policy(
                 "nada a restaurar: os itens já estão como no backup".into(),
             ));
+        }
+        let downgrades_firmware = restore.iter().any(|a| {
+            matches!(
+                a,
+                PrivilegedAction::Linux(LinuxAction::FwupdDowngrade { .. })
+            )
+        });
+        if downgrades_firmware {
+            self.check_firmware_power(report, "restauração/downgrade de firmware (UEFI/BIOS)")?;
         }
         let mut targets: Vec<UpdateTarget> = Vec::new();
         for entry in &manifest.get().entries {
@@ -592,6 +618,145 @@ impl Engine {
             .chain(backup)
             .map(|a| (a, None))
             .chain(restore.into_iter().map(|a| (a, None)));
+        self.build_plan(report, id, actions)
+    }
+
+    /// Linux: monta um plano elevado para reinstalar pacotes da distro, Snaps e Flatpaks de
+    /// sistema registrados num Kit de Formatação **verificado** (`manifest.json`) que ainda
+    /// não estejam instalados nesta máquina (com backup obrigatório do estado atual antes).
+    pub fn plan_restore_kit_linux(
+        &self,
+        report: &ScanReport,
+        kit: &crate::backup::VerifiedKit,
+    ) -> Result<ExecutionPlan> {
+        use std::collections::BTreeSet;
+
+        use crate::backup::BackupContent;
+        use crate::plan::PackageSpec;
+        use crate::validate::{FlatpakRef, PackageName, SnapName};
+
+        if self.backend.platform() != Platform::Linux {
+            return Err(CoreError::Unsupported(
+                "restauração de pacotes/apps de kit Linux só se aplica ao Linux".into(),
+            ));
+        }
+        if kit.manifest.system.platform != Platform::Linux {
+            return Err(CoreError::Policy(format!(
+                "este kit foi exportado no {} e não pode ser restaurado automaticamente no Linux",
+                kit.manifest.system.platform
+            )));
+        }
+        let current_manager = report
+            .system
+            .distro
+            .as_ref()
+            .filter(|d| !d.immutable)
+            .and_then(|d| d.package_manager);
+
+        let installed_pkgs: BTreeSet<&str> = report
+            .inventory
+            .driver_packages
+            .iter()
+            .chain(&report.inventory.system_packages)
+            .map(|p| p.name.as_str())
+            .collect();
+        let installed_apps: BTreeSet<&str> = report
+            .inventory
+            .applications
+            .iter()
+            .map(|a| a.id.as_str())
+            .collect();
+
+        let mut missing_pkgs: Vec<PackageSpec> = Vec::new();
+        let mut seen_pkgs: BTreeSet<PackageName> = BTreeSet::new();
+        let mut missing_snaps: Vec<SnapName> = Vec::new();
+        let mut seen_snaps: BTreeSet<SnapName> = BTreeSet::new();
+        let mut missing_flatpaks: Vec<FlatpakRef> = Vec::new();
+        let mut seen_flatpaks: BTreeSet<FlatpakRef> = BTreeSet::new();
+        let mut targets: Vec<UpdateTarget> = Vec::new();
+
+        for entry in &kit.manifest.entries {
+            match &entry.content {
+                BackupContent::PackageVersions { manager, packages } => {
+                    if current_manager != Some(*manager) {
+                        continue;
+                    }
+                    for spec in packages {
+                        if !installed_pkgs.contains(spec.name.as_str())
+                            && seen_pkgs.insert(spec.name.clone())
+                        {
+                            // Em PC recém-formatado, a versão antiga pode não existir mais no
+                            // repositório: instala o pacote pelo nome pelos canais assinados.
+                            missing_pkgs.push(PackageSpec {
+                                name: spec.name.clone(),
+                                version: None,
+                            });
+                            targets.push(UpdateTarget::Package {
+                                name: spec.name.to_string(),
+                            });
+                        }
+                    }
+                }
+                BackupContent::SnapRevision { snap, .. }
+                    if report.capabilities.has(Tool::Snap)
+                        && !installed_apps.contains(format!("snap:{snap}").as_str())
+                        && seen_snaps.insert(snap.clone()) =>
+                {
+                    missing_snaps.push(snap.clone());
+                    targets.push(UpdateTarget::App {
+                        id: format!("snap:{snap}"),
+                    });
+                }
+                BackupContent::FlatpakCommit { flatpak_ref, .. }
+                    if report.capabilities.has(Tool::Flatpak)
+                        && !installed_apps
+                            .contains(format!("flatpak:system:{flatpak_ref}").as_str())
+                        && seen_flatpaks.insert(flatpak_ref.clone()) =>
+                {
+                    missing_flatpaks.push(flatpak_ref.clone());
+                    targets.push(UpdateTarget::App {
+                        id: format!("flatpak:system:{flatpak_ref}"),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        let mut install_actions: Vec<PrivilegedAction> = Vec::new();
+        if let Some(manager) = current_manager
+            && !missing_pkgs.is_empty()
+        {
+            install_actions.push(PrivilegedAction::Linux(LinuxAction::InstallPackages {
+                manager,
+                packages: missing_pkgs,
+            }));
+        }
+        if !missing_snaps.is_empty() {
+            install_actions.push(PrivilegedAction::Linux(LinuxAction::SnapInstall {
+                snaps: missing_snaps,
+            }));
+        }
+        for flatpak_ref in missing_flatpaks {
+            install_actions.push(PrivilegedAction::Linux(LinuxAction::FlatpakInstall {
+                flatpak_ref,
+            }));
+        }
+        if install_actions.is_empty() {
+            return Err(CoreError::Policy(
+                "todos os pacotes, snaps e Flatpaks compatíveis deste kit já estão instalados nesta máquina"
+                    .into(),
+            ));
+        }
+
+        let id = PlanId(Uuid::now_v7());
+        let slot = slot_name(Timestamp::now(), id)?;
+        let backup = self.backend.plan_backup(report, &targets, &slot)?;
+        let actions = self
+            .retention_action()
+            .into_iter()
+            .chain(backup)
+            .map(|a| (a, None))
+            .chain(install_actions.into_iter().map(|a| (a, None)));
         self.build_plan(report, id, actions)
     }
 
@@ -816,6 +981,13 @@ impl Engine {
         ctx: &OpContext,
     ) -> Result<ExecutionReport> {
         let started_at = Timestamp::now();
+        self.audit(
+            AuditRecord::now(AuditEvent::PlanCreated {
+                actions: plan.actions.len(),
+                dry_run: false,
+            })
+            .for_plan(plan.id),
+        );
         let snapshot = self.backend.user_snapshot(plan, ctx).await?;
         if let Some(dir) = snapshot_dir {
             let dir = dir.join("app-snapshots");
@@ -825,18 +997,12 @@ impl Engine {
                 "created_at": started_at,
                 "installed": snapshot,
             });
-            let written = std::fs::create_dir_all(&dir).and_then(|()| {
-                std::fs::write(
-                    dir.join(format!("{}.json", plan.id)),
-                    serde_json::to_vec_pretty(&record).unwrap_or_default(),
-                )
-            });
-            if let Err(err) = written {
-                return Err(CoreError::Io {
-                    path: dir,
-                    source: err,
-                });
-            }
+            crate::fsutil::ensure_user_dir_nolink(&dir)?;
+            let payload = serde_json::to_vec_pretty(&record).map_err(|source| CoreError::Json {
+                context: "snapshot de aplicativos".into(),
+                source,
+            })?;
+            crate::fsutil::write_atomic(&dir.join(format!("{}.json", plan.id)), &payload)?;
         }
 
         let mut results = Vec::new();
@@ -1213,5 +1379,147 @@ mod tests {
             .collect();
         assert_eq!(delete_positions.len(), 2, "duplicados removidos");
         assert!(delete_positions.iter().all(|&pos| pos > commit_pos));
+    }
+
+    #[tokio::test]
+    async fn linux_restore_kit_plans_missing_packages_snaps_and_flatpaks_with_backup() {
+        use crate::backup::{
+            BackupContent, BackupEntry, BackupId, BackupManifest, RestorePointStatus, VerifiedKit,
+        };
+        use crate::plan::PackageSpec;
+        use crate::validate::{
+            BackupSlotName, FlatpakCommit, FlatpakRef, PackageName, SnapName, SnapRevision,
+        };
+
+        let engine = Engine::new(
+            Arc::new(laptop_backend(
+                Arc::new(DryRunRunner::new(Arc::new(laptop_runner()))),
+                FixedToolLocator::all(),
+            )),
+            EngineConfig::default(),
+        );
+        let ctx = OpContext::detached();
+        let report = engine.scan(&ScanOptions::default(), &ctx).await.unwrap();
+
+        let kit = VerifiedKit {
+            root: std::path::PathBuf::from("/tmp/fake-kit"),
+            manifest: BackupManifest {
+                schema_version: SCHEMA_VERSION,
+                id: BackupId(BackupSlotName::from_str("20261127T120000Z-01").unwrap()),
+                plan_id: PlanId(Uuid::nil()),
+                created_at: Timestamp::UNIX_EPOCH,
+                system: report.system.clone(),
+                restore_point: RestorePointStatus::NotApplicable,
+                entries: vec![
+                    BackupEntry {
+                        target: UpdateTarget::Package {
+                            name: "nvidia-driver-560".into(),
+                        },
+                        content: BackupContent::PackageVersions {
+                            manager: PackageManagerKind::Apt,
+                            packages: vec![PackageSpec {
+                                name: PackageName::from_str("nvidia-driver-560").unwrap(),
+                                version: None,
+                            }],
+                        },
+                        files: Vec::new(),
+                    },
+                    BackupEntry {
+                        target: UpdateTarget::App {
+                            id: "snap:vlc".into(),
+                        },
+                        content: BackupContent::SnapRevision {
+                            snap: SnapName::from_str("vlc").unwrap(),
+                            revision: SnapRevision::from_str("3777").unwrap(),
+                            version: Some("3.0.20".into()),
+                        },
+                        files: Vec::new(),
+                    },
+                    BackupEntry {
+                        target: UpdateTarget::App {
+                            id: "flatpak:system:app/org.videolan.VLC/x86_64/stable".into(),
+                        },
+                        content: BackupContent::FlatpakCommit {
+                            flatpak_ref: FlatpakRef::from_str("app/org.videolan.VLC/x86_64/stable")
+                                .unwrap(),
+                            commit: FlatpakCommit::from_str(&"a".repeat(64)).unwrap(),
+                        },
+                        files: Vec::new(),
+                    },
+                ],
+            },
+            drivers_dir: None,
+            verified_files: 0,
+            total_bytes: 0,
+            exported_drivers: 0,
+        };
+        let plan = engine.plan_restore_kit_linux(&report, &kit).unwrap();
+        assert!(plan.actions.iter().any(|a| matches!(
+            a.action,
+            PrivilegedAction::Common(CommonAction::CommitBackup { .. })
+        )));
+        assert!(plan.actions.iter().any(|a| matches!(
+            a.action,
+            PrivilegedAction::Linux(LinuxAction::InstallPackages { .. })
+        )));
+        assert!(plan.actions.iter().any(|a| matches!(
+            a.action,
+            PrivilegedAction::Linux(LinuxAction::SnapInstall { .. })
+        )));
+        assert!(plan.actions.iter().any(|a| matches!(
+            a.action,
+            PrivilegedAction::Linux(LinuxAction::FlatpakInstall { .. })
+        )));
+    }
+
+    #[tokio::test]
+    async fn firmware_rollback_is_blocked_on_battery_unless_allowed() {
+        use crate::backup::{
+            BackupContent, BackupEntry, BackupId, BackupManifest, RestorePointStatus,
+        };
+        use crate::validate::{BackupSlotName, FirmwareVersion, FwupdDeviceId};
+
+        let engine = Engine::new(
+            Arc::new(laptop_backend(
+                Arc::new(DryRunRunner::new(Arc::new(laptop_runner()))),
+                FixedToolLocator::all(),
+            )),
+            EngineConfig::default(),
+        );
+        let ctx = OpContext::detached();
+        let mut report = engine.scan(&ScanOptions::default(), &ctx).await.unwrap();
+        report.capabilities.power = Some(crate::model::PowerStatus {
+            on_ac: false,
+            battery_percent: Some(30),
+        });
+        let fw = report
+            .inventory
+            .firmware
+            .first()
+            .expect("firmware no fixture");
+        let manifest = BackupManifest {
+            schema_version: SCHEMA_VERSION,
+            id: BackupId(BackupSlotName::from_str("20261127T120000Z-01").unwrap()),
+            plan_id: PlanId(Uuid::nil()),
+            created_at: Timestamp::UNIX_EPOCH,
+            system: report.system.clone(),
+            restore_point: RestorePointStatus::NotApplicable,
+            entries: vec![BackupEntry {
+                target: UpdateTarget::Firmware {
+                    device_id: fw.id.clone(),
+                },
+                content: BackupContent::FirmwareVersion {
+                    device_id: FwupdDeviceId::from_str(&fw.id).unwrap(),
+                    version: FirmwareVersion::from_str("RQR12.01_B0001").unwrap(),
+                },
+                files: Vec::new(),
+            }],
+        };
+        let verified = Verified::new(
+            manifest,
+            crate::integrity::Evidence::BackupHashes { files: 0 },
+        );
+        let err = engine.plan_rollback(&report, &verified).unwrap_err();
+        assert!(err.to_string().contains("bateria"), "{err}");
     }
 }

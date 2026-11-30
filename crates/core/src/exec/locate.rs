@@ -32,11 +32,16 @@ impl SystemToolLocator {
     pub const UNIX_DIRS: [&'static str; 4] = ["/usr/sbin", "/usr/bin", "/sbin", "/bin"];
 
     pub fn new() -> Self {
-        let windows_root = std::env::var_os("SystemRoot")
-            .or_else(|| std::env::var_os("windir"))
-            .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-        let program_data = std::env::var_os("ProgramData")
-            .map_or_else(|| PathBuf::from(r"C:\ProgramData"), PathBuf::from);
+        let windows_root = PathBuf::from(crate::paths::SystemPaths::trusted_windows_dir(
+            std::env::var("SystemRoot")
+                .ok()
+                .or_else(|| std::env::var("windir").ok()),
+            r"C:\Windows",
+        ));
+        let program_data = PathBuf::from(crate::paths::SystemPaths::trusted_windows_dir(
+            std::env::var("ProgramData").ok(),
+            r"C:\ProgramData",
+        ));
         Self {
             windows_root,
             program_data,

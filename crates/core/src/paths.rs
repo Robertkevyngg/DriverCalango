@@ -77,11 +77,35 @@ impl SystemPaths {
         }
     }
 
+    /// Valida um caminho raiz do Windows (`%ProgramData%`, `%SystemRoot%`), recusando
+    /// UNC (`\\host\...`), caminhos relativos ou `..` (defesa contra HKCU\Environment adulterado).
+    pub fn trusted_windows_dir(env_value: Option<String>, fallback: &str) -> String {
+        let Some(raw) = env_value else {
+            return fallback.to_owned();
+        };
+        let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+        let bytes = trimmed.as_bytes();
+        let valid_drive = bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/');
+        if !valid_drive
+            || trimmed.starts_with(r"\\")
+            || trimmed.contains('\0')
+            || trimmed
+                .split(['\\', '/'])
+                .any(|seg| seg == ".." || seg == ".")
+        {
+            return fallback.to_owned();
+        }
+        trimmed.replace('/', "\\")
+    }
+
     /// Pastas da plataforma deste binário (`%ProgramData%` lido do ambiente no Windows).
     pub fn native() -> Self {
         if Platform::current() == Some(Platform::Windows) {
             let program_data =
-                std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+                Self::trusted_windows_dir(std::env::var("ProgramData").ok(), r"C:\ProgramData");
             Self::windows(&program_data)
         } else {
             Self::linux()

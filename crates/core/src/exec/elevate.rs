@@ -66,10 +66,16 @@ pub fn native_elevator(
                     }
                 }
             };
+            let (exe, prefix_args) = if already_elevated {
+                (options.exe, Vec::new())
+            } else {
+                resolve_unix_worker_exe(options.exe)?
+            };
             Ok(Arc::new(UnixElevator {
                 method,
                 launcher,
-                exe: options.exe,
+                exe,
+                prefix_args,
             }))
         }
         None => Err(CoreError::Unsupported(std::env::consts::OS.into())),
@@ -96,12 +102,40 @@ fn worker_exit_error(code: Option<i32>) -> CoreError {
     }
 }
 
-/// Linux: `[pkexec|sudo --] <exe> __worker --stdin`, plano pelo stdin, JSON Lines no stdout.
+/// Em execução via AppImage no Linux, `/tmp/.mount_*` é um FUSE do usuário inacessível ao root
+/// (`EACCES`). Quando `$APPIMAGE` está definido e corresponde ao binário atual, elevamos o
+/// próprio `.AppImage` com `--appimage-extract-and-run --cli` (extrai como root em `/tmp` 0700).
+fn resolve_unix_worker_exe(exe: PathBuf) -> Result<(PathBuf, Vec<String>)> {
+    let under_fuse_mount = exe.to_string_lossy().starts_with("/tmp/.mount_");
+    let appdir_matches = std::env::var_os("APPDIR")
+        .filter(|v| !v.is_empty())
+        .is_some_and(|dir| exe.starts_with(Path::new(&dir)));
+    if under_fuse_mount || appdir_matches {
+        if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+            let appimage_path = PathBuf::from(appimage);
+            if appimage_path.is_absolute() && appimage_path.is_file() {
+                return Ok((
+                    appimage_path,
+                    vec!["--appimage-extract-and-run".into(), "--cli".into()],
+                ));
+            }
+        }
+        return Err(CoreError::Policy(
+            "executando de uma montagem FUSE de AppImage inacessível ao root; \
+             reabra pelo arquivo `.AppImage` diretamente (com `$APPIMAGE` definido) ou instale o pacote `.deb`/`.rpm`/`.tar.gz`"
+                .into(),
+        ));
+    }
+    Ok((exe, Vec::new()))
+}
+
+/// Linux: `[pkexec|sudo --] <exe> [prefix_args…] __worker --stdin`, plano pelo stdin, JSON Lines no stdout.
 #[derive(Debug)]
 pub struct UnixElevator {
     method: ElevationMethod,
     launcher: Option<PathBuf>,
     exe: PathBuf,
+    prefix_args: Vec<String>,
 }
 
 #[async_trait]
@@ -134,16 +168,23 @@ impl Elevator for UnixElevator {
             }
         };
         command
+            .args(&self.prefix_args)
             .args(WorkerInput::Stdin.to_args())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::inherit());
+            .stderr(std::process::Stdio::inherit())
+            .kill_on_drop(true);
         let mut child = command.spawn().map_err(fsutil::io_error(&self.exe))?;
         if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(&json)
-                .await
-                .map_err(fsutil::io_error(Path::new("<stdin do worker>")))?;
+            // Se o pkexec/sudo encerrar antes de ler o stdin (ex.: agente polkit ausente,
+            // senha negada ou plano > 64 KiB), `BrokenPipe` é esperado: precisamos chamar
+            // `child.wait()` para mapear o código 126/127/1 em `ElevationDenied`.
+            if let Err(err) = stdin.write_all(&json).await
+                && err.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                let _ = child.wait().await;
+                return Err(fsutil::io_error(Path::new("<stdin do worker>"))(err));
+            }
             // Fechar o stdin marca o fim do plano.
         }
         let mut report = None;
@@ -262,14 +303,14 @@ impl Elevator for WindowsElevator {
     }
 
     async fn run_worker(&self, plan: &ExecutionPlan, ctx: &OpContext) -> Result<ExecutionReport> {
-        std::fs::create_dir_all(&self.plan_dir).map_err(fsutil::io_error(&self.plan_dir))?;
+        fsutil::ensure_user_dir_nolink(&self.plan_dir)?;
         let plan_file = self.plan_dir.join(format!("plan-{}.json", plan.id));
         let json = serde_json::to_vec(plan).map_err(|source| CoreError::Json {
             context: "plano".into(),
             source,
         })?;
         let plan_sha256 = Sha256Digest::of(&json);
-        std::fs::write(&plan_file, &json).map_err(fsutil::io_error(&plan_file))?;
+        fsutil::write_nofollow(&plan_file, &json)?;
         let input = WorkerInput::PlanFile {
             path: plan_file.clone(),
             run_id: plan.id.0,
@@ -379,6 +420,7 @@ mod tests {
             method: ElevationMethod::AlreadyElevated,
             launcher: None,
             exe: script.clone(),
+            prefix_args: Vec::new(),
         };
         let progress = Arc::new(crate::testing::RecordingProgress::default());
         let ctx = OpContext::new(Default::default(), progress.clone());
@@ -393,9 +435,26 @@ mod tests {
             method: ElevationMethod::AlreadyElevated,
             launcher: None,
             exe: script_fail,
+            prefix_args: Vec::new(),
         };
         let err = elevator_fail.run_worker(&plan, &ctx).await.unwrap_err();
         assert!(err.to_string().contains("privilégios"), "{err}");
+
+        // Launcher (pkexec) saindo com 126 imediatamente antes de ler o stdin -> ElevationDenied (não BrokenPipe).
+        let fake_pkexec = tmp.path().join("fake_pkexec.sh");
+        std::fs::write(&fake_pkexec, "#!/bin/sh\nexit 126\n").unwrap();
+        std::fs::set_permissions(&fake_pkexec, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let denied = UnixElevator {
+            method: ElevationMethod::Pkexec,
+            launcher: Some(fake_pkexec),
+            exe: script,
+            prefix_args: Vec::new(),
+        };
+        let err_denied = denied.run_worker(&plan, &ctx).await.unwrap_err();
+        assert!(
+            matches!(err_denied, CoreError::ElevationDenied),
+            "esperado ElevationDenied, veio {err_denied:?}"
+        );
     }
 
     #[tokio::test]

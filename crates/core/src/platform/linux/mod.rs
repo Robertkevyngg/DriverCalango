@@ -243,23 +243,28 @@ impl LinuxBackend {
             }
         };
         let entries = dkms::parse(&text);
+        let Some(current_kernel) = kernel else {
+            let names = entries.into_iter().map(|e| e.module).collect();
+            return (names, Vec::new());
+        };
         let mut installed_now = BTreeSet::new();
         for entry in &entries {
-            if entry.kernel.as_deref() == kernel && entry.state == "installed" {
-                installed_now.insert((entry.module.clone(), entry.version.clone()));
+            if entry.kernel.as_deref() == Some(current_kernel)
+                && (entry.state == "installed" || entry.state.starts_with("installed"))
+            {
+                installed_now.insert(entry.module.clone());
             }
         }
         let mut reported = BTreeSet::new();
         let mut broken = Vec::new();
         for entry in &entries {
-            let key = (entry.module.clone(), entry.version.clone());
-            if installed_now.contains(&key) || !reported.insert(key) {
+            if installed_now.contains(&entry.module) || !reported.insert(entry.module.clone()) {
                 continue;
             }
             broken.push(format!("{}/{}", entry.module, entry.version));
-            let reason = match (&entry.kernel, kernel) {
-                (Some(old_k), Some(cur_k)) if old_k != cur_k => format!(
-                    "o módulo DKMS {}/{} está compilado apenas para o kernel {old_k} e falta no kernel em uso ({cur_k})",
+            let reason = match &entry.kernel {
+                Some(old_k) if old_k != current_kernel => format!(
+                    "o módulo DKMS {}/{} está compilado apenas para o kernel {old_k} e falta no kernel em uso ({current_kernel})",
                     entry.module, entry.version
                 ),
                 _ => format!(
@@ -540,7 +545,7 @@ impl PlatformBackend for LinuxBackend {
             });
             match self.run_text(&packages::list_spec(manager), ctx).await {
                 Ok(text) => {
-                    let (drivers, others) = packages::parse_all(manager, &text)
+                    let (drivers, others) = packages::parse_all(manager, &text, Some(&system.arch))
                         .into_iter()
                         .partition(|p| p.category.is_some());
                     inventory.driver_packages = drivers;
@@ -595,12 +600,15 @@ impl PlatformBackend for LinuxBackend {
             .distro
             .as_ref()
             .and_then(|d| d.package_manager);
-        let mut packages: Vec<PackageName> = report
-            .inventory
-            .driver_packages
-            .iter()
-            .filter_map(|p| PackageName::from_str(&p.name).ok())
-            .collect();
+        let mut seen_packages: BTreeSet<PackageName> = BTreeSet::new();
+        let mut packages: Vec<PackageName> = Vec::new();
+        for p in &report.inventory.driver_packages {
+            if let Ok(name) = PackageName::from_str(&p.name)
+                && seen_packages.insert(name.clone())
+            {
+                packages.push(name);
+            }
+        }
         let mut has_package_target = false;
         let (mut snaps, mut flatpaks) = (Vec::new(), Vec::new());
         for target in targets {
@@ -608,7 +616,7 @@ impl PlatformBackend for LinuxBackend {
                 UpdateTarget::Package { name } => {
                     has_package_target = true;
                     if let Ok(name) = PackageName::from_str(name)
-                        && !packages.contains(&name)
+                        && seen_packages.insert(name.clone())
                     {
                         packages.push(name);
                     }
@@ -626,7 +634,7 @@ impl PlatformBackend for LinuxBackend {
         if manager == Some(PackageManagerKind::Pacman) && has_package_target {
             for pkg in &report.inventory.system_packages {
                 if let Ok(name) = PackageName::from_str(&pkg.name)
-                    && !packages.contains(&name)
+                    && seen_packages.insert(name.clone())
                 {
                     packages.push(name);
                 }
@@ -655,14 +663,21 @@ impl PlatformBackend for LinuxBackend {
         report: &ScanReport,
         manifest: &Verified<BackupManifest>,
     ) -> Result<Vec<PrivilegedAction>> {
-        let current_version = |name: &str| {
-            report
+        // Em distros RPM (Fedora/openSUSE), múltiplos `kernel-core` podem estar instalados
+        // ao mesmo tempo: consideramos o pacote já na versão desejada se QUALQUER instância
+        // instalada bater com a versão registrada no backup.
+        let has_version = |name: &str, wanted: Option<&str>| {
+            let mut installed = report
                 .inventory
                 .driver_packages
                 .iter()
                 .chain(&report.inventory.system_packages)
-                .find(|p| p.name == name)
-                .map(|p| p.version.as_str())
+                .filter(|p| p.name == name)
+                .peekable();
+            match wanted {
+                Some(w) => installed.any(|p| p.version == w),
+                None => installed.peek().is_none(),
+            }
         };
         let current_app = |id: &str| {
             report
@@ -682,7 +697,7 @@ impl PlatformBackend for LinuxBackend {
                 } => {
                     for spec in backed {
                         let wanted = spec.version.as_ref().map(|v| v.as_str());
-                        if current_version(spec.name.as_str()) != wanted {
+                        if !has_version(spec.name.as_str(), wanted) {
                             packages.entry(*manager).or_default().push(spec.clone());
                         }
                     }
@@ -754,14 +769,15 @@ impl PlatformBackend for LinuxBackend {
         }
     }
 
-    /// `/var/lib/drivercalango` e `backups/` legíveis pelo usuário (lista de backups sem
-    /// root); `runs/` e o log de auditoria só para o root.
+    /// `/var/lib/drivercalango`, `backups/` e `/var/log/drivercalango` legíveis pelo usuário
+    /// (`0755`, root escreve / usuário lê — permite `calango history` e a aba Histórico sem root);
+    /// `runs/` permanece restrito ao root (`0700`).
     fn bootstrap(&self) -> Result<Vec<Step>> {
         Ok(vec![
             create_dir_step(&self.paths.root, false)?,
             create_dir_step(&self.paths.backups, false)?,
             create_dir_step(&self.paths.runs, true)?,
-            create_dir_step(&self.paths.audit, true)?,
+            create_dir_step(&self.paths.audit, false)?,
         ])
     }
 
@@ -812,7 +828,10 @@ impl PlatformBackend for LinuxBackend {
                     )
                 }),
                 _ => false,
-            } || system::detect_reboot_required(&*self.fs, None) == Some(true);
+            } || system::detect_reboot_required(
+                &*self.fs,
+                system::read_kernel(&*self.fs).as_deref(),
+            ) == Some(true);
             return Ok(ActionNote {
                 reboot_required: needs_reboot,
                 warning: None,
@@ -820,7 +839,9 @@ impl PlatformBackend for LinuxBackend {
         };
         if let (Some(manager), Some(output)) = (manager, StepOutput::find(outputs, "pkg.snapshot"))
         {
-            for spec in packages::parse_snapshot(*manager, &output.stdout_text()) {
+            let host_arch = system::read_arch(&*self.fs);
+            for spec in packages::parse_snapshot(*manager, &output.stdout_text(), Some(&host_arch))
+            {
                 if !packages.contains(&spec.name) {
                     continue;
                 }

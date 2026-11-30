@@ -259,6 +259,19 @@ pub(super) fn update_spec(
     spec.arg(flatpak_ref.as_str())
 }
 
+/// Instala um Flatpak do sistema (restauração de Kit de Formatação).
+pub(super) fn install_spec(
+    installation: FlatpakInstallation,
+    flatpak_ref: &FlatpakRef,
+    purpose: String,
+) -> CommandSpec {
+    CommandSpec::privileged("flatpak.install", Tool::Flatpak, purpose)
+        .args(["install", flag(installation), "--noninteractive", "-y"])
+        .arg(flatpak_ref.as_str())
+        .env("FLATPAK_FANCY_OUTPUT", "0")
+        .c_locale()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

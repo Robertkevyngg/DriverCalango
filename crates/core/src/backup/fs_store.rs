@@ -114,6 +114,7 @@ impl BackupStore for FsBackupStore {
     fn verify(&self, id: &BackupId) -> Result<Verified<BackupManifest>> {
         let manifest = self.load(id)?;
         let dir = self.dir(id);
+        fsutil::ensure_no_links(&dir)?;
         let mut files = 0;
         for file in manifest.entries.iter().flat_map(|e| &e.files) {
             let path = dir.join(&file.path);

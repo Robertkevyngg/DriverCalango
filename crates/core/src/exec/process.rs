@@ -9,8 +9,8 @@ use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
-use super::{CommandOutput, CommandRunner, CommandSpec, ExecError, Privilege, ToolLocator};
-use crate::progress::OpContext;
+use super::{CommandOutput, CommandRunner, CommandSpec, Effect, ExecError, Privilege, ToolLocator};
+use crate::progress::{OpContext, ProgressEvent, Stream};
 
 /// Saída máxima aceita por fluxo (stdout/stderr). Acima disso o processo é encerrado.
 pub const DEFAULT_MAX_OUTPUT: usize = 32 * 1024 * 1024;
@@ -92,25 +92,40 @@ impl CommandRunner for ProcessRunner {
             {
                 let sys_root = std::env::var_os("SystemRoot")
                     .or_else(|| std::env::var_os("WINDIR"))
+                    .filter(|v| !v.is_empty())
                     .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
+                let prog_data = std::env::var_os("ProgramData")
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| std::ffi::OsString::from(r"C:\ProgramData"));
                 let sys32 = std::path::PathBuf::from(&sys_root).join("System32");
                 let mut safe_path = std::ffi::OsString::new();
                 safe_path.push(&sys32);
                 safe_path.push(";");
                 safe_path.push(&sys_root);
                 command.env("PATH", safe_path);
+                // Isola TEMP/TMP em pasta só-admin sob ProgramData (evita corrida com
+                // %USERPROFILE%\AppData\Local\Temp editável pelo usuário sem privilégios)
+                // e fixa ChocolateyInstall sob ProgramData (não herda HKCU\Environment).
+                let worker_tmp = std::path::PathBuf::from(&prog_data)
+                    .join("DriverCalango")
+                    .join("runs")
+                    .join("tmp");
+                let _ = crate::fsutil::create_dir_checked(&worker_tmp, true);
+                command.env("TEMP", &worker_tmp);
+                command.env("TMP", &worker_tmp);
+                command.env(
+                    "ChocolateyInstall",
+                    std::path::PathBuf::from(&prog_data).join("chocolatey"),
+                );
+                command.env("SystemRoot", &sys_root);
+                command.env("WINDIR", &sys_root);
+                command.env("ProgramData", &prog_data);
                 for key in [
-                    "SystemRoot",
-                    "WINDIR",
-                    "ProgramData",
                     "SystemDrive",
                     "COMSPEC",
-                    "TEMP",
-                    "TMP",
                     "PATHEXT",
                     "PROCESSOR_ARCHITECTURE",
                     "OS",
-                    "ChocolateyInstall",
                 ] {
                     if let Some(val) = std::env::var_os(key) {
                         command.env(key, val);
@@ -139,13 +154,19 @@ impl CommandRunner for ProcessRunner {
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let limit = self.max_output;
+        // Comandos mutantes nativos (apt, dnf, pacman, pnputil, dkms, fwupdmgr, winget…)
+        // emitem progresso linha a linha em tempo real; scripts PowerShell usam JSON no stdout.
+        let stream_stdout = spec.effect == Effect::Mutating && spec.script.is_none();
+        let stream_stderr = spec.effect == Effect::Mutating;
+        let out_ctx = stream_stdout.then(|| (ctx.clone(), Stream::Stdout));
+        let err_ctx = stream_stderr.then(|| (ctx.clone(), Stream::Stderr));
 
         // O `child` vive dentro do future: se ele for descartado (timeout, cancelamento,
         // saída grande demais), `kill_on_drop` encerra o processo.
         let completion = async move {
             tokio::try_join!(
-                read_capped(stdout, limit),
-                read_capped(stderr, limit),
+                read_capped(stdout, limit, out_ctx),
+                read_capped(stderr, limit, err_ctx),
                 child.wait()
             )
         };
@@ -192,20 +213,82 @@ impl CommandRunner for ProcessRunner {
     }
 }
 
-async fn read_capped<R: AsyncRead + Unpin>(reader: Option<R>, limit: usize) -> io::Result<Vec<u8>> {
+async fn read_capped<R: AsyncRead + Unpin>(
+    reader: Option<R>,
+    limit: usize,
+    stream: Option<(OpContext, Stream)>,
+) -> io::Result<Vec<u8>> {
+    const MAX_LIVE_LINES: usize = 500;
     let Some(mut reader) = reader else {
         return Ok(Vec::new());
     };
     let mut buf = Vec::new();
-    let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
-    (&mut reader).take(cap).read_to_end(&mut buf).await?;
-    if buf.len() > limit {
-        return Err(io::Error::new(
-            io::ErrorKind::FileTooLarge,
-            "saída acima do limite",
-        ));
+    let Some((ctx, stream_kind)) = stream else {
+        let cap = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
+        (&mut reader).take(cap).read_to_end(&mut buf).await?;
+        if buf.len() > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "saída acima do limite",
+            ));
+        }
+        return Ok(buf);
+    };
+
+    let mut chunk = [0u8; 4096];
+    let mut pending = Vec::new();
+    let mut emitted = 0usize;
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len().saturating_add(n) > limit {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "saída acima do limite",
+            ));
+        }
+        let slice = &chunk[..n];
+        buf.extend_from_slice(slice);
+        if emitted < MAX_LIVE_LINES {
+            pending.extend_from_slice(slice);
+            while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+                let raw: Vec<u8> = pending.drain(..=pos).collect();
+                emit_live_line(&ctx, stream_kind, &raw, &mut emitted, MAX_LIVE_LINES);
+            }
+            if pending.len() > 8192 {
+                pending.clear();
+            }
+        }
+    }
+    if !pending.is_empty() && emitted < MAX_LIVE_LINES {
+        emit_live_line(&ctx, stream_kind, &pending, &mut emitted, MAX_LIVE_LINES);
     }
     Ok(buf)
+}
+
+fn emit_live_line(
+    ctx: &OpContext,
+    stream: Stream,
+    raw: &[u8],
+    emitted: &mut usize,
+    max_lines: usize,
+) {
+    if *emitted >= max_lines {
+        return;
+    }
+    let text = String::from_utf8_lossy(raw);
+    let cleaned = text.rsplit('\r').next().unwrap_or(&text).trim();
+    if cleaned.is_empty() {
+        return;
+    }
+    *emitted += 1;
+    ctx.emit(ProgressEvent::Output {
+        action_id: None,
+        stream,
+        line: cleaned.chars().take(400).collect(),
+    });
 }
 
 #[cfg(all(test, unix))]
@@ -312,5 +395,28 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, ExecError::NotElevated(_)));
+    }
+
+    #[tokio::test]
+    async fn mutating_command_streams_live_output_events() {
+        let mut spec =
+            CommandSpec::read_only("t.stream", Tool::Lsusb, "stream").args(["linha-1\nlinha-2"]);
+        spec.effect = Effect::Mutating;
+        let progress = Arc::new(crate::testing::RecordingProgress::default());
+        let ctx = OpContext::new(Default::default(), progress.clone());
+        let out = runner(Tool::Lsusb, "/bin/echo")
+            .run(&spec, &ctx)
+            .await
+            .unwrap();
+        assert!(out.succeeded());
+        let lines: Vec<String> = progress
+            .events()
+            .into_iter()
+            .filter_map(|e| match e {
+                ProgressEvent::Output { line, .. } => Some(line),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(lines, ["linha-1", "linha-2"]);
     }
 }

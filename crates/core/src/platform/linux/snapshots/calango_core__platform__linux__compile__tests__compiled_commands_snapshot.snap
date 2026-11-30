@@ -1,6 +1,5 @@
 ---
 source: crates/core/src/platform/linux/compile.rs
-assertion_line: 460
 expression: rendered
 ---
 [
@@ -224,7 +223,7 @@ expression: rendered
           "LANGUAGE": "",
           "LC_ALL": "C"
         },
-        "run": "apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold --only-upgrade linux-firmware=20241110-1"
+        "run": "apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold --only-upgrade -- linux-firmware=20241110-1"
       }
     ]
   },
@@ -246,7 +245,7 @@ expression: rendered
           "LANGUAGE": "",
           "LC_ALL": "C"
         },
-        "run": "apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold nvidia-driver-560"
+        "run": "apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold -- nvidia-driver-560"
       }
     ]
   },
@@ -283,7 +282,7 @@ expression: rendered
           "LANGUAGE": "",
           "LC_ALL": "C"
         },
-        "run": "apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold --allow-downgrades linux-firmware=20241110-1"
+        "run": "apt-get install -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold --allow-downgrades -- linux-firmware=20241110-1"
       }
     ]
   },
@@ -304,7 +303,7 @@ expression: rendered
           "LANGUAGE": "",
           "LC_ALL": "C"
         },
-        "run": "dnf upgrade -y linux-firmware-20241110-1"
+        "run": "dnf upgrade -y -- linux-firmware-20241110-1"
       }
     ]
   },
@@ -325,7 +324,7 @@ expression: rendered
           "LANGUAGE": "",
           "LC_ALL": "C"
         },
-        "run": "dnf install -y nvidia-driver-560"
+        "run": "dnf install -y -- nvidia-driver-560"
       }
     ]
   },
@@ -361,7 +360,7 @@ expression: rendered
           "LANGUAGE": "",
           "LC_ALL": "C"
         },
-        "run": "dnf downgrade -y linux-firmware-20241110-1"
+        "run": "dnf downgrade -y -- linux-firmware-20241110-1"
       }
     ]
   },
@@ -403,7 +402,7 @@ expression: rendered
           "LANGUAGE": "",
           "LC_ALL": "C"
         },
-        "run": "pacman -S --needed --noconfirm nvidia-driver-560"
+        "run": "pacman -S --needed --noconfirm -- nvidia-driver-560"
       }
     ]
   }

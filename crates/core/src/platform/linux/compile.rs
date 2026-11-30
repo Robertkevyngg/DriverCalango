@@ -86,14 +86,16 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
         LinuxAction::UpgradePackages { manager, packages } => {
             let spec = match manager {
                 Apt => apt("pkg.upgrade", "Atualizar pacotes (apt-get)")
-                    .arg("--only-upgrade")
+                    .args(["--only-upgrade", "--"])
                     .args(pinned_all(Apt, packages)),
                 Dnf => privileged("pkg.upgrade", Tool::Dnf, "Atualizar pacotes (dnf)")
-                    .args(["upgrade", "-y"])
+                    .args(["upgrade", "-y", "--"])
                     .args(pinned_all(Dnf, packages)),
                 Zypper => privileged("pkg.upgrade", Tool::Zypper, "Atualizar pacotes (zypper)")
-                    .args(["--non-interactive", "update"])
-                    .args(pinned_all(Zypper, packages)),
+                    .args(["--non-interactive", "update", "--"])
+                    .args(pinned_all(Zypper, packages))
+                    .exit_code(102, ExitMeaning::SuccessRebootRequired)
+                    .exit_code(103, ExitMeaning::Success),
                 Pacman => privileged(
                     "pkg.upgrade",
                     Tool::Pacman,
@@ -105,18 +107,20 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
         }
         LinuxAction::InstallPackages { manager, packages } => {
             let spec = match manager {
-                Apt => {
-                    apt("pkg.install", "Instalar pacotes (apt-get)").args(pinned_all(Apt, packages))
-                }
+                Apt => apt("pkg.install", "Instalar pacotes (apt-get)")
+                    .arg("--")
+                    .args(pinned_all(Apt, packages)),
                 Dnf => privileged("pkg.install", Tool::Dnf, "Instalar pacotes (dnf)")
-                    .args(["install", "-y"])
+                    .args(["install", "-y", "--"])
                     .args(pinned_all(Dnf, packages)),
                 Zypper => privileged("pkg.install", Tool::Zypper, "Instalar pacotes (zypper)")
-                    .args(["--non-interactive", "install"])
-                    .args(pinned_all(Zypper, packages)),
+                    .args(["--non-interactive", "install", "--"])
+                    .args(pinned_all(Zypper, packages))
+                    .exit_code(102, ExitMeaning::SuccessRebootRequired)
+                    .exit_code(103, ExitMeaning::Success),
                 // Sem `-y`: instalar um pacote novo com o banco atual não é atualização parcial.
                 Pacman => privileged("pkg.install", Tool::Pacman, "Instalar pacotes (pacman)")
-                    .args(["-S", "--needed", "--noconfirm"])
+                    .args(["-S", "--needed", "--noconfirm", "--"])
                     .args(packages.iter().map(|p| p.name.to_string())),
             };
             vec![Step::run(spec)]
@@ -127,22 +131,24 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
                     "pkg.restore",
                     "Voltar pacotes às versões do backup (apt-get)",
                 )
-                .arg("--allow-downgrades")
+                .args(["--allow-downgrades", "--"])
                 .args(pinned_all(Apt, packages)),
                 Dnf => privileged(
                     "pkg.restore",
                     Tool::Dnf,
                     "Voltar pacotes às versões do backup (dnf)",
                 )
-                .args(["downgrade", "-y"])
+                .args(["downgrade", "-y", "--"])
                 .args(pinned_all(Dnf, packages)),
                 Zypper => privileged(
                     "pkg.restore",
                     Tool::Zypper,
                     "Voltar pacotes às versões do backup (zypper)",
                 )
-                .args(["--non-interactive", "install", "--oldpackage"])
-                .args(pinned_all(Zypper, packages)),
+                .args(["--non-interactive", "install", "--oldpackage", "--"])
+                .args(pinned_all(Zypper, packages))
+                .exit_code(102, ExitMeaning::SuccessRebootRequired)
+                .exit_code(103, ExitMeaning::Success),
                 Pacman => {
                     return Err(CoreError::Unsupported(
                         "no Arch o rollback reinstala os arquivos do cache do pacman (RestoreFromPacmanCache)"
@@ -166,6 +172,15 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
                 .arg("refresh")
                 .args(snaps.iter().map(ToString::to_string)),
         )],
+        LinuxAction::SnapInstall { snaps } => vec![Step::run(
+            privileged(
+                "snap.install",
+                Tool::Snap,
+                "Instalar snaps do kit (snap install)",
+            )
+            .arg("install")
+            .args(snaps.iter().map(ToString::to_string)),
+        )],
         LinuxAction::SnapRevert { snap, revision } => vec![Step::run(
             privileged(
                 "snap.revert",
@@ -182,6 +197,11 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
             flatpak_ref,
             commit.as_ref(),
             format!("Atualizar o Flatpak {flatpak_ref}"),
+        ))],
+        LinuxAction::FlatpakInstall { flatpak_ref } => vec![Step::run(flatpak::install_spec(
+            FlatpakInstallation::System,
+            flatpak_ref,
+            format!("Instalar o Flatpak {flatpak_ref} do kit"),
         ))],
         LinuxAction::FlatpakRollback {
             flatpak_ref,
@@ -527,6 +547,13 @@ mod tests {
                     .iter()
                     .any(|a| a == "--no-gpg-checks" || a == "--force")
             );
+            if !matches!(action, LinuxAction::RefreshPackageIndex { .. }) {
+                assert_eq!(
+                    spec.meaning_of(Some(102)),
+                    ExitMeaning::SuccessRebootRequired
+                );
+                assert_eq!(spec.meaning_of(Some(103)), ExitMeaning::Success);
+            }
         }
     }
 

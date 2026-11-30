@@ -74,7 +74,20 @@ pub struct ScheduleStatus {
 }
 
 /// Resolve o binário `calango` (CLI) a partir do executável atual (que pode ser `calango-gui`).
+/// No Linux em execução via `.AppImage`, retorna o caminho persistente em `$APPIMAGE` em vez
+/// do ponto de montagem temporário `/tmp/.mount_*` (que desaparece ao encerrar).
 pub fn resolve_cli_binary(current_exe: &Path) -> Result<PathBuf> {
+    #[cfg(unix)]
+    if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+        let appimage_path = PathBuf::from(&appimage);
+        let inside_mount = std::env::var_os("APPDIR")
+            .filter(|v| !v.is_empty())
+            .is_some_and(|dir| current_exe.starts_with(Path::new(&dir)))
+            || current_exe.to_string_lossy().starts_with("/tmp/.mount_");
+        if inside_mount && appimage_path.is_absolute() && appimage_path.is_file() {
+            return Ok(appimage_path);
+        }
+    }
     let expected = if cfg!(windows) {
         "calango.exe"
     } else {
@@ -104,7 +117,10 @@ pub fn linux_systemd_user_dir() -> Result<PathBuf> {
     if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
-        return Ok(PathBuf::from(xdg).join("systemd/user"));
+        let path = PathBuf::from(xdg);
+        if path.is_absolute() {
+            return Ok(path.join("systemd/user"));
+        }
     }
     let home = std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
@@ -136,6 +152,18 @@ fn validate_cli_exe(cli_exe: &Path, forbid_quotes: bool) -> Result<String> {
     {
         return Err(CoreError::Policy(
             "caminho do executável contém caracteres de controle inválidos".into(),
+        ));
+    }
+    let looks_windows_abs = {
+        let b = text.as_bytes();
+        b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/')
+    };
+    if !cli_exe.is_absolute() && !looks_windows_abs {
+        return Err(CoreError::Policy(
+            "caminho do executável precisa ser absoluto para o agendamento".into(),
         ));
     }
     if forbid_quotes && text.contains('"') {
@@ -186,13 +214,17 @@ fn win_delete_spec() -> CommandSpec {
 
 fn parse_win_interval(output: &str) -> Option<ScheduleInterval> {
     let lower = output.to_ascii_lowercase();
-    if lower.contains("<schedulebyweek") || lower.contains("weekly") || lower.contains("semanal") {
+    // Prioriza as tags estruturais do XML do Task Scheduler antes de qualquer fallback textual
+    // (evita que caminhos contendo "daily"/"weekly" classifiquem a tarefa errado).
+    if lower.contains("<schedulebyweek") {
+        return Some(ScheduleInterval::Weekly);
+    }
+    if lower.contains("<schedulebyday") {
+        return Some(ScheduleInterval::Daily);
+    }
+    if lower.contains("weekly") || lower.contains("semanal") {
         Some(ScheduleInterval::Weekly)
-    } else if lower.contains("<schedulebyday")
-        || lower.contains("daily")
-        || lower.contains("diari")
-        || lower.contains("diári")
-    {
+    } else if lower.contains("daily") || lower.contains("diari") || lower.contains("diári") {
         Some(ScheduleInterval::Daily)
     } else {
         None
@@ -287,6 +319,15 @@ fn escape_systemd_exec(path: &Path) -> String {
 fn render_service_unit(cli_exe: &Path) -> Result<String> {
     validate_cli_exe(cli_exe, false)?;
     let exec = escape_systemd_exec(cli_exe);
+    let is_appimage = cli_exe
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("appimage"));
+    let args = if is_appimage {
+        "--cli check --notify"
+    } else {
+        "check --notify"
+    };
     Ok(format!(
         "[Unit]\n\
 Description=DriverCalango — verificação periódica de atualizações\n\
@@ -294,7 +335,7 @@ After=network-online.target\n\
 \n\
 [Service]\n\
 Type=oneshot\n\
-ExecStart=\"{exec}\" check --notify\n"
+ExecStart=\"{exec}\" {args}\n"
     ))
 }
 
@@ -454,7 +495,7 @@ pub async fn disable_linux(
     }
     for file in [LINUX_TIMER_UNIT, LINUX_SERVICE_UNIT] {
         let path = unit_dir.join(file);
-        if path.exists() {
+        if fs::symlink_metadata(&path).is_ok() {
             let _ = fs::remove_file(&path);
         }
     }

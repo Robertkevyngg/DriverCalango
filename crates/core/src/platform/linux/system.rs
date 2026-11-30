@@ -11,6 +11,15 @@ use crate::model::{
 };
 use crate::platform::warning;
 
+pub(super) fn read_kernel(fs: &dyn HostFs) -> Option<String> {
+    read_trimmed(fs, Path::new("/proc/sys/kernel/osrelease"))
+}
+
+pub(super) fn read_arch(fs: &dyn HostFs) -> String {
+    read_trimmed(fs, Path::new("/proc/sys/kernel/arch"))
+        .unwrap_or_else(|| std::env::consts::ARCH.to_owned())
+}
+
 pub(super) fn read_system(fs: &dyn HostFs, caps: &Capabilities) -> (SystemInfo, Vec<ScanWarning>) {
     let mut warnings = Vec::new();
 
@@ -45,9 +54,8 @@ pub(super) fn read_system(fs: &dyn HostFs, caps: &Capabilities) -> (SystemInfo, 
         }
     });
 
-    let kernel = read_trimmed(fs, Path::new("/proc/sys/kernel/osrelease"));
-    let arch = read_trimmed(fs, Path::new("/proc/sys/kernel/arch"))
-        .unwrap_or_else(|| std::env::consts::ARCH.to_owned());
+    let kernel = read_kernel(fs);
+    let arch = read_arch(fs);
 
     let machine_id = ["/etc/machine-id", "/var/lib/dbus/machine-id"]
         .iter()
@@ -201,6 +209,7 @@ pub(super) fn detect_power(fs: &dyn HostFs) -> Option<PowerStatus> {
     let mut has_battery = false;
     let mut mains_online = false;
     let mut battery_charging_or_full = false;
+    let mut any_discharging = false;
     let mut pct_sum: u32 = 0;
     let mut pct_count: u32 = 0;
 
@@ -209,7 +218,7 @@ pub(super) fn detect_power(fs: &dyn HostFs) -> Option<PowerStatus> {
         let Some(kind) = read_trimmed(fs, &dir.join("type")) else {
             continue;
         };
-        if kind.eq_ignore_ascii_case("Mains") || kind.eq_ignore_ascii_case("USB") {
+        if kind.eq_ignore_ascii_case("Mains") || kind.to_ascii_uppercase().starts_with("USB") {
             if read_trimmed(fs, &dir.join("online")).as_deref() == Some("1") {
                 mains_online = true;
             }
@@ -228,10 +237,12 @@ pub(super) fn detect_power(fs: &dyn HostFs) -> Option<PowerStatus> {
                 pct_sum += u32::from(v);
                 pct_count += 1;
             }
-            if let Some(status) = read_trimmed(fs, &dir.join("status"))
-                && matches!(status.as_str(), "Charging" | "Full" | "Not charging")
-            {
-                battery_charging_or_full = true;
+            if let Some(status) = read_trimmed(fs, &dir.join("status")) {
+                if status == "Discharging" {
+                    any_discharging = true;
+                } else if matches!(status.as_str(), "Charging" | "Full" | "Not charging") {
+                    battery_charging_or_full = true;
+                }
             }
         }
     }
@@ -241,7 +252,7 @@ pub(super) fn detect_power(fs: &dyn HostFs) -> Option<PowerStatus> {
     }
     let battery_percent = (pct_count > 0).then(|| (pct_sum / pct_count) as u8);
     Some(PowerStatus {
-        on_ac: mains_online || battery_charging_or_full,
+        on_ac: mains_online || (!any_discharging && battery_charging_or_full),
         battery_percent,
     })
 }
@@ -348,6 +359,30 @@ mod tests {
         let p = detect_power(&fs_bat).unwrap();
         assert!(!p.on_ac);
         assert_eq!(p.battery_percent, Some(62));
+
+        // Notebook dual-battery (ThinkPad) fora da tomada: BAT0 descarregando + BAT1 Not charging -> bateria!
+        let fs_dual = FakeFs::default()
+            .file("/sys/class/power_supply/AC/type", "Mains\n")
+            .file("/sys/class/power_supply/AC/online", "0\n")
+            .file("/sys/class/power_supply/BAT0/type", "Battery\n")
+            .file("/sys/class/power_supply/BAT0/capacity", "40\n")
+            .file("/sys/class/power_supply/BAT0/status", "Discharging\n")
+            .file("/sys/class/power_supply/BAT1/type", "Battery\n")
+            .file("/sys/class/power_supply/BAT1/capacity", "80\n")
+            .file("/sys/class/power_supply/BAT1/status", "Not charging\n");
+        let p_dual = detect_power(&fs_dual).unwrap();
+        assert!(!p_dual.on_ac);
+        assert_eq!(p_dual.battery_percent, Some(60));
+
+        // Carregador USB_PD conectado -> on_ac = true.
+        let fs_usb_pd = FakeFs::default()
+            .file("/sys/class/power_supply/ucsi-source/type", "USB_PD\n")
+            .file("/sys/class/power_supply/ucsi-source/online", "1\n")
+            .file("/sys/class/power_supply/BAT0/type", "Battery\n")
+            .file("/sys/class/power_supply/BAT0/capacity", "80\n")
+            .file("/sys/class/power_supply/BAT0/status", "Not charging\n");
+        let p_pd = detect_power(&fs_usb_pd).unwrap();
+        assert!(p_pd.on_ac);
 
         // Desktop sem bateria -> None.
         let fs_desk = FakeFs::default()

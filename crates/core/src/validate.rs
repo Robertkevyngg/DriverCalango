@@ -355,6 +355,7 @@ fn arch_char(c: char) -> bool {
 }
 
 /// Nome de pacote com sufixo opcional `:arch` (multi-arch do Debian, ex.: `libgl1:i386`).
+/// Rejeita `-` no final: em `apt-get install`, `pacote-` significa **remover** o pacote.
 fn check_package_name(s: &str) -> Result<(), &'static str> {
     if s.len() > 128 {
         return Err("comprimento fora do limite");
@@ -362,9 +363,22 @@ fn check_package_name(s: &str) -> Result<(), &'static str> {
     match s.split_once(':') {
         Some((name, arch)) => {
             check_token(name, 112, package_name_char)?;
-            check_token(arch, 16, arch_char)
+            if name.ends_with('-') {
+                return Err("não pode terminar com '-'");
+            }
+            check_token(arch, 16, arch_char)?;
+            if arch.ends_with('-') {
+                return Err("arquitetura não pode terminar com '-'");
+            }
+            Ok(())
         }
-        None => check_token(s, 128, package_name_char),
+        None => {
+            check_token(s, 128, package_name_char)?;
+            if s.ends_with('-') {
+                return Err("não pode terminar com '-'");
+            }
+            Ok(())
+        }
     }
 }
 
@@ -610,5 +624,15 @@ mod tests {
     fn validation_runs_on_deserialize() {
         let err = serde_json::from_str::<PackageName>("\"--allow-unauthenticated\"");
         assert!(err.is_err());
+    }
+
+    #[test]
+    fn package_name_rejects_trailing_hyphen_apt_removal_syntax() {
+        assert!(PackageName::from_str("linux-firmware").is_ok());
+        assert!(PackageName::from_str("libgl1:i386").is_ok());
+        assert!(PackageName::from_str("g++").is_ok());
+        assert!(PackageName::from_str("sudo-").is_err());
+        assert!(PackageName::from_str("libgl1-:amd64").is_err());
+        assert!(PackageName::from_str("libgl1:amd64-").is_err());
     }
 }

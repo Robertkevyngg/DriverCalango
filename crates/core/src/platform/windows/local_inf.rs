@@ -12,7 +12,18 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::time::Duration;
+
+static STAGING_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_staging_dir(cache_root: &Path, prefix: &str, short_hex: &str) -> PathBuf {
+    let seq = STAGING_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    cache_root.join(format!(
+        ".tmp-{prefix}-{short_hex}-{}-{seq}",
+        std::process::id()
+    ))
+}
 
 use async_trait::async_trait;
 
@@ -58,7 +69,7 @@ fn extract_zip_safely(zip_path: &Path, cache_root: &Path) -> Result<PathBuf> {
             zip_path.display()
         )));
     }
-    let staging = cache_root.join(format!(".tmp-{}", &hex[..16]));
+    let staging = unique_staging_dir(cache_root, "zip", &hex[..16]);
     let _ = fsutil::remove_tree(&staging);
     fs::create_dir_all(&staging).map_err(fsutil::io_error(&staging))?;
     let mut total_bytes: u64 = 0;
@@ -105,7 +116,14 @@ fn extract_zip_safely(zip_path: &Path, cache_root: &Path) -> Result<PathBuf> {
                 .map_err(fsutil::io_error(&target))?;
         }
     }
-    fs::rename(&staging, &dest).map_err(fsutil::io_error(&dest))?;
+    if let Err(err) = fs::rename(&staging, &dest) {
+        let _ = fsutil::remove_tree(&staging);
+        // Outra varredura paralela pode ter extraído exatamente o mesmo hash primeiro.
+        if dest.is_dir() {
+            return Ok(dest);
+        }
+        return Err(fsutil::io_error(&dest)(err));
+    }
     Ok(dest)
 }
 
@@ -191,7 +209,7 @@ async fn extract_cabs(
             extracted_dirs.push(dest);
             continue;
         }
-        let staging = cache_root.join(format!(".tmp-cab-{}", &hex[..16]));
+        let staging = unique_staging_dir(&cache_root, "cab", &hex[..16]);
         let _ = fsutil::remove_tree(&staging);
         if let Err(err) = fs::create_dir_all(&staging) {
             warnings.push(format!("{}: {err}", staging.display()));
@@ -206,12 +224,17 @@ async fn extract_cabs(
         .timeout(Duration::from_secs(180));
         match runner.run(&spec, ctx).await {
             Ok(out) if out.succeeded() => {
-                if let Err(err) = validate_extracted_dir(&staging)
-                    .and_then(|()| fs::rename(&staging, &dest).map_err(fsutil::io_error(&dest)))
-                {
+                if let Err(err) = validate_extracted_dir(&staging).and_then(|()| {
+                    match fs::rename(&staging, &dest) {
+                        Ok(()) => Ok(()),
+                        Err(_) if dest.is_dir() => Ok(()),
+                        Err(err) => Err(fsutil::io_error(&dest)(err)),
+                    }
+                }) {
                     let _ = fsutil::remove_tree(&staging);
                     warnings.push(format!("{} recusado após extração: {err}", path.display()));
                 } else {
+                    let _ = fsutil::remove_tree(&staging);
                     extracted_dirs.push(dest);
                 }
             }
@@ -484,14 +507,20 @@ impl UpdateSource for LocalInfSource {
     }
 
     async fn find_updates(&self, report: &ScanReport, ctx: &OpContext) -> Result<SourceOutcome> {
+        let folder = if self.folder.is_absolute() {
+            self.folder.clone()
+        } else {
+            fs::canonicalize(&self.folder)
+                .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(&self.folder)))
+                .unwrap_or_else(|_| self.folder.clone())
+        };
         let (cab_dirs, mut warnings) = extract_cabs(
-            &self.folder,
+            &folder,
             &*self.runner,
             report.capabilities.has(Tool::Expand),
             ctx,
         )
         .await;
-        let folder = self.folder.clone();
         let arch = InfArch::from_arch(&report.system.arch);
         let (packages, problems) =
             tokio::task::spawn_blocking(move || read_folder(&folder, arch, &cab_dirs))

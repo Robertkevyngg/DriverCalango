@@ -111,23 +111,33 @@ impl Installation {
         let exe = std::env::current_exe()?;
         Ok(Self::classify_with_env(
             exe,
+            cfg!(windows),
             std::env::var_os("ProgramFiles").map(PathBuf::from),
             std::env::var_os("APPIMAGE").map(PathBuf::from),
+            std::env::var_os("APPDIR").map(PathBuf::from),
         ))
     }
 
     fn classify_with_env(
         exe: PathBuf,
+        is_windows: bool,
         program_files: Option<PathBuf>,
         appimage: Option<PathBuf>,
+        appdir: Option<PathBuf>,
     ) -> Self {
-        if cfg!(unix)
+        if !is_windows
             && let Some(path) = appimage
             && !path.as_os_str().is_empty()
         {
-            return Self::AppImage { path };
+            let inside_mount = appdir
+                .filter(|d| !d.as_os_str().is_empty())
+                .is_some_and(|dir| exe.starts_with(dir))
+                || exe.to_string_lossy().starts_with("/tmp/.mount_");
+            if inside_mount {
+                return Self::AppImage { path };
+            }
         }
-        if cfg!(windows) {
+        if is_windows {
             let exe_l = exe.to_string_lossy().to_ascii_lowercase();
             if exe_l.contains("\\scoop\\apps\\") || exe_l.contains("/scoop/apps/") {
                 return Self::Scoop { exe };
@@ -144,8 +154,15 @@ impl Installation {
             if under_program_files {
                 return Self::Msi { exe };
             }
-        } else if exe.starts_with("/usr") && !exe.starts_with("/usr/local") {
-            return Self::Package { exe };
+        } else {
+            let managed_unix = (exe.starts_with("/usr") && !exe.starts_with("/usr/local"))
+                || exe.starts_with("/app")
+                || exe.starts_with("/snap")
+                || exe.starts_with("/home/linuxbrew")
+                || exe.starts_with("/nix/store");
+            if managed_unix {
+                return Self::Package { exe };
+            }
         }
         Self::Portable { exe }
     }
@@ -241,10 +258,15 @@ fn parse_release(json: &str, current: &semver::Version) -> Result<Option<Release
         .map(|b| b.trim().to_owned())
         .filter(|b| !b.is_empty())
         .map(|b| b.chars().take(16_384).collect());
+    let page = if release.html_url.starts_with("https://") {
+        release.html_url
+    } else {
+        format!("https://github.com/{REPOSITORY}/releases")
+    };
     Ok(Some(Release {
         version,
         tag: release.tag_name,
-        page: release.html_url,
+        page,
         notes,
         assets: release
             .assets
@@ -272,6 +294,9 @@ fn expected_digest(sums: &str, name: &str) -> Option<String> {
 /// Confere se `expected` aparece no `trusted_comment` em fronteiras de token (evita que
 /// `"DriverCalango v0.2.0"` case por engano com `"DriverCalango v0.2.0-rc1"` ou `"v0.2.01"`).
 fn matches_trusted_comment(comment: &str, expected: &str) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
     let mut start = 0;
     while let Some(pos) = comment[start..].find(expected) {
         let abs = start + pos;
@@ -289,7 +314,8 @@ fn matches_trusted_comment(comment: &str, expected: &str) -> bool {
         if before_ok && after_ok {
             return true;
         }
-        start = abs + 1;
+        let step = comment[abs..].chars().next().map_or(1, char::len_utf8);
+        start = abs + step;
     }
     false
 }
@@ -596,7 +622,9 @@ impl Updater {
         let mut buffer = vec![0_u8; 128 * 1024];
         let mut done = 0_u64;
         loop {
-            let read = reader.read(&mut buffer)?;
+            let read = reader
+                .read(&mut buffer)
+                .map_err(|e| UpdateError::Network(e.to_string()))?;
             if read == 0 {
                 break;
             }
@@ -615,17 +643,60 @@ impl Updater {
 }
 
 /// Pasta temporária imprevisível (CSPRNG via `tempfile`), removida automaticamente no drop.
+/// Também limpa diretórios `drivercalango-update-*` antigos (> 24 h) deixados por instaladores `.msi`.
 fn tempfile_dir() -> Result<tempfile::TempDir> {
+    prune_stale_update_dirs();
     Ok(tempfile::Builder::new()
         .prefix("drivercalango-update-")
         .tempdir()?)
 }
 
+fn prune_stale_update_dirs() {
+    const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if !name.starts_with("drivercalango-update-") {
+            continue;
+        }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if meta
+            .modified()
+            .ok()
+            .and_then(|m| now.duration_since(m).ok())
+            .is_some_and(|age| age > MAX_AGE)
+        {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
+}
+
 /// Programa do sistema por caminho absoluto (nunca pelo PATH).
 fn system_tool(name: &str) -> PathBuf {
-    let root =
-        std::env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
-    root.join("System32").join(name)
+    let raw = std::env::var("SystemRoot").ok();
+    let trusted = raw.as_deref().map(str::trim).filter(|r| {
+        let b = r.as_bytes();
+        b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && (b[2] == b'\\' || b[2] == b'/')
+            && !r.starts_with(r"\\")
+            && !r.split(['\\', '/']).any(|seg| seg == ".." || seg == ".")
+    });
+    PathBuf::from(trusted.unwrap_or(r"C:\Windows"))
+        .join("System32")
+        .join(name)
 }
 
 /// Binários do DriverCalango dentro do pacote.
@@ -722,8 +793,10 @@ fn replace_binaries(exe: &Path, kind: BinaryKind, extracted: &Path) -> Result<()
             let (new, old) = (extracted.join(name), dir.join(name));
             if new.is_file() && old.is_file() {
                 // O vizinho pode estar aberto (ex.: GUI aberta enquanto a CLI atualiza).
-                let staged = dir.join(format!(".{name}.new"));
-                let copy_ok = std::fs::copy(&new, &staged).is_ok();
+                // Usa nome único com PID e `create_new(true)` (+ `O_NOFOLLOW` no Unix) para
+                // nunca seguir symlink plantado em `.<name>.new`.
+                let staged = dir.join(format!(".{name}.{}.new", std::process::id()));
+                let copy_ok = copy_new_binary(&new, &staged).is_ok();
                 if !copy_ok || std::fs::rename(&staged, &old).is_err() {
                     let _ = std::fs::remove_file(&staged);
                     tracing::warn!("{} em uso; será atualizado na próxima vez", old.display());
@@ -731,6 +804,22 @@ fn replace_binaries(exe: &Path, kind: BinaryKind, extracted: &Path) -> Result<()
             }
         }
     }
+    Ok(())
+}
+
+fn copy_new_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut input = std::fs::File::open(src)?;
+    let mut opts = std::fs::OpenOptions::new();
+    // `create_new(true)` usa `O_CREAT | O_EXCL` (POSIX garante que nunca segue symlink, nem quebrado).
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o755);
+    }
+    let mut output = opts.open(dst)?;
+    std::io::copy(&mut input, &mut output)?;
+    output.sync_all()?;
     Ok(())
 }
 
@@ -830,27 +919,100 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
             "timestamp:1\tDriverCalango v0.4.0-rc1\tprehashed",
             "DriverCalango v0.4.0"
         ));
+        // UTF-8 multi-byte e expected vazio não devem entrar em pânico.
+        assert!(!matches_trusted_comment(
+            "versão: DriverCalango v0.4.0-rc1",
+            "DriverCalango v0.4.0"
+        ));
+        assert!(!matches_trusted_comment("DriverCalango v0.4.0", ""));
     }
 
     #[test]
     fn package_and_appimage_installs_are_never_self_replaced() {
+        // Unix: pacotes gerenciados, Flatpak/Snap/Brew/Nix, AppImage e Portable.
+        assert!(matches!(
+            Installation::classify_with_env("/usr/bin/calango".into(), false, None, None, None),
+            Installation::Package { .. }
+        ));
+        assert!(matches!(
+            Installation::classify_with_env("/app/bin/calango".into(), false, None, None, None),
+            Installation::Package { .. }
+        ));
+        assert!(matches!(
+            Installation::classify_with_env(
+                "/home/linuxbrew/.linuxbrew/bin/calango".into(),
+                false,
+                None,
+                None,
+                None
+            ),
+            Installation::Package { .. }
+        ));
+        assert!(matches!(
+            Installation::classify_with_env(
+                "/tmp/.mount_calango/usr/bin/calango-gui".into(),
+                false,
+                None,
+                Some("/home/user/DriverCalango.AppImage".into()),
+                Some("/tmp/.mount_calango".into()),
+            ),
+            Installation::AppImage { .. }
+        ));
+        // APPIMAGE herdado de outro processo fora da montagem não deve enganar a detecção.
+        assert!(matches!(
+            Installation::classify_with_env(
+                "/home/user/.local/bin/calango".into(),
+                false,
+                None,
+                Some("/home/user/Other.AppImage".into()),
+                Some("/tmp/.mount_other".into()),
+            ),
+            Installation::Portable { .. }
+        ));
+        assert!(matches!(
+            Installation::classify_with_env(
+                "/usr/local/bin/calango".into(),
+                false,
+                None,
+                None,
+                None
+            ),
+            Installation::Portable { .. }
+        ));
+
+        // Windows (testado inclusive em CI Linux): MSI, Scoop e Portable.
+        assert!(matches!(
+            Installation::classify_with_env(
+                r"C:\Program Files\DriverCalango\calango.exe".into(),
+                true,
+                Some(r"C:\Program Files".into()),
+                None,
+                None,
+            ),
+            Installation::Msi { .. }
+        ));
+        assert!(matches!(
+            Installation::classify_with_env(
+                r"C:\Users\dev\scoop\apps\drivercalango\current\calango.exe".into(),
+                true,
+                Some(r"C:\Program Files".into()),
+                None,
+                None,
+            ),
+            Installation::Scoop { .. }
+        ));
+        assert!(matches!(
+            Installation::classify_with_env(
+                r"C:\Tools\calango\calango.exe".into(),
+                true,
+                Some(r"C:\Program Files".into()),
+                None,
+                None,
+            ),
+            Installation::Portable { .. }
+        ));
+
         if cfg!(unix) {
-            assert!(matches!(
-                Installation::classify_with_env("/usr/bin/calango".into(), None, None),
-                Installation::Package { .. }
-            ));
-            assert!(matches!(
-                Installation::classify_with_env(
-                    "/tmp/.mount_calango/usr/bin/calango-gui".into(),
-                    None,
-                    Some("/home/user/DriverCalango.AppImage".into())
-                ),
-                Installation::AppImage { .. }
-            ));
-            assert!(matches!(
-                Installation::classify_with_env("/usr/local/bin/calango".into(), None, None),
-                Installation::Portable { .. }
-            ));
             let version = semver::Version::parse("1.2.3").unwrap();
             let name = asset_name(
                 &version,

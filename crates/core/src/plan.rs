@@ -230,6 +230,8 @@ pub enum LinuxAction {
     RestoreFromPacmanCache { files: Vec<PacmanCacheFile> },
     /// `snap refresh <snaps…>`: canal acompanhado por cada snap (o snapd verifica as asserções).
     SnapRefresh { snaps: Vec<SnapName> },
+    /// `snap install <snaps…>`: restaura snaps a partir de um Kit de Formatação verificado.
+    SnapInstall { snaps: Vec<SnapName> },
     /// `snap revert <snap> --revision=<rev>` (o snapd guarda as revisões anteriores).
     SnapRevert {
         snap: SnapName,
@@ -241,6 +243,9 @@ pub enum LinuxAction {
         flatpak_ref: FlatpakRef,
         commit: Option<FlatpakCommit>,
     },
+    /// `flatpak install --system --noninteractive -y <ref>`: restaura Flatpak de sistema a partir
+    /// de um Kit de Formatação verificado.
+    FlatpakInstall { flatpak_ref: FlatpakRef },
     /// Igual, voltando ao commit registrado no backup (o repositório precisa ainda tê-lo).
     FlatpakRollback {
         flatpak_ref: FlatpakRef,
@@ -436,8 +441,10 @@ impl PrivilegedAction {
                 | LinuxAction::FwupdUpdate { .. }
                 | LinuxAction::FwupdDowngrade { .. }
                 | LinuxAction::SnapRefresh { .. }
+                | LinuxAction::SnapInstall { .. }
                 | LinuxAction::SnapRevert { .. }
                 | LinuxAction::FlatpakUpdate { .. }
+                | LinuxAction::FlatpakInstall { .. }
                 | LinuxAction::FlatpakRollback { .. } => Phase::Apply,
             },
             Self::Common(CommonAction::CommitBackup { .. }) => Phase::Backup,
@@ -580,6 +587,15 @@ impl PrivilegedAction {
                         .collect::<Vec<_>>()
                         .join(", ")
                 ),
+                LinuxAction::SnapInstall { snaps } => format!(
+                    "Instalar {} snap(s) do kit: {}",
+                    snaps.len(),
+                    snaps
+                        .iter()
+                        .map(SnapName::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
                 LinuxAction::SnapRevert { snap, revision } => {
                     format!("Voltar o snap {snap} para a revisão {revision}")
                 }
@@ -593,6 +609,9 @@ impl PrivilegedAction {
                     ),
                     None => format!("Atualizar o Flatpak {flatpak_ref}"),
                 },
+                LinuxAction::FlatpakInstall { flatpak_ref } => {
+                    format!("Instalar o Flatpak {flatpak_ref} do kit")
+                }
                 LinuxAction::FlatpakRollback {
                     flatpak_ref,
                     commit,
@@ -666,11 +685,15 @@ impl PrivilegedAction {
             Self::Linux(LinuxAction::RestoreFromPacmanCache { .. }) => {
                 Some("pacotes do cache local do pacman (gravável só pelo root)")
             }
-            Self::Linux(LinuxAction::SnapRefresh { .. } | LinuxAction::SnapRevert { .. }) => {
-                Some("asserções assinadas da Snap Store verificadas pelo snapd")
-            }
             Self::Linux(
-                LinuxAction::FlatpakUpdate { .. } | LinuxAction::FlatpakRollback { .. },
+                LinuxAction::SnapRefresh { .. }
+                | LinuxAction::SnapInstall { .. }
+                | LinuxAction::SnapRevert { .. },
+            ) => Some("asserções assinadas da Snap Store verificadas pelo snapd"),
+            Self::Linux(
+                LinuxAction::FlatpakUpdate { .. }
+                | LinuxAction::FlatpakInstall { .. }
+                | LinuxAction::FlatpakRollback { .. },
             ) => Some("assinatura GPG do repositório verificada pelo Flatpak"),
             Self::Linux(LinuxAction::UbuntuDriversInstall { .. }) => {
                 Some("pacotes assinados do repositório do Ubuntu (apt)")

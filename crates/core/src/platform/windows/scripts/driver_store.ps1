@@ -11,30 +11,37 @@ $script:Data.packages = Invoke-Section 'DriverStore' {
         }
     }
 
-    # Inspeciona dispositivos PnP (presentes e desconectados) para capturar extensoes DCH
-    # (DEVPKEY_Device_DriverExtendedInfs) e drivers de perifericos USB desconectados.
+    # Inspeciona dispositivos PnP (presentes e desconectados) em lote via pipeline (evita
+    # centenas de chamadas WMI individuais dentro de foreach que estouravam o timeout de 60 s).
     if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
         $allPnp = @(Get-PnpDevice -ErrorAction SilentlyContinue)
+        $presentMap = @{}
+        $ids = New-Object System.Collections.Generic.List[string]
         foreach ($dev in $allPnp) {
-            $id = $dev.InstanceId
-            if (-not $id) { continue }
-            $present = [bool]$dev.Present
-            $infProp = Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue
-            if ($infProp -and $infProp.Data) {
-                $inf = ([string]$infProp.Data).ToLowerInvariant()
-                if ($present) { $inUseSet[$inf] = $true }
-                elseif (-not $inUseSet.ContainsKey($inf)) { $disconnectedSet[$inf] = $true }
+            if ($dev.InstanceId) {
+                $presentMap[$dev.InstanceId] = [bool]$dev.Present
+                $ids.Add($dev.InstanceId)
             }
-            $extProp = Get-PnpDeviceProperty -InstanceId $id -KeyName 'DEVPKEY_Device_DriverExtendedInfs' -ErrorAction SilentlyContinue
-            if ($extProp -and $extProp.Data) {
-                foreach ($rawExt in @($extProp.Data)) {
-                    $ext = ([string]$rawExt).Split(':')[0].Trim().ToLowerInvariant()
-                    if ($ext -match '^oem\d+\.inf$') {
-                        if ($present) {
-                            $inUseSet[$ext] = $true
-                            $dchSet[$ext] = $true
-                        } elseif (-not $inUseSet.ContainsKey($ext)) {
-                            $disconnectedSet[$ext] = $true
+        }
+        if ($ids.Count -gt 0) {
+            $props = @($ids | Get-PnpDeviceProperty -KeyName @('DEVPKEY_Device_DriverInfPath', 'DEVPKEY_Device_DriverExtendedInfs') -ErrorAction SilentlyContinue)
+            foreach ($prop in $props) {
+                if (-not $prop -or -not $prop.Data -or -not $prop.InstanceId) { continue }
+                $present = [bool]$presentMap[$prop.InstanceId]
+                if ($prop.KeyName -eq 'DEVPKEY_Device_DriverInfPath') {
+                    $inf = ([string]$prop.Data).ToLowerInvariant()
+                    if ($present) { $inUseSet[$inf] = $true }
+                    elseif (-not $inUseSet.ContainsKey($inf)) { $disconnectedSet[$inf] = $true }
+                } elseif ($prop.KeyName -eq 'DEVPKEY_Device_DriverExtendedInfs') {
+                    foreach ($rawExt in @($prop.Data)) {
+                        $ext = ([string]$rawExt).Split(':')[0].Trim().ToLowerInvariant()
+                        if ($ext -match '^oem\d+\.inf$') {
+                            if ($present) {
+                                $inUseSet[$ext] = $true
+                                $dchSet[$ext] = $true
+                            } elseif (-not $inUseSet.ContainsKey($ext)) {
+                                $disconnectedSet[$ext] = $true
+                            }
                         }
                     }
                 }

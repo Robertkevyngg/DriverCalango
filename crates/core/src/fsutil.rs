@@ -137,9 +137,31 @@ pub fn sha256_file(path: &Path) -> Result<(Sha256Digest, u64)> {
     Ok((Sha256Digest::from_bytes(bytes), total))
 }
 
-/// Lê um arquivo regular (não link) de até `max` bytes.
+/// Lê um arquivo regular (não link) de até `max` bytes, abrindo primeiro sem seguir links
+/// para eliminar a janela TOCTOU entre inspeção e abertura (e com `O_NONBLOCK` no Unix para
+/// não travar se um invasor trocar o caminho por um FIFO).
 pub fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
-    let meta = fs::symlink_metadata(path).map_err(io_error(path))?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return refuse_link(path);
+        }
+        io_error(path)(err)
+    })?;
+    let meta = file.metadata().map_err(io_error(path))?;
     if is_link(&meta) {
         return Err(refuse_link(path));
     }
@@ -157,8 +179,7 @@ pub fn read_limited(path: &Path, max: u64) -> Result<Vec<u8>> {
         )));
     }
     let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    open_nofollow(path)?
-        .take(max + 1)
+    file.take(max + 1)
         .read_to_end(&mut data)
         .map_err(io_error(path))?;
     if data.len() as u64 > max {
@@ -199,14 +220,23 @@ pub fn ensure_user_dir_nolink(path: &Path) -> Result<()> {
 }
 
 /// Cria `path` (e os pais) e confere que o resultado é um diretório de verdade.
-/// No Unix aplica 0700 (`private`) ou 0755. Uso exclusivo para pastas protegidas do worker.
+/// No Unix cria diretamente com modo 0700 (`private`) ou 0755 via `DirBuilderExt::mode`
+/// (sem janela permissiva antes de `chmod`). Uso exclusivo para pastas protegidas do worker.
 pub fn create_dir_checked(path: &Path, private: bool) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && is_link(&meta)
-    {
-        return Err(refuse_link(path));
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if is_link(&meta) || !meta.is_dir() {
+            return Err(refuse_link(path));
+        }
+        return set_dir_mode(path, private);
     }
-    fs::create_dir_all(path).map_err(io_error(path))?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(if private { 0o700 } else { 0o755 });
+    }
+    builder.create(path).map_err(io_error(path))?;
     let meta = fs::symlink_metadata(path).map_err(io_error(path))?;
     if is_link(&meta) || !meta.is_dir() {
         return Err(refuse_link(path));
@@ -425,8 +455,14 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
         .parent()
         .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
     remove_tree(&tmp)?;
-    write_new(&tmp, data)?;
-    fs::rename(&tmp, path).map_err(io_error(path))?;
+    if let Err(err) = write_new(&tmp, data) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(io_error(path)(err));
+    }
     if let Some(parent) = path.parent() {
         sync_dir(parent);
     }

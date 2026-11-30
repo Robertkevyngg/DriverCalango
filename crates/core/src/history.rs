@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::audit::{AuditEvent, AuditRecord};
 use crate::backup::BackupId;
+use crate::fsutil;
 use crate::plan::{PlanId, PlanOutcome};
 
 /// Limite por arquivo JSONL (evita leitura descontrolada em disco corrompido).
@@ -64,13 +65,10 @@ fn read_dir_records(dir: &Path, out: &mut Vec<AuditRecord>) {
     paths.sort();
 
     for path in paths {
-        let Ok(meta) = fs::symlink_metadata(&path) else {
+        let Ok(bytes) = fsutil::read_limited(&path, MAX_AUDIT_FILE_BYTES) else {
             continue;
         };
-        if !meta.is_file() || meta.len() > MAX_AUDIT_FILE_BYTES {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&path) else {
+        let Ok(text) = String::from_utf8(bytes) else {
             continue;
         };
         for line in text.lines() {

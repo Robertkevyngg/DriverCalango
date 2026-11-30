@@ -49,7 +49,8 @@ pub(super) async fn list_packages(
         &powershell::DRIVER_STORE,
         "Listar pacotes de driver de terceiro no Driver Store",
         &serde_json::Value::Null,
-    );
+    )
+    .timeout(std::time::Duration::from_secs(120));
     let output = runner.run(&spec, ctx).await?;
     let envelope = powershell::parse_envelope::<DriverStoreData>(&spec, &output)?;
     let packages = envelope.data.map(|d| d.packages).unwrap_or_default();

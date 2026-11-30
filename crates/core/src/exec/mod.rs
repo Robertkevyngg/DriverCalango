@@ -88,10 +88,14 @@ pub enum Tool {
     Schtasks,
     /// `systemctl` (Linux): timers `systemd --user` para verificação periódica.
     Systemctl,
+    /// `rpm-ostree` (Fedora Silverblue/Kinoite/Bazzite): visibilidade somente-leitura em distros imutáveis.
+    RpmOstree,
+    /// `transactional-update` (openSUSE MicroOS/Aeon): detecção de ambiente transacional imutável.
+    TransactionalUpdate,
 }
 
 impl Tool {
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 30] = [
         Self::WindowsPowerShell,
         Self::PnpUtil,
         Self::Icacls,
@@ -117,6 +121,8 @@ impl Tool {
         Self::Brew,
         Self::NotifySend,
         Self::Systemctl,
+        Self::RpmOstree,
+        Self::TransactionalUpdate,
         Self::Winget,
         Self::Choco,
         Self::Scoop,
@@ -150,6 +156,8 @@ impl Tool {
             Self::Brew => "brew",
             Self::NotifySend => "notify-send",
             Self::Systemctl => "systemctl",
+            Self::RpmOstree => "rpm-ostree",
+            Self::TransactionalUpdate => "transactional-update",
             Self::Winget => "winget.exe",
             Self::Choco => "choco.exe",
             Self::Scoop => "scoop.cmd",

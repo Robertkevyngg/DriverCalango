@@ -190,9 +190,13 @@ pub struct BackupFile {
     pub size: u64,
 }
 
-/// Caminho relativo "normal": sem raiz, sem prefixo de unidade, sem `.`/`..`.
+/// Caminho relativo "normal": sem raiz, sem prefixo de unidade, sem `.`/`..`, sem `:`/`\`.
 pub(crate) fn is_safe_relative(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
     !path.as_os_str().is_empty()
+        && !raw.contains('\0')
+        && !raw.contains(':')
+        && !raw.contains('\\')
         && path
             .components()
             .all(|component| matches!(component, Component::Normal(_)))

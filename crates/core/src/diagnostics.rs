@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::diff::ScanDiff;
 use crate::engine::UpdateSearch;
 use crate::model::{
-    DeviceClass, DeviceId, DeviceStatus, DriverOrigin, RiskLevel, ScanReport, SourceKind,
+    Bus, DeviceClass, DeviceId, DeviceStatus, DriverOrigin, RiskLevel, ScanReport, SourceKind,
 };
 
 /// Explicação amigável para códigos `ConfigManagerErrorCode` do Gerenciador de Dispositivos (Windows).
@@ -84,11 +84,7 @@ pub struct OldDriverFinding {
 
 /// Data atual em UTC (usada para calcular idade de drivers).
 pub fn current_utc_date() -> Date {
-    Timestamp::now()
-        .strftime("%Y-%m-%d")
-        .to_string()
-        .parse()
-        .unwrap_or(Date::constant(2026, 1, 1))
+    jiff::tz::Offset::UTC.to_datetime(Timestamp::now()).date()
 }
 
 /// Identifica drivers de hardware principal (vídeo, rede, Wi-Fi, Bluetooth, áudio, armazenamento)
@@ -179,6 +175,9 @@ pub fn detect_regressions(diff: &ScanDiff, current: &ScanReport) -> Vec<Regressi
             continue;
         }
         let kind = match change.after {
+            // Código 14 no Windows (`CM_PROB_NEED_RESTART`) significa apenas reinício pendente
+            // após uma atualização bem-sucedida — não é regressão nem exige rollback.
+            DeviceStatus::Error { code: 14 } => continue,
             DeviceStatus::Error { code } => RegressionKind::DeviceError { code },
             DeviceStatus::NoDriver => RegressionKind::LostDriver,
             _ => continue,
@@ -195,6 +194,10 @@ pub fn detect_regressions(diff: &ScanDiff, current: &ScanReport) -> Vec<Regressi
         });
     }
     for removed in &diff.devices_removed {
+        // Periféricos USB removíveis desconectados pelo usuário não são regressão de driver.
+        if removed.bus == Bus::Usb {
+            continue;
+        }
         let critical = matches!(
             removed.class,
             DeviceClass::Display
@@ -634,6 +637,11 @@ mod tests {
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
 
         let mut after = before.clone();
+        // Código 14 (`CM_PROB_NEED_RESTART`) não é regressão — apenas aguarda reinício.
+        after.inventory.devices[0].status = DeviceStatus::Error { code: 14 };
+        let diff_reboot = crate::diff::diff_scans(&before, &after);
+        assert!(detect_regressions(&diff_reboot, &after).is_empty());
+
         after.inventory.devices[0].status = DeviceStatus::Error { code: 43 };
         let diff = crate::diff::diff_scans(&before, &after);
         let regs = detect_regressions(&diff, &after);
@@ -646,5 +654,22 @@ mod tests {
         let regs_removed = detect_regressions(&diff_removed, &after);
         assert_eq!(regs_removed.len(), 1);
         assert_eq!(regs_removed[0].kind, RegressionKind::DeviceRemoved);
+
+        // Periférico USB desconectado (ex.: headset USB) não deve gerar falso alerta.
+        let mut with_usb = before.clone();
+        with_usb.inventory.devices.push(Device {
+            id: DeviceId("USB\\VID_046D&PID_0A8F\\1".into()),
+            name: "USB Audio Headset".into(),
+            class: DeviceClass::Audio,
+            bus: Bus::Usb,
+            vendor: None,
+            product: None,
+            hardware_ids: vec![],
+            compatible_ids: vec![],
+            status: DeviceStatus::Ok,
+            driver: None,
+        });
+        let diff_usb = crate::diff::diff_scans(&with_usb, &before);
+        assert!(detect_regressions(&diff_usb, &before).is_empty());
     }
 }

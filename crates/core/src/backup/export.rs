@@ -124,6 +124,18 @@ pub fn export_kit(
     fsutil::ensure_no_links(dest)?;
 
     let src_dir = store.root().join(id.0.as_str());
+    // Ao re-exportar para a mesma pasta de pendrive, limpa `drivers/` antigo para evitar
+    // arquivos extras residuais que quebrariam `verify_kit()`.
+    let dest_drivers = dest.join("drivers");
+    if let Ok(meta) = fs::symlink_metadata(&dest_drivers) {
+        if fsutil::is_link(&meta) {
+            return Err(CoreError::Policy(format!(
+                "link simbólico recusado em {}",
+                dest_drivers.display()
+            )));
+        }
+        fsutil::remove_tree(&dest_drivers)?;
+    }
     let mut files_copied = 0usize;
     let mut total_bytes = 0u64;
     let mut exported_drivers = 0usize;
@@ -142,6 +154,7 @@ pub fn export_kit(
             let mut input = fsutil::open_nofollow(&src)?;
             let mut output = fsutil::create_file_nofollow(&dst)?;
             let copied = io::copy(&mut input, &mut output).map_err(io_error(&dst))?;
+            output.sync_all().map_err(io_error(&dst))?;
             files_copied += 1;
             total_bytes = total_bytes.saturating_add(copied);
         }
@@ -203,7 +216,8 @@ pub fn verify_kit(kit_dir: &Path) -> Result<VerifiedKit> {
     let mut verified_files = 0usize;
     let mut total_bytes = 0u64;
     let mut exported_drivers = 0usize;
-    let mut expected_files: BTreeSet<PathBuf> = BTreeSet::new();
+    // Chaves em minúsculas com `/` para evitar falso positivo em pendrives FAT32/exFAT.
+    let mut expected_files: BTreeSet<String> = BTreeSet::new();
 
     for entry in &manifest.entries {
         if matches!(entry.content, BackupContent::ExportedDriver { .. }) {
@@ -219,7 +233,11 @@ pub fn verify_kit(kit_dir: &Path) -> Result<VerifiedKit> {
                     rel.display()
                 )));
             }
-            expected_files.insert(rel);
+            expected_files.insert(
+                rel.to_string_lossy()
+                    .replace('\\', "/")
+                    .to_ascii_lowercase(),
+            );
             verified_files += 1;
             total_bytes = total_bytes.saturating_add(size);
         }
@@ -232,7 +250,11 @@ pub fn verify_kit(kit_dir: &Path) -> Result<VerifiedKit> {
         collect_disk_files(kit_dir, &candidate_drivers, &mut on_disk)?;
         for rel in on_disk {
             let norm = normalize_safe_relative(&rel)?;
-            if !expected_files.contains(&norm) {
+            let norm_key = norm
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            if !expected_files.contains(&norm_key) {
                 return Err(CoreError::Policy(format!(
                     "arquivo extra não listado no manifest.json do kit: {}",
                     norm.display()

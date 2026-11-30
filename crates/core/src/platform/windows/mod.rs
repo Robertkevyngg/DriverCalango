@@ -324,6 +324,7 @@ impl PlatformBackend for WindowsBackend {
         let manifest = manifest.get();
         let mut actions = Vec::new();
         let mut choco_restore = Vec::new();
+        let mut removed_oems = std::collections::BTreeSet::new();
         for entry in &manifest.entries {
             match &entry.content {
                 BackupContent::ExportedDriver { published_name, .. } => {
@@ -335,8 +336,12 @@ impl PlatformBackend for WindowsBackend {
                             .and_then(|inf| OemInf::from_str(inf).ok()),
                         _ => None,
                     };
-                    let remove = current
-                        .filter(|c| !c.as_str().eq_ignore_ascii_case(published_name.as_str()));
+                    // Se 2 dispositivos antigos passaram a usar o mesmo oemNN.inf unificado,
+                    // agenda a remoção desse oemNN.inf apenas uma vez (evita erro na 2ª remoção).
+                    let remove = current.filter(|c| {
+                        !c.as_str().eq_ignore_ascii_case(published_name.as_str())
+                            && removed_oems.insert(c.as_str().to_ascii_lowercase())
+                    });
                     actions.push(PrivilegedAction::Windows(WindowsAction::RestoreDriver {
                         backup: manifest.id.clone(),
                         published_name: published_name.clone(),
@@ -517,9 +522,7 @@ impl PlatformBackend for WindowsBackend {
         let signer = signature.signer.unwrap_or_default();
         let issuer = signature.issuer.unwrap_or_default();
         let root_subject = signature.root_subject.unwrap_or_default();
-        let whql = has_exact_cn(&signer, WHQL_SIGNER)
-            && issuer.contains("CN=Microsoft")
-            && (root_subject.is_empty() || root_subject.contains("Microsoft"));
+        let whql = is_trusted_whql_chain(&signer, &issuer, &root_subject);
         if policy == SignaturePolicy::RequireWhql && !whql {
             return Err(IntegrityError::UntrustedSigner {
                 path: subject.as_path().to_path_buf(),
@@ -655,14 +658,34 @@ struct SignatureData {
     signature: Option<SignatureResult>,
 }
 
-/// Confere se o `Subject` X.509 contém exatamente `CN=<expected>` (delimitado por início/`,` e fim/`,`
-/// em vez de simples substring, evitando falsificações como `CN=Fake Microsoft ...`).
-fn has_exact_cn(subject: &str, expected: &str) -> bool {
+/// Confere se o `Subject` X.509 contém um RDN `CN=` satisfazendo `predicate`
+/// (delimitado por início/`,` e fim/`,` em vez de substring solta).
+fn cn_matches(subject: &str, predicate: impl Fn(&str) -> bool) -> bool {
     subject.split(',').any(|rdn| {
         rdn.trim()
             .strip_prefix("CN=")
-            .is_some_and(|val| val.trim().trim_matches('"') == expected)
+            .is_some_and(|val| predicate(val.trim().trim_matches('"')))
     })
+}
+
+/// Valida toda a cadeia WHQL/Atestação da Microsoft:
+/// - folha com `CN=Microsoft Windows Hardware Compatibility Publisher`;
+/// - emissor com `CN` oficial da Microsoft (ex.: `Microsoft Windows Third Party Component CA ...`);
+/// - raiz da cadeia **obrigatória** (não vazia) com `CN` oficial de CA raiz da Microsoft.
+fn is_trusted_whql_chain(signer: &str, issuer: &str, root_subject: &str) -> bool {
+    let valid_signer = cn_matches(signer, |cn| cn == WHQL_SIGNER);
+    let valid_issuer = cn_matches(issuer, |cn| {
+        cn.starts_with("Microsoft Windows ")
+            || cn.starts_with("Microsoft Code Signing ")
+            || cn.starts_with("Microsoft Root ")
+    });
+    let valid_root = !root_subject.trim().is_empty()
+        && cn_matches(root_subject, |cn| {
+            cn.starts_with("Microsoft Root Certificate Authority")
+                || cn.starts_with("Microsoft Identity Verification Root Certificate Authority")
+                || cn.starts_with("Microsoft ECC Root Certificate Authority")
+        });
+    valid_signer && valid_issuer && valid_root
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -936,6 +959,39 @@ pub(crate) mod tests {
         assert!(matches!(
             &actions[..],
             [PrivilegedAction::Windows(WindowsAction::RestoreDriver { remove: Some(new), .. })] if new.as_str() == "oem57.inf"
+        ));
+    }
+
+    #[test]
+    fn whql_chain_validation_enforces_exact_microsoft_root_and_issuer() {
+        let signer =
+            "CN=Microsoft Windows Hardware Compatibility Publisher, O=Microsoft Corporation";
+        assert!(is_trusted_whql_chain(
+            signer,
+            "CN=Microsoft Windows Third Party Component CA 2014, O=Microsoft Corporation",
+            "CN=Microsoft Root Certificate Authority 2010, O=Microsoft Corporation"
+        ));
+        // Root vazio (X509Chain.Build falhou) deve ser recusado.
+        assert!(!is_trusted_whql_chain(
+            signer,
+            "CN=Microsoft Windows Third Party Component CA 2014, O=Microsoft Corporation",
+            ""
+        ));
+        // CN forjado contendo "Microsoft" sem ser Root CA da Microsoft deve ser recusado.
+        assert!(!is_trusted_whql_chain(
+            signer,
+            "CN=Evil Microsoft Spoof CA, O=Attacker",
+            "CN=Microsoft Fake Root, O=Attacker"
+        ));
+        assert!(!is_trusted_whql_chain(
+            signer,
+            "CN=Microsoft Windows Third Party Component CA 2014",
+            "CN=SelfSigned, O=Microsoft Impostor"
+        ));
+        assert!(!is_trusted_whql_chain(
+            "CN=Attacker, O=Microsoft Windows Hardware Compatibility Publisher",
+            "CN=Microsoft Windows Third Party Component CA 2014",
+            "CN=Microsoft Root Certificate Authority 2010"
         ));
     }
 }

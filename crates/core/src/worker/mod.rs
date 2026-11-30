@@ -253,7 +253,10 @@ struct RunLock {
 
 impl RunLock {
     fn acquire(root: &str) -> Result<Self> {
-        let path = PathBuf::from(root).join("worker.lock");
+        let root_path = PathBuf::from(root);
+        fsutil::ensure_no_links(&root_path)?;
+        fsutil::create_dir_checked(&root_path, false)?;
+        let path = root_path.join("worker.lock");
         if let Ok(meta) = std::fs::symlink_metadata(&path)
             && fsutil::is_link(&meta)
         {
@@ -268,7 +271,19 @@ impl RunLock {
             use std::os::unix::fs::OpenOptionsExt;
             opts.custom_flags(libc::O_NOFOLLOW);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        }
         let mut file = opts.open(&path).map_err(fsutil::io_error(&path))?;
+        let meta = file.metadata().map_err(fsutil::io_error(&path))?;
+        if fsutil::is_link(&meta) {
+            return Err(CoreError::Policy(
+                "worker.lock é um link simbólico ou junção; recusado".into(),
+            ));
+        }
         match file.try_lock() {
             Ok(()) => {
                 let _ = file.set_len(0);
@@ -459,6 +474,17 @@ async fn run(input: WorkerInput) -> ExitCode {
         system: &probe.system,
         audit: Some(&*audit),
     };
+    let _lock = match RunLock::acquire(&paths.root) {
+        Ok(lock) => lock,
+        Err(err) => {
+            eprintln!("não foi possível obter exclusividade de execução: {err}");
+            if channel.run_dir.is_none() {
+                let _ = channel.finish(&rejected(fallback_id, err.to_string()));
+                return ExitCode::SUCCESS;
+            }
+            return ExitCode::from(exit::SECURE_STORE);
+        }
+    };
     if let Err(err) = executor.bootstrap(&ctx).await {
         eprintln!("a pasta protegida não pôde ser preparada: {err}");
         // Linux: o relatório vai pelo stdout, que não depende da pasta.
@@ -480,6 +506,7 @@ async fn run(input: WorkerInput) -> ExitCode {
     let report = match prepare(&input, &bytes, &executor, &*backend, &probe.system.host) {
         Err(reason) => {
             let record = AuditRecord {
+                plan_id: (fallback_id.0 != Uuid::nil()).then_some(fallback_id),
                 elevated: true,
                 ..AuditRecord::now(AuditEvent::PlanRejected {
                     reason: reason.clone(),
@@ -488,15 +515,12 @@ async fn run(input: WorkerInput) -> ExitCode {
             let _ = audit.record(&record);
             rejected(fallback_id, reason)
         }
-        Ok(plan) => match RunLock::acquire(&paths.root) {
-            Err(err) => rejected(plan.id, err.to_string()),
-            Ok(_lock) => {
-                runner.set_plan_id(Some(plan.id));
-                let out = executor.run(&plan, &ctx).await;
-                runner.set_plan_id(None);
-                out
-            }
-        },
+        Ok(plan) => {
+            runner.set_plan_id(Some(plan.id));
+            let out = executor.run(&plan, &ctx).await;
+            runner.set_plan_id(None);
+            out
+        }
     };
     match channel.finish(&report) {
         Ok(()) => ExitCode::SUCCESS,
