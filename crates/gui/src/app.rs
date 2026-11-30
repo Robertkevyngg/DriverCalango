@@ -7,7 +7,9 @@ use std::str::FromStr;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, CornerRadius, Frame, Margin, Pos2, Rect, RichText, Stroke, Ui};
+use eframe::egui::{
+    self, Color32, CornerRadius, CursorIcon, Frame, Margin, Pos2, Rect, RichText, Stroke, Ui,
+};
 use egui_extras::{Column, TableBuilder};
 use tokio_util::sync::CancellationToken;
 
@@ -33,7 +35,7 @@ use calango_core::validate::OemInf;
 
 use crate::i18n::{Language, ResolvedLang, tr};
 use crate::settings::Settings;
-use crate::tasks::{self, Msg, PlanKind, Planned, Services, Tasks};
+use crate::tasks::{self, AvailableRelease, Msg, PlanKind, Planned, Services, Tasks};
 use crate::theme::{self, DeviceIcon, TabIcon, ThemeMode, UiScale};
 
 const TOAST_TTL_SECS: f32 = 6.0;
@@ -144,6 +146,47 @@ impl Tab {
     }
 }
 
+#[derive(Debug, Default)]
+struct ScanMetrics {
+    without_driver: usize,
+    optional_helpers: usize,
+    errors: usize,
+    old_drivers: Vec<diagnostics::OldDriverFinding>,
+}
+
+impl ScanMetrics {
+    fn from_report(report: &ScanReport) -> Self {
+        let platform = report.system.platform;
+        let mut without_driver = 0usize;
+        let mut optional_helpers = 0usize;
+        let mut errors = 0usize;
+        for d in &report.inventory.devices {
+            match d.status {
+                DeviceStatus::NoDriver => {
+                    if driver_lookup::is_likely_optional(platform, d) {
+                        optional_helpers += 1;
+                    } else {
+                        without_driver += 1;
+                    }
+                }
+                DeviceStatus::Error { .. } => errors += 1,
+                _ => {}
+            }
+        }
+        let old_drivers = diagnostics::find_old_drivers(report, diagnostics::current_utc_date(), 2);
+        Self {
+            without_driver,
+            optional_helpers,
+            errors,
+            old_drivers,
+        }
+    }
+
+    const fn problems(&self) -> usize {
+        self.without_driver + self.errors
+    }
+}
+
 pub struct App {
     tasks: Tasks,
     rx: Receiver<Msg>,
@@ -156,7 +199,12 @@ pub struct App {
     progress_steps: Option<(usize, usize)>,
     /// Progresso de download da autoatualização (`baixado`, `total`).
     self_update_progress: Option<(u64, u64)>,
+    /// Evita empilhar diálogos nativos de seleção de pasta.
+    picker_open: bool,
     report: Option<ScanReport>,
+    metrics: ScanMetrics,
+    /// Regressões detectadas automaticamente após uma atualização (`backup_id`, lista).
+    regressions: Option<(Option<BackupId>, Vec<diagnostics::RegressionFinding>)>,
     search: Option<UpdateSearch>,
     selected: BTreeSet<String>,
     updates_filter: String,
@@ -172,7 +220,6 @@ pub struct App {
     log_copied: bool,
     copied_path: Option<String>,
     planned: Option<Planned>,
-    outcome: Option<UpdateOutcome>,
     backups: Vec<BackupSummary>,
     history: Vec<HistoryEntry>,
     schedule_status: Option<ScheduleStatus>,
@@ -180,7 +227,7 @@ pub struct App {
     diff_modal: Option<ScanDiff>,
     log: Vec<String>,
     notice: Option<(bool, String, Instant)>,
-    release: Option<calango_updater::Release>,
+    release: Option<AvailableRelease>,
     show_release_notes: bool,
     brand_icon: egui::TextureHandle,
 }
@@ -248,23 +295,50 @@ fn device_icon_color(class: &DeviceClass, mode: ThemeMode) -> Color32 {
     match class {
         DeviceClass::Display => p.accent_primary,
         DeviceClass::Network | DeviceClass::Wireless | DeviceClass::Bluetooth => p.accent_secondary,
-        DeviceClass::Audio => theme::LEONIDA_VIOLET,
-        DeviceClass::Storage => {
-            if p.is_light {
-                Color32::from_rgb(186, 108, 0)
-            } else {
-                theme::SUNSET_GOLD
-            }
-        }
-        DeviceClass::UsbController => {
-            if p.is_light {
-                Color32::from_rgb(16, 148, 98)
-            } else {
-                theme::PALM_MINT
-            }
-        }
-        DeviceClass::Firmware => theme::SUNSET_CORAL,
+        DeviceClass::Audio => p.violet,
+        DeviceClass::Storage => p.warn,
+        DeviceClass::UsbController => p.ok,
+        DeviceClass::Firmware => p.warn_strong,
         _ => p.text_muted,
+    }
+}
+
+fn regression_detail(kind: &diagnostics::RegressionKind, lang: ResolvedLang) -> String {
+    match kind {
+        diagnostics::RegressionKind::DeviceError { code } => {
+            if let Some(hint) =
+                diagnostics::windows_error_explanation(*code, lang == ResolvedLang::PtBr)
+            {
+                format!(
+                    "{} {code}: {hint}",
+                    tr(lang, "erro de dispositivo", "device error")
+                )
+            } else {
+                format!("{} {code}", tr(lang, "erro de dispositivo", "device error"))
+            }
+        }
+        diagnostics::RegressionKind::LostDriver => tr(
+            lang,
+            "estava OK e ficou sem driver após a atualização",
+            "was OK and lost its driver after updating",
+        )
+        .into(),
+        diagnostics::RegressionKind::DeviceRemoved => tr(
+            lang,
+            "hardware crítico desapareceu do sistema após a atualização",
+            "critical hardware disappeared from the system after updating",
+        )
+        .into(),
+    }
+}
+
+fn device_status_text(status: &DeviceStatus, lang: ResolvedLang) -> String {
+    match status {
+        DeviceStatus::Ok => "OK".into(),
+        DeviceStatus::NoDriver => tr(lang, "sem driver", "no driver").into(),
+        DeviceStatus::Disabled => tr(lang, "desativado", "disabled").into(),
+        DeviceStatus::Error { code } => format!("{} {code}", tr(lang, "erro", "error")),
+        DeviceStatus::Unknown => tr(lang, "desconhecido", "unknown").into(),
     }
 }
 
@@ -272,14 +346,16 @@ fn status_badge(
     ui: &mut Ui,
     status: &DeviceStatus,
     optional: bool,
-    vice: bool,
+    mode: ThemeMode,
     lang: ResolvedLang,
 ) {
+    let p = mode.palette();
+    let vice = mode.is_stylized();
     let (label, color) = match status {
-        DeviceStatus::Ok => ("OK", theme::PALM_MINT),
-        DeviceStatus::NoDriver if optional => (tr(lang, "AUXILIAR", "HELPER"), theme::VICE_CYAN),
-        DeviceStatus::NoDriver => (tr(lang, "SEM DRIVER", "NO DRIVER"), theme::SUNSET_GOLD),
-        DeviceStatus::Disabled => (tr(lang, "desativado", "disabled"), theme::TEXT_DIM),
+        DeviceStatus::Ok => ("OK", p.ok),
+        DeviceStatus::NoDriver if optional => (tr(lang, "AUXILIAR", "HELPER"), p.info),
+        DeviceStatus::NoDriver => (tr(lang, "SEM DRIVER", "NO DRIVER"), p.warn),
+        DeviceStatus::Disabled => (tr(lang, "desativado", "disabled"), p.text_dim),
         DeviceStatus::Error { code } => {
             let text = format!("{} {code}", tr(lang, "ERRO", "ERROR"));
             let resp = ui
@@ -287,9 +363,9 @@ fn status_badge(
                     theme::pill(
                         ui,
                         &text,
-                        theme::HEAT_RED,
-                        theme::HEAT_RED.gamma_multiply(0.18),
-                        theme::HEAT_RED.gamma_multiply(0.75),
+                        p.error,
+                        p.error.gamma_multiply(if p.is_light { 0.12 } else { 0.18 }),
+                        p.error.gamma_multiply(0.75),
                     );
                 })
                 .response;
@@ -300,14 +376,14 @@ fn status_badge(
             }
             return;
         }
-        DeviceStatus::Unknown => ("?", theme::TEXT_MUTED),
+        DeviceStatus::Unknown => ("?", p.text_muted),
     };
     if vice {
         theme::pill(
             ui,
             label,
             color,
-            color.gamma_multiply(0.16),
+            color.gamma_multiply(if p.is_light { 0.12 } else { 0.16 }),
             color.gamma_multiply(0.65),
         );
     } else {
@@ -315,18 +391,19 @@ fn status_badge(
     }
 }
 
-fn risk_badge(ui: &mut Ui, risk: RiskLevel, vice: bool, lang: ResolvedLang) {
+fn risk_badge(ui: &mut Ui, risk: RiskLevel, mode: ThemeMode, lang: ResolvedLang) {
+    let p = mode.palette();
     let (label, color) = match risk {
-        RiskLevel::Low => (tr(lang, "baixo", "low"), theme::PALM_MINT),
-        RiskLevel::Medium => (tr(lang, "médio", "medium"), theme::SUNSET_GOLD),
-        RiskLevel::High => (tr(lang, "ALTO", "HIGH"), theme::HEAT_RED),
+        RiskLevel::Low => (tr(lang, "baixo", "low"), p.ok),
+        RiskLevel::Medium => (tr(lang, "médio", "medium"), p.warn),
+        RiskLevel::High => (tr(lang, "ALTO", "HIGH"), p.error),
     };
-    if vice {
+    if mode.is_stylized() {
         theme::pill(
             ui,
             label,
             color,
-            color.gamma_multiply(0.16),
+            color.gamma_multiply(if p.is_light { 0.12 } else { 0.16 }),
             color.gamma_multiply(0.65),
         );
     } else {
@@ -334,14 +411,12 @@ fn risk_badge(ui: &mut Ui, risk: RiskLevel, vice: bool, lang: ResolvedLang) {
     }
 }
 
-fn reboot_badge(ui: &mut Ui, reboot: RebootRequirement, vice: bool, lang: ResolvedLang) {
+fn reboot_badge(ui: &mut Ui, reboot: RebootRequirement, mode: ThemeMode, lang: ResolvedLang) {
+    let p = mode.palette();
+    let vice = mode.is_stylized();
     match reboot {
         RebootRequirement::No => {
-            ui.label(RichText::new(tr(lang, "não", "no")).color(if vice {
-                theme::TEXT_DIM
-            } else {
-                Color32::GRAY
-            }));
+            ui.label(RichText::new(tr(lang, "não", "no")).color(p.text_dim));
         }
         RebootRequirement::Possible => {
             let label = tr(lang, "talvez", "maybe");
@@ -349,9 +424,9 @@ fn reboot_badge(ui: &mut Ui, reboot: RebootRequirement, vice: bool, lang: Resolv
                 theme::pill(
                     ui,
                     label,
-                    theme::SUNSET_GOLD,
-                    theme::SUNSET_GOLD.gamma_multiply(0.15),
-                    theme::SUNSET_GOLD.gamma_multiply(0.55),
+                    p.warn,
+                    p.warn.gamma_multiply(if p.is_light { 0.12 } else { 0.15 }),
+                    p.warn.gamma_multiply(0.55),
                 );
             } else {
                 ui.label(label);
@@ -363,34 +438,49 @@ fn reboot_badge(ui: &mut Ui, reboot: RebootRequirement, vice: bool, lang: Resolv
                 theme::pill(
                     ui,
                     label,
-                    theme::SUNSET_CORAL,
-                    theme::SUNSET_CORAL.gamma_multiply(0.18),
-                    theme::SUNSET_CORAL.gamma_multiply(0.75),
+                    p.warn_strong,
+                    p.warn_strong
+                        .gamma_multiply(if p.is_light { 0.12 } else { 0.18 }),
+                    p.warn_strong.gamma_multiply(0.75),
                 );
             } else {
-                ui.label(RichText::new(label).color(theme::SUNSET_CORAL));
+                ui.label(RichText::new(label).color(p.warn_strong));
             }
         }
     }
 }
 
-fn outcome_text(outcome: &PlanOutcome) -> String {
+fn outcome_text(outcome: &PlanOutcome, lang: ResolvedLang) -> String {
     match outcome {
-        PlanOutcome::Completed => "concluído".into(),
-        PlanOutcome::PartiallyCompleted => "concluído em parte".into(),
-        PlanOutcome::Aborted { reason } => format!("interrompido: {reason}"),
-        PlanOutcome::Cancelled => "cancelado".into(),
-        PlanOutcome::Rejected { reason } => format!("recusado: {reason}"),
+        PlanOutcome::Completed => tr(lang, "concluído", "completed").into(),
+        PlanOutcome::PartiallyCompleted => {
+            tr(lang, "concluído em parte", "partially completed").into()
+        }
+        PlanOutcome::Aborted { reason } => {
+            format!("{}: {reason}", tr(lang, "interrompido", "aborted"))
+        }
+        PlanOutcome::Cancelled => tr(lang, "cancelado", "cancelled").into(),
+        PlanOutcome::Rejected { reason } => {
+            format!("{}: {reason}", tr(lang, "recusado", "rejected"))
+        }
     }
 }
 
-fn restore_point_text(status: &RestorePointStatus) -> String {
+fn restore_point_text(status: &RestorePointStatus, lang: ResolvedLang) -> String {
     match status {
         RestorePointStatus::NotApplicable => "-".into(),
-        RestorePointStatus::Created { sequence_number } => format!("criado (nº {sequence_number})"),
-        RestorePointStatus::SkippedFrequencyLimit => "não criado (limite de 24 h)".into(),
-        RestorePointStatus::Disabled => "desativado".into(),
-        RestorePointStatus::Failed { message } => format!("falhou: {message}"),
+        RestorePointStatus::Created { sequence_number } => format!(
+            "{} ({}{sequence_number})",
+            tr(lang, "criado", "created"),
+            tr(lang, "nº ", "#")
+        ),
+        RestorePointStatus::SkippedFrequencyLimit => {
+            tr(lang, "não criado (limite de 24 h)", "skipped (24h limit)").into()
+        }
+        RestorePointStatus::Disabled => tr(lang, "desativado", "disabled").into(),
+        RestorePointStatus::Failed { message } => {
+            format!("{}: {message}", tr(lang, "falhou", "failed"))
+        }
     }
 }
 
@@ -470,7 +560,10 @@ impl App {
             busy: None,
             progress_steps: None,
             self_update_progress: None,
+            picker_open: false,
             report: None,
+            metrics: ScanMetrics::default(),
+            regressions: None,
             search: None,
             selected: BTreeSet::new(),
             updates_filter: String::new(),
@@ -486,7 +579,6 @@ impl App {
             log_copied: false,
             copied_path: None,
             planned: None,
-            outcome: None,
             backups: Vec::new(),
             history: Vec::new(),
             schedule_status: None,
@@ -498,7 +590,15 @@ impl App {
             show_release_notes: false,
             brand_icon,
         };
-        app.start("Lendo dispositivos e drivers…", tasks::scan);
+        let lang = app.lang();
+        app.start(
+            tr(
+                lang,
+                "Lendo dispositivos e drivers…",
+                "Scanning devices and drivers…",
+            ),
+            tasks::scan,
+        );
         app.tasks.spawn_blocking(tasks::list_backups);
         let history_paths = app.user_paths.clone();
         app.tasks
@@ -512,6 +612,11 @@ impl App {
             app.tasks.spawn_blocking(|| tasks::check_self_update(false));
         }
         Ok(app)
+    }
+
+    fn set_report(&mut self, report: ScanReport) {
+        self.metrics = ScanMetrics::from_report(&report);
+        self.report = Some(report);
     }
 
     const fn theme_mode(&self) -> ThemeMode {
@@ -554,6 +659,7 @@ impl App {
     }
 
     fn handle(&mut self, msg: Msg) {
+        let lang = self.lang();
         let finished = !matches!(
             msg,
             Msg::Progress(_)
@@ -565,8 +671,9 @@ impl App {
                 | Msg::Info(_)
                 | Msg::FolderPicked(_)
                 | Msg::ExportTargetPicked(_, _)
+                | Msg::DriversStaged(_)
                 | Msg::History(_)
-                | Msg::Schedule(_)
+                | Msg::Schedule { .. }
                 | Msg::Diff(_)
                 | Msg::KitVerified(_)
         );
@@ -575,14 +682,44 @@ impl App {
             self.progress_steps = None;
         }
         match msg {
-            Msg::Scanned(Ok(report)) => {
+            Msg::Scanned {
+                result: Ok(report),
+                post_apply,
+            } => {
                 let report = *report;
                 self.log.push(format!(
                     "Scan: {} dispositivo(s), {} aviso(s)",
                     report.inventory.devices.len(),
                     report.warnings.len()
                 ));
-                self.report = Some(report);
+                self.set_report(report);
+                if let Some((backup_id, regressions)) = post_apply {
+                    if regressions.is_empty() {
+                        self.regressions = None;
+                    } else {
+                        let count = regressions.len();
+                        for r in &regressions {
+                            self.log.push(format!(
+                                "aviso: regressão pós-atualização em {}: {}",
+                                r.device_name,
+                                regression_detail(&r.kind, lang)
+                            ));
+                        }
+                        self.regressions = Some((backup_id, regressions));
+                        self.tab = Tab::Overview;
+                        self.set_notice(
+                            false,
+                            format!(
+                                "{count} {}",
+                                tr(
+                                    lang,
+                                    "regressão(ões) detectada(s) após a atualização — veja o alerta na Visão geral para desfazer.",
+                                    "regression(s) detected after updating — check Overview to roll back."
+                                )
+                            ),
+                        );
+                    }
+                }
             }
             Msg::Updates(Ok(found)) => {
                 let (report, search) = *found;
@@ -595,11 +732,12 @@ impl App {
                     .map(|c| c.id.clone())
                     .collect();
                 self.updates_source_filter = None;
+                self.detail_candidate = None;
                 self.log.push(format!(
                     "Atualizações: {} encontrada(s)",
                     search.candidates.len()
                 ));
-                self.report = Some(report);
+                self.set_report(report);
                 self.search = Some(search);
                 self.tab = Tab::Updates;
             }
@@ -618,52 +756,81 @@ impl App {
                     if let Some((done, total)) = &mut self.progress_steps {
                         *done = (*done + 1).min(*total);
                     }
-                    self.log
-                        .push(format!("  {:>3}  {}", action_id + 1, status_label(status)));
+                    self.log.push(format!(
+                        "  {:>3}  {}",
+                        action_id + 1,
+                        status_label(status, lang)
+                    ));
                 }
                 ProgressEvent::Warning { message } => self.log.push(format!("aviso: {message}")),
             },
             Msg::Applied(Ok(outcome)) => {
                 for (title, report) in [
-                    ("Sistema", &outcome.elevated),
-                    ("Aplicativos", &outcome.user),
+                    (tr(lang, "Sistema", "System"), &outcome.elevated),
+                    (tr(lang, "Aplicativos", "Apps"), &outcome.user),
                 ] {
                     if let Some(report) = report {
                         self.log
-                            .push(format!("{title}: {}", outcome_text(&report.outcome)));
+                            .push(format!("{title}: {}", outcome_text(&report.outcome, lang)));
                     }
                 }
-                self.set_notice(outcome.succeeded(), summary(&outcome));
-                self.outcome = Some(outcome);
+                let backup_id = outcome.elevated.as_ref().and_then(|r| r.backup.clone());
+                let pre_apply_report = self.report.clone();
+                self.set_notice(outcome.succeeded(), summary(&outcome, lang));
                 self.planned = None;
+                self.search = None;
+                self.selected.clear();
+                self.detail_candidate = None;
                 self.driver_store = None;
                 self.tasks.spawn_blocking(tasks::list_backups);
                 let history_paths = self.user_paths.clone();
                 self.tasks
                     .spawn_blocking(move || tasks::load_audit_history(history_paths));
-                self.start("Atualizando o inventário…", tasks::scan);
+                self.start(
+                    tr(
+                        lang,
+                        "Atualizando inventário e checando regressões…",
+                        "Refreshing inventory and checking for regressions…",
+                    ),
+                    move |services, ctx| {
+                        tasks::scan_after_apply(services, pre_apply_report, backup_id, ctx)
+                    },
+                );
             }
             Msg::Backups(Ok(list)) => self.backups = list,
             Msg::History(entries) => self.history = entries,
-            Msg::Schedule(Ok(status)) => {
-                let user_triggered =
-                    self.tab == Tab::Settings && self.schedule_status.as_ref() != Some(&status);
-                if user_triggered {
+            Msg::Schedule {
+                manual,
+                result: Ok(status),
+            } => {
+                if manual {
                     let msg = if status.enabled {
-                        status
-                            .detail
-                            .clone()
-                            .unwrap_or_else(|| "Agendamento automático ativado.".into())
+                        status.detail.clone().unwrap_or_else(|| {
+                            tr(
+                                lang,
+                                "Agendamento automático ativado.",
+                                "Automatic schedule enabled.",
+                            )
+                            .into()
+                        })
                     } else {
-                        "Agendamento automático desativado.".into()
+                        tr(
+                            lang,
+                            "Agendamento automático desativado.",
+                            "Automatic schedule disabled.",
+                        )
+                        .into()
                     };
                     self.set_notice(true, msg);
                 }
                 self.schedule_status = Some(status);
             }
-            Msg::Schedule(Err(err)) => {
+            Msg::Schedule {
+                manual,
+                result: Err(err),
+            } => {
                 tracing::info!(error = %err, "agendamento indisponível");
-                if self.tab == Tab::Settings {
+                if manual {
                     self.set_notice(false, err);
                 }
             }
@@ -676,8 +843,11 @@ impl App {
             }
             Msg::Diff(Ok(diff)) => self.diff_modal = Some(*diff),
             Msg::Diff(Err(err)) => self.set_notice(false, err),
-            Msg::KitVerified(Ok(None)) => {}
+            Msg::KitVerified(Ok(None)) => {
+                self.picker_open = false;
+            }
             Msg::KitVerified(Ok(Some(kit))) => {
+                self.picker_open = false;
                 self.log.push(format!(
                     "Kit de Formatação verificado (SHA-256 OK): {} ({} arquivo(s), {} driver(s))",
                     kit.manifest.id, kit.verified_files, kit.exported_drivers
@@ -687,7 +857,7 @@ impl App {
                 {
                     self.settings.inf_dir = drivers_dir.to_string_lossy().into_owned();
                     self.settings
-                        .save(self.user_paths.as_ref().map(|p| p.config.as_path()));
+                        .save_gui_only(self.user_paths.as_ref().map(|p| p.config.as_path()));
                     self.set_notice(
                         true,
                         format!(
@@ -697,8 +867,12 @@ impl App {
                         ),
                     );
                     self.start(
-                        "Analisando drivers do Kit de Formatação (WHQL)…",
-                        tasks::find_updates,
+                        tr(
+                            lang,
+                            "Analisando drivers do Kit de Formatação (WHQL)…",
+                            "Scanning Formatting Kit drivers (WHQL)…",
+                        ),
+                        tasks::find_updates_restore_kit,
                     );
                 } else {
                     for entry in &kit.manifest.entries {
@@ -715,51 +889,96 @@ impl App {
                     );
                 }
             }
-            Msg::KitVerified(Err(err)) => self.set_notice(false, err),
+            Msg::KitVerified(Err(err)) => {
+                self.picker_open = false;
+                self.set_notice(false, err);
+            }
+            Msg::DriversStaged(Ok(dir)) => {
+                self.settings.inf_dir = dir.to_string_lossy().into_owned();
+                self.settings
+                    .save_gui_only(self.user_paths.as_ref().map(|p| p.config.as_path()));
+                self.set_notice(
+                    true,
+                    format!(
+                        "{} {}",
+                        tr(lang, "Pasta de drivers carregada:", "Driver folder loaded:"),
+                        dir.display()
+                    ),
+                );
+                if self.busy.is_none() {
+                    self.start(
+                        tr(
+                            lang,
+                            "Analisando drivers arrastados (WHQL)…",
+                            "Scanning dropped drivers (WHQL)…",
+                        ),
+                        tasks::find_updates,
+                    );
+                }
+            }
+            Msg::DriversStaged(Err(err)) => self.set_notice(false, err),
             Msg::SelfUpdateProgress(done, total) => {
                 self.self_update_progress = Some((done, total));
             }
             Msg::SelfUpdateInstalled(result) => {
                 self.self_update_progress = None;
+                if result.is_ok() {
+                    self.release = None;
+                    self.show_release_notes = false;
+                }
                 self.set_notice(result.is_ok(), result.unwrap_or_else(|e| e));
             }
             Msg::Verified(result) | Msg::Info(result) => {
                 self.set_notice(result.is_ok(), result.unwrap_or_else(|e| e));
             }
-            Msg::FolderPicked(Some(path)) => {
-                self.settings.inf_dir = path;
-                self.settings
-                    .save(self.user_paths.as_ref().map(|p| p.config.as_path()));
+            Msg::FolderPicked(picked) => {
+                self.picker_open = false;
+                if let Some(path) = picked {
+                    self.settings.inf_dir = path;
+                    self.settings
+                        .save_gui_only(self.user_paths.as_ref().map(|p| p.config.as_path()));
+                }
             }
-            Msg::FolderPicked(None) | Msg::ExportTargetPicked(_, None) => {}
-            Msg::ExportTargetPicked(id, Some(dir)) => {
-                let report = self.report.clone();
-                self.log
-                    .push(format!("— Exportando Kit de Formatação ({id})…"));
-                self.tasks.spawn_blocking(move || {
-                    tasks::export_backup_kit(id, PathBuf::from(dir), report)
-                });
+            Msg::ExportTargetPicked(id, picked) => {
+                self.picker_open = false;
+                if let Some(dir) = picked {
+                    let report = self.report.clone();
+                    self.log
+                        .push(format!("— Exportando Kit de Formatação ({id})…"));
+                    self.tasks.spawn_blocking(move || {
+                        tasks::export_backup_kit(id, PathBuf::from(dir), report)
+                    });
+                }
             }
             Msg::SelfUpdate {
                 manual,
-                result: Ok(release),
+                result: Ok(available),
             } => {
-                if let Some(rel) = release {
+                if let Some(avail) = available {
                     if manual {
                         self.set_notice(
                             true,
-                            format!("Nova versão disponível: DriverCalango {}", rel.version),
+                            format!(
+                                "{}: DriverCalango {}",
+                                tr(lang, "Nova versão disponível", "New version available"),
+                                avail.release.version
+                            ),
                         );
                     }
-                    self.release = Some(rel);
+                    self.release = Some(avail);
                 } else {
                     self.release = None;
                     if manual {
                         self.set_notice(
                             true,
                             format!(
-                                "DriverCalango {} já está na versão mais recente.",
-                                env!("CARGO_PKG_VERSION")
+                                "DriverCalango {} {}",
+                                env!("CARGO_PKG_VERSION"),
+                                tr(
+                                    lang,
+                                    "já está na versão mais recente.",
+                                    "is already up to date."
+                                )
                             ),
                         );
                     }
@@ -773,11 +992,20 @@ impl App {
                 if manual {
                     self.set_notice(
                         false,
-                        format!("Não foi possível verificar atualizações: {err}"),
+                        format!(
+                            "{}: {err}",
+                            tr(
+                                lang,
+                                "Não foi possível verificar atualizações",
+                                "Failed to check for updates"
+                            )
+                        ),
                     );
                 }
             }
-            Msg::Scanned(Err(err))
+            Msg::Scanned {
+                result: Err(err), ..
+            }
             | Msg::Updates(Err(err))
             | Msg::Planned(Err(err))
             | Msg::Applied(Err(err))
@@ -816,17 +1044,12 @@ impl App {
                         );
                     }
                     if report.capabilities.reboot_required == Some(true) {
-                        let amber = if p.is_light {
-                            Color32::from_rgb(186, 108, 0)
-                        } else {
-                            theme::SUNSET_GOLD
-                        };
                         theme::pill(
                             ui,
                             tr(lang, "⚠ REINÍCIO PENDENTE", "⚠ REBOOT REQUIRED"),
-                            amber,
-                            amber.gamma_multiply(0.16),
-                            amber.gamma_multiply(0.70),
+                            p.warn,
+                            p.warn.gamma_multiply(if p.is_light { 0.14 } else { 0.16 }),
+                            p.warn.gamma_multiply(0.70),
                         );
                     }
                 } else {
@@ -844,15 +1067,15 @@ impl App {
                         let frac = done as f32 / total as f32;
                         let step_label = format!("{done}/{total}");
                         ui.allocate_ui(egui::vec2(140.0, 22.0), |ui| {
-                            theme::progress_bar(ui, frac, &step_label, vice);
+                            theme::progress_bar(ui, frac, &step_label, mode);
                         });
                     }
                     ui.label(RichText::new(label.as_str()).color(if p.is_light {
                         p.accent_primary
                     } else if vice {
-                        theme::SUNSET_GOLD
+                        p.warn
                     } else {
-                        Color32::LIGHT_GRAY
+                        p.text_muted
                     }));
                     ui.spinner();
                 } else {
@@ -860,7 +1083,7 @@ impl App {
                         ui,
                         tr(lang, "Buscar atualizações", "Check updates"),
                         true,
-                        vice,
+                        mode,
                     )
                     .clicked()
                     {
@@ -873,7 +1096,7 @@ impl App {
                             tasks::find_updates,
                         );
                     }
-                    if theme::cyan_button(ui, tr(lang, "Escanear", "Scan"), vice).clicked() {
+                    if theme::cyan_button(ui, tr(lang, "Escanear", "Scan"), true, mode).clicked() {
                         self.start(
                             tr(
                                 lang,
@@ -887,7 +1110,11 @@ impl App {
             });
         });
 
-        if let Some(release) = self.release.clone() {
+        if let Some(AvailableRelease {
+            release,
+            can_install,
+        }) = self.release.clone()
+        {
             ui.add_space(6.0);
             Frame::new()
                 .fill(p.accent_secondary.gamma_multiply(0.12))
@@ -921,34 +1148,53 @@ impl App {
                             {
                                 self.show_release_notes = !self.show_release_notes;
                             }
-                            if theme::gradient_button(
-                                ui,
-                                tr(lang, "Instalar atualização", "Install update"),
-                                true,
-                                vice,
-                            )
-                            .clicked()
-                            {
-                                self.release = None;
-                                self.show_release_notes = false;
-                                self.self_update_progress = Some((0, 0));
-                                self.log
-                                    .push("— Instalando a versão nova do DriverCalango…".into());
-                                self.tasks.spawn_blocking_with_tx(move |tx, egui| {
-                                    tasks::install_self_update(release, tx, egui)
-                                });
+                            match &can_install {
+                                Ok(()) => {
+                                    let installing = self.self_update_progress.is_some();
+                                    if theme::gradient_button(
+                                        ui,
+                                        tr(lang, "Instalar atualização", "Install update"),
+                                        !installing,
+                                        mode,
+                                    )
+                                    .clicked()
+                                    {
+                                        self.show_release_notes = false;
+                                        self.self_update_progress = Some((0, 0));
+                                        self.log.push(
+                                            "— Instalando a versão nova do DriverCalango…".into(),
+                                        );
+                                        let rel = release.clone();
+                                        self.tasks.spawn_blocking_with_tx(move |tx, egui| {
+                                            tasks::install_self_update(rel, tx, egui)
+                                        });
+                                    }
+                                }
+                                Err(reason) => {
+                                    if theme::cyan_button(
+                                        ui,
+                                        tr(lang, "Abrir página ↗", "Open release ↗"),
+                                        true,
+                                        mode,
+                                    )
+                                    .on_hover_text(reason)
+                                    .clicked()
+                                    {
+                                        ui.ctx().open_url(egui::OpenUrl::new_tab(&release.page));
+                                    }
+                                }
                             }
                         });
                     });
                     if self.show_release_notes
-                        && let Some(notes) = &self.release.as_ref().and_then(|r| r.notes.as_ref())
+                        && let Some(notes) = &release.notes
                     {
                         ui.add_space(6.0);
                         ui.separator();
                         egui::ScrollArea::vertical()
                             .max_height(130.0)
                             .show(ui, |ui| {
-                                ui.label(RichText::new(*notes).small().color(p.text_muted));
+                                ui.label(RichText::new(notes).small().color(p.text_muted));
                             });
                     }
                 });
@@ -982,7 +1228,7 @@ impl App {
                     .to_owned(),
                 )
             };
-            theme::progress_bar(ui, frac, &label, vice);
+            theme::progress_bar(ui, frac, &label, mode);
         }
     }
 
@@ -1010,23 +1256,11 @@ impl App {
 
         let platform = report.system.platform;
         let devices = &report.inventory.devices;
-        let mut without_driver = 0usize;
-        let mut optional_helpers = 0usize;
-        let mut errors = 0usize;
-        for d in devices {
-            match d.status {
-                DeviceStatus::NoDriver => {
-                    if driver_lookup::is_likely_optional(platform, d) {
-                        optional_helpers += 1;
-                    } else {
-                        without_driver += 1;
-                    }
-                }
-                DeviceStatus::Error { .. } => errors += 1,
-                _ => {}
-            }
-        }
-        let problems = without_driver + errors;
+        let without_driver = self.metrics.without_driver;
+        let optional_helpers = self.metrics.optional_helpers;
+        let errors = self.metrics.errors;
+        let problems = self.metrics.problems();
+        let broken_dkms = &report.inventory.broken_dkms_modules;
         let pending_updates = self.search.as_ref().map_or(0usize, |s| {
             s.candidates
                 .iter()
@@ -1035,33 +1269,26 @@ impl App {
         });
         let penalty = (errors.saturating_mul(18))
             .saturating_add(without_driver.saturating_mul(10))
+            .saturating_add(broken_dkms.len().saturating_mul(12))
             .saturating_add(pending_updates.min(5).saturating_mul(3));
         let health_score = 100usize.saturating_sub(penalty) as u8;
         let (health_status, health_sub, health_accent) = if health_score >= 90 {
             (
                 tr(lang, "EXCELENTE", "EXCELLENT"),
                 tr(lang, "Saúde do sistema", "System health"),
-                if p.is_light {
-                    Color32::from_rgb(16, 148, 98)
-                } else {
-                    theme::PALM_MINT
-                },
+                p.ok,
             )
         } else if health_score >= 65 {
             (
                 tr(lang, "ATENÇÃO", "ATTENTION"),
                 tr(lang, "Há itens pendentes", "Items need attention"),
-                if p.is_light {
-                    Color32::from_rgb(186, 108, 0)
-                } else {
-                    theme::SUNSET_GOLD
-                },
+                p.warn,
             )
         } else {
             (
                 tr(lang, "CRÍTICO", "CRITICAL"),
                 tr(lang, "Erros de driver detectados", "Driver errors detected"),
-                theme::HEAT_RED,
+                p.error,
             )
         };
 
@@ -1089,9 +1316,13 @@ impl App {
                 )
             ),
         };
+        // Badges sobre o hero banner escuro sempre usam cores neon de alto contraste.
         let sb_badge = report.capabilities.secure_boot.map(|sb| {
             if sb {
-                ("SECURE BOOT ATIVO", theme::SUNSET_GOLD)
+                (
+                    tr(lang, "SECURE BOOT ATIVO", "SECURE BOOT ON"),
+                    theme::SUNSET_GOLD,
+                )
             } else {
                 ("SECURE BOOT OFF", theme::TEXT_MUTED)
             }
@@ -1111,7 +1342,7 @@ impl App {
         if let Some(sb) = sb_badge {
             badges.push(sb);
         }
-        if report.capabilities.power.is_some_and(|p| !p.on_ac) {
+        if report.capabilities.power.is_some_and(|pw| !pw.on_ac) {
             badges.push((tr(lang, "NA BATERIA", "ON BATTERY"), theme::SUNSET_GOLD));
         }
         if report.capabilities.reboot_required == Some(true) {
@@ -1120,7 +1351,10 @@ impl App {
                 theme::SUNSET_CORAL,
             ));
         }
-        let old_drivers = diagnostics::find_old_drivers(report, diagnostics::current_utc_date(), 2);
+        if report.system.distro.as_ref().is_some_and(|d| d.immutable) {
+            badges.push((tr(lang, "IMUTÁVEL", "IMMUTABLE"), theme::VICE_CYAN));
+        }
+        let old_drivers = &self.metrics.old_drivers;
         let cta = (self.search.is_none() && self.busy.is_none()).then_some(tr(
             lang,
             "Buscar atualizações agora",
@@ -1128,15 +1362,119 @@ impl App {
         ));
 
         let mut trigger_search = false;
+        let mut trigger_dkms_repair = false;
+        let mut rollback_regression_id: Option<BackupId> = None;
+        let mut dismiss_regressions = false;
         let mut jump_to_problems = false;
         let mut jump_tab: Option<Tab> = None;
         let mut export_report = false;
         let mut export_html = false;
         let mut compare_prev = false;
+        let can_mutate = self.busy.is_none();
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             if theme::paint_hero_banner(ui, mode, &headline, &subtitle, &badges, cta) {
                 trigger_search = true;
             }
+
+            // Alerta de regressão pós-atualização com 1 clique para rollback.
+            if let Some((backup_id, findings)) = &self.regressions
+                && !findings.is_empty()
+            {
+                ui.add_space(12.0);
+                Frame::new()
+                    .fill(p.error.gamma_multiply(if p.is_light { 0.08 } else { 0.14 }))
+                    .stroke(Stroke::new(1.5, p.error.gamma_multiply(0.75)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        theme::section_heading(
+                            ui,
+                            tr(
+                                lang,
+                                "⚠ Regressão detectada após a última atualização",
+                                "⚠ Regression detected after the last update",
+                            ),
+                            p.error,
+                            vice,
+                        );
+                        ui.add_space(6.0);
+                        for finding in findings {
+                            ui.label(
+                                RichText::new(format!(
+                                    "• {}: {}",
+                                    finding.device_name,
+                                    regression_detail(&finding.kind, lang)
+                                ))
+                                .color(p.text_main),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if let Some(id) = backup_id {
+                                let label = format!(
+                                    "{} ({id})…",
+                                    tr(lang, "Desfazer e restaurar backup", "Undo & restore backup")
+                                );
+                                if theme::danger_button(ui, &label, can_mutate, mode).clicked() {
+                                    rollback_regression_id = Some(id.clone());
+                                }
+                            }
+                            if ui.button(tr(lang, "Dispensar alerta", "Dismiss")).clicked() {
+                                dismiss_regressions = true;
+                            }
+                        });
+                    });
+            }
+
+            // Alerta de auto-reparo DKMS (Linux) quando há módulos ausentes no kernel atual.
+            if platform == Platform::Linux && !broken_dkms.is_empty() {
+                ui.add_space(12.0);
+                Frame::new()
+                    .fill(p.warn.gamma_multiply(if p.is_light { 0.08 } else { 0.12 }))
+                    .stroke(Stroke::new(1.2, p.warn.gamma_multiply(0.65)))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        theme::section_heading(
+                            ui,
+                            tr(
+                                lang,
+                                "Módulos DKMS ausentes para o kernel em execução",
+                                "DKMS modules missing for the running kernel",
+                            ),
+                            p.warn,
+                            vice,
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "{}: {}",
+                                tr(lang, "Módulos afetados", "Affected modules"),
+                                broken_dkms.join(", ")
+                            ))
+                            .color(p.text_main),
+                        );
+                        ui.add_space(6.0);
+                        if theme::cyan_button(
+                            ui,
+                            tr(
+                                lang,
+                                "Reparar módulos DKMS (com backup)…",
+                                "Repair DKMS modules (with backup)…",
+                            ),
+                            can_mutate,
+                            mode,
+                        )
+                        .clicked()
+                        {
+                            trigger_dkms_repair = true;
+                        }
+                    });
+            }
+
             ui.add_space(14.0);
 
             // Cartões KPI clicáveis em linha.
@@ -1157,11 +1495,7 @@ impl App {
                         visible.len().to_string(),
                         format!("{} driver(s) · {} app(s)", drivers.len(), apps.len()),
                         if visible.is_empty() {
-                            if p.is_light {
-                                Color32::from_rgb(16, 148, 98)
-                            } else {
-                                theme::PALM_MINT
-                            }
+                            p.ok
                         } else {
                             p.accent_primary
                         },
@@ -1170,22 +1504,16 @@ impl App {
                 None => (
                     "—".into(),
                     tr(lang, "clique em Buscar atualizações", "click Check updates").into(),
-                    theme::LEONIDA_VIOLET,
+                    p.violet,
                 ),
             };
 
             let problem_color = if errors > 0 {
-                theme::HEAT_RED
+                p.error
             } else if without_driver > 0 {
-                if p.is_light {
-                    Color32::from_rgb(186, 108, 0)
-                } else {
-                    theme::SUNSET_GOLD
-                }
-            } else if p.is_light {
-                Color32::from_rgb(16, 148, 98)
+                p.warn
             } else {
-                theme::PALM_MINT
+                p.ok
             };
             let problem_sub = if problems == 0 && optional_helpers == 0 {
                 tr(lang, "todos os dispositivos ok", "all devices ok").into()
@@ -1208,6 +1536,23 @@ impl App {
                 )
             };
 
+            let fw_sub = match platform {
+                Platform::Windows => format!("{} firmware(s) UEFI", report.inventory.firmware.len()),
+                Platform::Linux => format!("{} firmware(s) LVFS", report.inventory.firmware.len()),
+            };
+            let apps_sub = match platform {
+                Platform::Windows => format!(
+                    "{} winget / Choco / Scoop",
+                    report.inventory.applications.len()
+                ),
+                Platform::Linux => format!(
+                    "{} {} · {} Snap/Flatpak/Brew",
+                    report.inventory.system_packages.len(),
+                    tr(lang, "pacotes", "packages"),
+                    report.inventory.applications.len()
+                ),
+            };
+
             let kpi_gap = 12.0;
             let kpi_w = ((ui.available_width() - kpi_gap * 3.0) / 4.0).max(168.0);
             ui.horizontal_wrapped(|ui| {
@@ -1217,7 +1562,7 @@ impl App {
                     p.accent_secondary,
                     tr(lang, "Dispositivos", "Devices"),
                     &devices.len().to_string(),
-                    &format!("{} firmware(s) LVFS", report.inventory.firmware.len()),
+                    &fw_sub,
                     kpi_w,
                     mode,
                 )
@@ -1246,15 +1591,10 @@ impl App {
                 }
                 if theme::kpi_card(
                     ui,
-                    theme::LEONIDA_VIOLET,
+                    p.violet,
                     tr(lang, "Apps inventariados", "Inventoried apps"),
                     &total_apps.to_string(),
-                    &format!(
-                        "{} {} · {} Snap/Flatpak",
-                        report.inventory.system_packages.len(),
-                        tr(lang, "pacotes", "packages"),
-                        report.inventory.applications.len()
-                    ),
+                    &apps_sub,
                     kpi_w,
                     mode,
                 )
@@ -1322,11 +1662,23 @@ impl App {
                                     ui.label(vendor);
                                     ui.end_row();
                                 }
+                                if report.system.distro.as_ref().is_some_and(|d| d.immutable) {
+                                    key(ui, tr(lang, "Sistema de arquivos", "Root filesystem"));
+                                    ui.label(
+                                        RichText::new(tr(
+                                            lang,
+                                            "Sistema imutável (atualizações de sistema via imagem/ostree)",
+                                            "Immutable system (OS updates managed via image/ostree)",
+                                        ))
+                                        .color(p.info),
+                                    );
+                                    ui.end_row();
+                                }
                                 if let Some(power) = report.capabilities.power {
                                     key(ui, tr(lang, "Energia", "Power"));
                                     let pct = power
                                         .battery_percent
-                                        .map(|p| format!(" ({p}%)"))
+                                        .map(|bp| format!(" ({bp}%)"))
                                         .unwrap_or_default();
                                     if power.on_ac {
                                         ui.label(format!(
@@ -1344,34 +1696,40 @@ impl App {
                                                     "plug in AC power before updating firmware"
                                                 )
                                             ))
-                                            .color(if p.is_light {
-                                                Color32::from_rgb(186, 108, 0)
-                                            } else {
-                                                theme::SUNSET_GOLD
-                                            }),
+                                            .color(p.warn),
                                         );
                                     }
                                     ui.end_row();
                                 }
                                 if let Some(sb) = report.capabilities.secure_boot {
                                     key(ui, "Secure Boot (UEFI)");
-                                    ui.label(if sb {
-                                        tr(
-                                            lang,
-                                            "ativo (módulos DKMS precisam de assinatura MOK)",
-                                            "enabled (DKMS modules require MOK signing)",
-                                        )
+                                    let sb_text = if sb {
+                                        match platform {
+                                            Platform::Windows => tr(
+                                                lang,
+                                                "ativo (drivers exigem assinatura WHQL)",
+                                                "enabled (drivers require WHQL signing)",
+                                            ),
+                                            Platform::Linux => tr(
+                                                lang,
+                                                "ativo (módulos DKMS precisam de assinatura MOK)",
+                                                "enabled (DKMS modules require MOK signing)",
+                                            ),
+                                        }
                                     } else {
                                         tr(lang, "desativado", "disabled")
-                                    });
+                                    };
+                                    ui.label(sb_text);
                                     ui.end_row();
                                 }
-                                key(
-                                    ui,
-                                    tr(lang, "Pacotes de driver/kernel", "Driver/kernel packages"),
-                                );
-                                ui.label(report.inventory.driver_packages.len().to_string());
-                                ui.end_row();
+                                if platform == Platform::Linux {
+                                    key(
+                                        ui,
+                                        tr(lang, "Pacotes de driver/kernel", "Driver/kernel packages"),
+                                    );
+                                    ui.label(report.inventory.driver_packages.len().to_string());
+                                    ui.end_row();
+                                }
                                 key(ui, tr(lang, "Último backup", "Latest backup"));
                                 ui.label(self.backups.first().map_or_else(
                                     || {
@@ -1399,16 +1757,17 @@ impl App {
                                             "Pendente — reinicie o computador para concluir atualizações anteriores",
                                             "Pending — restart your computer to finish previous updates",
                                         ))
-                                        .color(theme::SUNSET_CORAL),
+                                        .color(p.warn_strong),
                                     );
                                     ui.end_row();
                                 }
                                 if !old_drivers.is_empty() {
                                     key(ui, tr(lang, "Drivers antigos (>2a)", "Old drivers (>2y)"));
+                                    let yr = tr(lang, "a", "y");
                                     let preview = old_drivers
                                         .iter()
                                         .take(2)
-                                        .map(|d| format!("{} ({}a)", d.driver_name, d.age_years))
+                                        .map(|d| format!("{} ({}{yr})", d.driver_name, d.age_years))
                                         .collect::<Vec<_>>()
                                         .join(", ");
                                     ui.label(
@@ -1416,11 +1775,7 @@ impl App {
                                             "{} ({preview})",
                                             old_drivers.len()
                                         ))
-                                        .color(if p.is_light {
-                                            Color32::from_rgb(186, 108, 0)
-                                        } else {
-                                            theme::SUNSET_GOLD
-                                        }),
+                                        .color(p.warn),
                                     );
                                     ui.end_row();
                                 }
@@ -1452,7 +1807,8 @@ impl App {
                                     "device(s) needing drivers / find download →"
                                 )
                             ),
-                            vice,
+                            true,
+                            mode,
                         )
                         .clicked()
                     {
@@ -1485,14 +1841,9 @@ impl App {
 
             if !report.warnings.is_empty() {
                 ui.add_space(12.0);
-                let warn_color = if p.is_light {
-                    Color32::from_rgb(186, 108, 0)
-                } else {
-                    theme::SUNSET_GOLD
-                };
                 Frame::new()
-                    .fill(warn_color.gamma_multiply(0.08))
-                    .stroke(Stroke::new(1.0, warn_color.gamma_multiply(0.50)))
+                    .fill(p.warn.gamma_multiply(0.08))
+                    .stroke(Stroke::new(1.0, p.warn.gamma_multiply(0.50)))
                     .corner_radius(CornerRadius::same(12))
                     .inner_margin(Margin::same(14))
                     .show(ui, |ui| {
@@ -1500,7 +1851,7 @@ impl App {
                         theme::section_heading(
                             ui,
                             tr(lang, "Avisos do scan", "Scan warnings"),
-                            warn_color,
+                            p.warn,
                             vice,
                         );
                         ui.add_space(6.0);
@@ -1510,13 +1861,36 @@ impl App {
                                     "• [{}] {}",
                                     warning.origin, warning.message
                                 ))
-                                .color(warn_color),
+                                .color(p.warn),
                             );
                         }
                     });
             }
         });
 
+        if dismiss_regressions {
+            self.regressions = None;
+        }
+        if let Some(id) = rollback_regression_id {
+            self.start(
+                tr(
+                    lang,
+                    "Conferindo o backup e montando o rollback…",
+                    "Verifying backup and building rollback plan…",
+                ),
+                move |services, ctx| tasks::plan_rollback(services, id, ctx),
+            );
+        }
+        if trigger_dkms_repair && let Some(report) = self.report.clone() {
+            self.start(
+                tr(
+                    lang,
+                    "Montando plano de reparo DKMS (com backup)…",
+                    "Building DKMS repair plan (with backup)…",
+                ),
+                move |services, ctx| tasks::plan_dkms_repair(services, report, ctx),
+            );
+        }
         if trigger_search {
             self.start(
                 tr(
@@ -1580,6 +1954,7 @@ impl App {
         let mut class_filter = self.devices_class_filter;
         let mut only_problems = self.devices_only_problems;
         let mut include_optional = self.devices_include_optional;
+        let report_platform = self.report.as_ref().map(|r| r.system.platform);
         let total_devices = self
             .report
             .as_ref()
@@ -1612,7 +1987,7 @@ impl App {
                             "Only issues / missing driver",
                         ),
                     );
-                    if only_problems {
+                    if only_problems && report_platform == Some(Platform::Linux) {
                         ui.checkbox(
                             &mut include_optional,
                             tr(lang, "Incluir auxiliares Linux", "Include Linux helpers"),
@@ -1691,11 +2066,7 @@ impl App {
             if filtered.is_empty() {
                 theme::empty_state_card(
                     ui,
-                    if p.is_light {
-                        Color32::from_rgb(16, 148, 98)
-                    } else {
-                        theme::PALM_MINT
-                    },
+                    p.ok,
                     tr(lang, "Nenhum dispositivo encontrado", "No matching devices"),
                     tr(
                         lang,
@@ -1709,130 +2080,160 @@ impl App {
                     .inner_margin(Margin::same(10))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        TableBuilder::new(ui)
-                            .striped(true)
-                            .resizable(true)
-                            .column(Column::initial(120.0))
-                            .column(Column::initial(250.0).clip(true))
-                            .column(Column::initial(130.0).clip(true))
-                            .column(Column::auto())
-                            .column(Column::auto())
-                            .column(Column::auto())
-                            .column(Column::auto())
-                            .column(Column::remainder())
-                            .header(24.0, |mut header| {
-                                for title in [
-                                    tr(lang, "Classe", "Class"),
-                                    tr(lang, "Dispositivo", "Device"),
-                                    "Driver",
-                                    tr(lang, "Origem", "Origin"),
-                                    tr(lang, "Versão", "Version"),
-                                    tr(lang, "Data", "Date"),
-                                    "Status",
-                                    tr(lang, "Download / Ajuda", "Download / Help"),
-                                ] {
-                                    header.col(|ui| {
-                                        ui.label(
-                                            RichText::new(title).strong().color(if vice {
-                                                p.accent_secondary
-                                            } else {
-                                                p.text_main
-                                            }),
-                                        );
-                                    });
-                                }
-                            })
-                            .body(|mut body| {
-                                for (device, optional) in filtered {
-                                    let driver = device.driver.as_ref();
-                                    let needs_attention = !optional
-                                        && matches!(
-                                            device.status,
-                                            DeviceStatus::NoDriver | DeviceStatus::Error { .. }
-                                        );
-                                    body.row(28.0, |mut row| {
-                                        row.col(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.spacing_mut().item_spacing.x = 5.0;
-                                                theme::paint_device_icon(
-                                                    ui,
-                                                    device_icon(&device.class),
-                                                    device_icon_color(&device.class, mode),
-                                                );
-                                                ui.label(
-                                                    RichText::new(class_name(&device.class, lang))
-                                                        .color(p.text_muted),
-                                                );
+                        egui::ScrollArea::horizontal()
+                            .id_salt("devices-hscroll")
+                            .show(ui, |ui| {
+                                TableBuilder::new(ui)
+                                    .striped(true)
+                                    .resizable(true)
+                                    .column(Column::initial(120.0))
+                                    .column(Column::initial(240.0).clip(true))
+                                    .column(Column::initial(125.0).clip(true))
+                                    .column(Column::auto())
+                                    .column(Column::auto())
+                                    .column(Column::auto())
+                                    .column(Column::auto())
+                                    .column(Column::initial(140.0).at_least(120.0))
+                                    .header(24.0, |mut header| {
+                                        for title in [
+                                            tr(lang, "Classe", "Class"),
+                                            tr(lang, "Dispositivo", "Device"),
+                                            "Driver",
+                                            tr(lang, "Origem", "Origin"),
+                                            tr(lang, "Versão", "Version"),
+                                            tr(lang, "Data", "Date"),
+                                            "Status",
+                                            tr(lang, "Download / Ajuda", "Download / Help"),
+                                        ] {
+                                            header.col(|ui| {
+                                                ui.label(RichText::new(title).strong().color(
+                                                    if vice {
+                                                        p.accent_secondary
+                                                    } else {
+                                                        p.text_main
+                                                    },
+                                                ));
                                             });
-                                        });
-                                        row.col(|ui| {
-                                            ui.label(&device.name).on_hover_text(&device.id.0);
-                                        });
-                                        row.col(|ui| {
-                                            ui.monospace(
-                                                driver.map(|d| d.name.as_str()).unwrap_or(""),
-                                            );
-                                        });
-                                        row.col(|ui| {
-                                            ui.label(driver.map_or("", |d| match d.origin {
-                                                DriverOrigin::WindowsInbox => "Windows",
-                                                DriverOrigin::WindowsOem => "terceiro",
-                                                DriverOrigin::KernelInTree => "kernel",
-                                                DriverOrigin::KernelBuiltin => "embutido",
-                                                DriverOrigin::KernelOutOfTree { dkms: true } => {
-                                                    "DKMS"
-                                                }
-                                                DriverOrigin::KernelOutOfTree { dkms: false } => {
-                                                    "fora da árvore"
-                                                }
-                                                DriverOrigin::Unknown => "",
-                                            }));
-                                        });
-                                        row.col(|ui| {
-                                            ui.monospace(
-                                                driver
-                                                    .and_then(|d| d.version.clone())
-                                                    .unwrap_or_default(),
-                                            );
-                                        });
-                                        row.col(|ui| {
-                                            ui.label(
-                                                driver
-                                                    .and_then(|d| d.date)
-                                                    .map(|d| d.to_string())
-                                                    .unwrap_or_default(),
-                                            );
-                                        });
-                                        row.col(|ui| {
-                                            status_badge(ui, &device.status, optional, vice, lang);
-                                        });
-                                        row.col(|ui| {
-                                            let btn_text = if needs_attention {
-                                                RichText::new(tr(
-                                                    lang,
-                                                    "Encontrar driver ↗",
-                                                    "Find driver ↗",
-                                                ))
-                                                .strong()
-                                                .color(p.accent_primary)
-                                            } else {
-                                                RichText::new("Links ↗").color(p.text_muted)
-                                            };
-                                            if ui
-                                                .add(egui::Button::new(btn_text).small())
-                                                .on_hover_text(tr(
-                                                    lang,
-                                                    "Abre diagnóstico e links oficiais de download por Hardware ID",
-                                                    "Opens diagnostics and official download links by Hardware ID",
-                                                ))
-                                                .clicked()
-                                            {
-                                                open_lookup =
-                                                    Some(driver_lookup::lookup(platform, device));
-                                            }
-                                        });
+                                        }
+                                    })
+                                    .body(|mut body| {
+                                        for (device, optional) in filtered {
+                                            let driver = device.driver.as_ref();
+                                            let needs_attention = !optional
+                                                && matches!(
+                                                    device.status,
+                                                    DeviceStatus::NoDriver
+                                                        | DeviceStatus::Error { .. }
+                                                );
+                                            body.row(28.0, |mut row| {
+                                                row.col(|ui| {
+                                                    ui.horizontal(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                                        theme::paint_device_icon(
+                                                            ui,
+                                                            device_icon(&device.class),
+                                                            device_icon_color(&device.class, mode),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(class_name(
+                                                                &device.class,
+                                                                lang,
+                                                            ))
+                                                            .color(p.text_muted),
+                                                        );
+                                                    });
+                                                });
+                                                row.col(|ui| {
+                                                    ui.label(&device.name)
+                                                        .on_hover_text(&device.id.0);
+                                                });
+                                                row.col(|ui| {
+                                                    ui.monospace(
+                                                        driver
+                                                            .map(|d| d.name.as_str())
+                                                            .unwrap_or(""),
+                                                    );
+                                                });
+                                                row.col(|ui| {
+                                                    ui.label(driver.map_or("", |d| match d.origin {
+                                                        DriverOrigin::WindowsInbox => "Windows",
+                                                        DriverOrigin::WindowsOem => tr(
+                                                            lang,
+                                                            "terceiro",
+                                                            "third-party",
+                                                        ),
+                                                        DriverOrigin::KernelInTree => "kernel",
+                                                        DriverOrigin::KernelBuiltin => {
+                                                            tr(lang, "embutido", "built-in")
+                                                        }
+                                                        DriverOrigin::KernelOutOfTree {
+                                                            dkms: true,
+                                                        } => "DKMS",
+                                                        DriverOrigin::KernelOutOfTree {
+                                                            dkms: false,
+                                                        } => tr(
+                                                            lang,
+                                                            "fora da árvore",
+                                                            "out-of-tree",
+                                                        ),
+                                                        DriverOrigin::Unknown => "",
+                                                    }));
+                                                });
+                                                row.col(|ui| {
+                                                    ui.monospace(
+                                                        driver
+                                                            .and_then(|d| d.version.clone())
+                                                            .unwrap_or_default(),
+                                                    );
+                                                });
+                                                row.col(|ui| {
+                                                    ui.label(
+                                                        driver
+                                                            .and_then(|d| d.date)
+                                                            .map(|d| d.to_string())
+                                                            .unwrap_or_default(),
+                                                    );
+                                                });
+                                                row.col(|ui| {
+                                                    status_badge(
+                                                        ui,
+                                                        &device.status,
+                                                        optional,
+                                                        mode,
+                                                        lang,
+                                                    );
+                                                });
+                                                row.col(|ui| {
+                                                    let btn_text = if needs_attention {
+                                                        RichText::new(tr(
+                                                            lang,
+                                                            "Encontrar driver ↗",
+                                                            "Find driver ↗",
+                                                        ))
+                                                        .strong()
+                                                        .color(p.accent_primary)
+                                                    } else {
+                                                        RichText::new("Links ↗")
+                                                            .color(p.text_muted)
+                                                    };
+                                                    if ui
+                                                        .add(egui::Button::new(btn_text).small())
+                                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                                        .on_hover_text(tr(
+                                                            lang,
+                                                            "Abre diagnóstico e links oficiais de download por Hardware ID",
+                                                            "Opens diagnostics and official download links by Hardware ID",
+                                                        ))
+                                                        .clicked()
+                                                    {
+                                                        open_lookup = Some(driver_lookup::lookup(
+                                                            platform, device,
+                                                        ));
+                                                    }
+                                                });
+                                            });
+                                        }
                                     });
-                                }
                             });
                     });
             }
@@ -1861,105 +2262,119 @@ impl App {
         let vice = mode.is_stylized();
         let mut row_action = None;
         ui.push_id(id, |ui| {
-            TableBuilder::new(ui)
-                .striped(true)
-                .resizable(true)
-                .max_scroll_height(310.0)
-                .column(Column::auto())
-                .column(Column::initial(260.0).clip(true))
-                .column(Column::initial(125.0).clip(true))
-                .column(Column::initial(200.0).clip(true))
-                .column(Column::auto())
-                .column(Column::auto())
-                .column(Column::remainder())
-                .header(24.0, |mut header| {
-                    for title in [
-                        "",
-                        tr(lang, "Atualização", "Update"),
-                        tr(lang, "Fonte", "Source"),
-                        tr(lang, "Atual → nova", "Current → new"),
-                        tr(lang, "Risco", "Risk"),
-                        tr(lang, "Reinício", "Reboot"),
-                        tr(lang, "Ações", "Actions"),
-                    ] {
-                        header.col(|ui| {
-                            ui.label(RichText::new(title).strong().color(if vice {
-                                p.accent_secondary
-                            } else {
-                                p.text_main
-                            }));
-                        });
-                    }
-                })
-                .body(|mut body| {
-                    for candidate in candidates {
-                        let is_ignored = ignored.contains(&candidate.id);
-                        body.row(26.0, |mut row| {
-                            row.col(|ui| {
-                                let mut checked = selected.contains(&candidate.id);
-                                if ui.checkbox(&mut checked, "").changed() {
-                                    if checked {
-                                        selected.insert(candidate.id.clone());
+            egui::ScrollArea::horizontal()
+                .id_salt(format!("{id}-hscroll"))
+                .show(ui, |ui| {
+                    TableBuilder::new(ui)
+                        .striped(true)
+                        .resizable(true)
+                        .vscroll(false)
+                        .column(Column::auto())
+                        .column(Column::initial(250.0).clip(true))
+                        .column(Column::initial(125.0).clip(true))
+                        .column(Column::initial(195.0).clip(true))
+                        .column(Column::auto())
+                        .column(Column::auto())
+                        .column(Column::initial(120.0).at_least(110.0))
+                        .header(24.0, |mut header| {
+                            for title in [
+                                "",
+                                tr(lang, "Atualização", "Update"),
+                                tr(lang, "Fonte", "Source"),
+                                tr(lang, "Atual → nova", "Current → new"),
+                                tr(lang, "Risco", "Risk"),
+                                tr(lang, "Reinício", "Reboot"),
+                                tr(lang, "Ações", "Actions"),
+                            ] {
+                                header.col(|ui| {
+                                    ui.label(RichText::new(title).strong().color(if vice {
+                                        p.accent_secondary
                                     } else {
-                                        selected.remove(&candidate.id);
-                                    }
-                                }
-                            });
-                            row.col(|ui| {
-                                let mut label = RichText::new(&candidate.title);
-                                if is_ignored {
-                                    label = label.strikethrough().color(p.text_dim);
-                                }
-                                let response = ui.label(label);
-                                if let Some(description) = &candidate.description {
-                                    response
-                                        .on_hover_text(format!("{}\n{description}", candidate.id));
-                                } else {
-                                    response.on_hover_text(&candidate.id);
-                                }
-                            });
-                            row.col(|ui| {
-                                let name = source_name(candidate.locator.kind(), lang);
-                                if vice {
-                                    theme::pill(ui, name, p.text_muted, p.bg_card_alt, p.border);
-                                } else {
-                                    ui.label(name);
-                                }
-                            });
-                            row.col(|ui| {
-                                ui.monospace(format!(
-                                    "{} → {}",
-                                    candidate.current_version.as_deref().unwrap_or("?"),
-                                    candidate.available_version.as_deref().unwrap_or("?")
-                                ));
-                            });
-                            row.col(|ui| {
-                                risk_badge(ui, candidate.risk, vice, lang);
-                            });
-                            row.col(|ui| {
-                                reboot_badge(ui, candidate.reboot, vice, lang);
-                            });
-                            row.col(|ui| {
-                                ui.horizontal(|ui| {
-                                    if ui.small_button("Info").clicked() {
-                                        row_action = Some(CandidateRowAction::ToggleDetails(
-                                            candidate.id.clone(),
-                                        ));
-                                    }
-                                    let ignore_label = if is_ignored {
-                                        tr(lang, "Reexibir", "Unhide")
-                                    } else {
-                                        tr(lang, "Ignorar", "Ignore")
-                                    };
-                                    if ui.small_button(ignore_label).clicked() {
-                                        row_action = Some(CandidateRowAction::ToggleIgnore(
-                                            candidate.id.clone(),
-                                        ));
-                                    }
+                                        p.text_main
+                                    }));
                                 });
-                            });
+                            }
+                        })
+                        .body(|mut body| {
+                            for candidate in candidates {
+                                let is_ignored = ignored.contains(&candidate.id);
+                                body.row(26.0, |mut row| {
+                                    row.col(|ui| {
+                                        let mut checked = selected.contains(&candidate.id);
+                                        if ui.checkbox(&mut checked, "").changed() {
+                                            if checked {
+                                                selected.insert(candidate.id.clone());
+                                            } else {
+                                                selected.remove(&candidate.id);
+                                            }
+                                        }
+                                    });
+                                    row.col(|ui| {
+                                        let mut label = RichText::new(&candidate.title);
+                                        if is_ignored {
+                                            label = label.strikethrough().color(p.text_dim);
+                                        }
+                                        let response = ui.label(label);
+                                        if let Some(description) = &candidate.description {
+                                            response.on_hover_text(format!(
+                                                "{}\n{description}",
+                                                candidate.id
+                                            ));
+                                        } else {
+                                            response.on_hover_text(&candidate.id);
+                                        }
+                                    });
+                                    row.col(|ui| {
+                                        let name = source_name(candidate.locator.kind(), lang);
+                                        if vice {
+                                            theme::pill(
+                                                ui,
+                                                name,
+                                                p.text_muted,
+                                                p.bg_card_alt,
+                                                p.border,
+                                            );
+                                        } else {
+                                            ui.label(name);
+                                        }
+                                    });
+                                    row.col(|ui| {
+                                        ui.monospace(format!(
+                                            "{} → {}",
+                                            candidate.current_version.as_deref().unwrap_or("?"),
+                                            candidate.available_version.as_deref().unwrap_or("?")
+                                        ));
+                                    });
+                                    row.col(|ui| {
+                                        risk_badge(ui, candidate.risk, mode, lang);
+                                    });
+                                    row.col(|ui| {
+                                        reboot_badge(ui, candidate.reboot, mode, lang);
+                                    });
+                                    row.col(|ui| {
+                                        ui.horizontal(|ui| {
+                                            if ui.small_button("Info").clicked() {
+                                                row_action =
+                                                    Some(CandidateRowAction::ToggleDetails(
+                                                        candidate.id.clone(),
+                                                    ));
+                                            }
+                                            let ignore_label = if is_ignored {
+                                                tr(lang, "Reexibir", "Unhide")
+                                            } else {
+                                                tr(lang, "Ignorar", "Ignore")
+                                            };
+                                            if ui.small_button(ignore_label).clicked() {
+                                                row_action =
+                                                    Some(CandidateRowAction::ToggleIgnore(
+                                                        candidate.id.clone(),
+                                                    ));
+                                            }
+                                        });
+                                    });
+                                });
+                            }
                         });
-                    }
                 });
         });
         row_action
@@ -1997,8 +2412,8 @@ impl App {
                         if theme::gradient_button(
                             ui,
                             tr(lang, "Buscar atualizações", "Check updates"),
-                            true,
-                            vice,
+                            self.busy.is_none(),
+                            mode,
                         )
                         .clicked()
                         {
@@ -2015,7 +2430,8 @@ impl App {
                             && theme::cyan_button(
                                 ui,
                                 tr(lang, "Atualizar índices…", "Refresh indexes…"),
-                                vice,
+                                self.busy.is_none(),
+                                mode,
                             )
                             .on_hover_text(tr(
                                 lang,
@@ -2068,7 +2484,7 @@ impl App {
                                     source_name(source.kind, lang),
                                     tr(lang, "erro", "error")
                                 ),
-                                theme::HEAT_RED,
+                                p.error,
                             ),
                             (None, Availability::Unavailable { .. }) => (
                                 format!(
@@ -2085,20 +2501,14 @@ impl App {
                                     source.found,
                                     tr(lang, "limitado", "limited")
                                 ),
-                                if p.is_light {
-                                    Color32::from_rgb(186, 108, 0)
-                                } else {
-                                    theme::SUNSET_GOLD
-                                },
+                                p.warn,
                             ),
                             (None, Availability::Ready) => (
                                 format!("{}: {}", source_name(source.kind, lang), source.found),
                                 if source.found > 0 {
                                     p.accent_primary
-                                } else if p.is_light {
-                                    Color32::from_rgb(16, 148, 98)
                                 } else {
-                                    theme::PALM_MINT
+                                    p.ok
                                 },
                             ),
                         };
@@ -2139,16 +2549,22 @@ impl App {
                     |ui| {
                         for source in &search.sources {
                             let state = match (&source.error, &source.availability) {
-                                (Some(error), _) => format!("falhou: {error}"),
+                                (Some(error), _) => {
+                                    format!("{}: {error}", tr(lang, "falhou", "failed"))
+                                }
                                 (None, Availability::Unavailable { reason }) => {
-                                    format!("indisponível: {reason}")
+                                    format!("{}: {reason}", tr(lang, "indisponível", "unavailable"))
                                 }
-                                (None, Availability::Degraded { reason }) => {
-                                    format!("{} — limitado: {reason}", source.found)
-                                }
-                                (None, Availability::Ready) => {
-                                    format!("{} encontrada(s)", source.found)
-                                }
+                                (None, Availability::Degraded { reason }) => format!(
+                                    "{} — {}: {reason}",
+                                    source.found,
+                                    tr(lang, "limitado", "limited")
+                                ),
+                                (None, Availability::Ready) => format!(
+                                    "{} {}",
+                                    source.found,
+                                    tr(lang, "encontrada(s)", "found")
+                                ),
                             };
                             ui.label(format!("{}: {state}", source_name(source.kind, lang)));
                         }
@@ -2179,20 +2595,15 @@ impl App {
             .collect();
         if !source_warnings.is_empty() {
             ui.add_space(8.0);
-            let warn_color = if p.is_light {
-                Color32::from_rgb(186, 108, 0)
-            } else {
-                theme::SUNSET_GOLD
-            };
             Frame::new()
-                .fill(warn_color.gamma_multiply(0.10))
-                .stroke(Stroke::new(1.0, warn_color.gamma_multiply(0.55)))
+                .fill(p.warn.gamma_multiply(0.10))
+                .stroke(Stroke::new(1.0, p.warn.gamma_multiply(0.55)))
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 8))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     for line in &source_warnings {
-                        ui.label(RichText::new(format!("⚠ {line}")).color(warn_color));
+                        ui.label(RichText::new(format!("⚠ {line}")).color(p.warn));
                     }
                 });
         }
@@ -2201,11 +2612,7 @@ impl App {
             ui.add_space(12.0);
             theme::empty_state_card(
                 ui,
-                if p.is_light {
-                    Color32::from_rgb(16, 148, 98)
-                } else {
-                    theme::PALM_MINT
-                },
+                p.ok,
                 tr(lang, "Tudo em dia!", "Everything is up to date!"),
                 tr(
                     lang,
@@ -2347,7 +2754,7 @@ impl App {
                                 tr(lang, "Drivers e firmware", "Drivers & firmware"),
                                 drivers.len()
                             ),
-                            theme::SUNSET_CORAL,
+                            p.warn_strong,
                             vice,
                         );
                         ui.add_space(6.0);
@@ -2371,11 +2778,7 @@ impl App {
                                     "⚠ HIGH risk items (system firmware) stay unchecked by default.",
                                 ))
                                 .small()
-                                .color(if p.is_light {
-                                    Color32::from_rgb(186, 108, 0)
-                                } else {
-                                    theme::SUNSET_GOLD
-                                }),
+                                .color(p.warn),
                             );
                         }
                     });
@@ -2422,38 +2825,37 @@ impl App {
                 }
             });
 
-        let all_safe: Vec<String> = search
-            .candidates
+        let visible_ids: BTreeSet<&str> = drivers
+            .iter()
+            .chain(apps.iter())
+            .map(|c| c.id.as_str())
+            .collect();
+        let all_safe: Vec<String> = drivers
+            .iter()
+            .chain(apps.iter())
+            .filter(|c| c.risk != RiskLevel::High && !ignored_set.contains(&c.id))
+            .map(|c| c.id.clone())
+            .collect();
+        let drivers_safe: Vec<String> = drivers
             .iter()
             .filter(|c| c.risk != RiskLevel::High && !ignored_set.contains(&c.id))
             .map(|c| c.id.clone())
             .collect();
-        let drivers_safe: Vec<String> = search
-            .candidates
+        let apps_safe: Vec<String> = apps
             .iter()
-            .filter(|c| {
-                !c.locator.kind().is_app_source()
-                    && c.risk != RiskLevel::High
-                    && !ignored_set.contains(&c.id)
-            })
-            .map(|c| c.id.clone())
-            .collect();
-        let apps_safe: Vec<String> = search
-            .candidates
-            .iter()
-            .filter(|c| {
-                c.locator.kind().is_app_source()
-                    && c.risk != RiskLevel::High
-                    && !ignored_set.contains(&c.id)
-            })
+            .filter(|c| c.risk != RiskLevel::High && !ignored_set.contains(&c.id))
             .map(|c| c.id.clone())
             .collect();
         let chosen: Vec<UpdateCandidate> = search
             .candidates
             .iter()
-            .filter(|c| selected.contains(&c.id))
+            .filter(|c| visible_ids.contains(c.id.as_str()) && selected.contains(&c.id))
             .cloned()
             .collect();
+        let hidden_selected = selected
+            .iter()
+            .filter(|id| !visible_ids.contains(id.as_str()))
+            .count();
         self.updates_filter = filter;
         self.show_ignored = show_ignored;
         self.selected = selected;
@@ -2504,6 +2906,16 @@ impl App {
                     if ui.button(tr(lang, "Desmarcar", "Clear")).clicked() {
                         self.selected.clear();
                     }
+                    if hidden_selected > 0 {
+                        ui.label(
+                            RichText::new(format!(
+                                "({hidden_selected} {})",
+                                tr(lang, "oculto(s) pelo filtro", "hidden by filter")
+                            ))
+                            .small()
+                            .color(p.text_muted),
+                        );
+                    }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let enabled = !chosen.is_empty() && self.busy.is_none();
                         let label = format!(
@@ -2511,7 +2923,7 @@ impl App {
                             tr(lang, "Revisar e atualizar", "Review & update"),
                             chosen.len()
                         );
-                        if theme::gradient_button(ui, &label, enabled, vice).clicked()
+                        if theme::gradient_button(ui, &label, enabled, mode).clicked()
                             && let Some(report) = self.report.clone()
                         {
                             self.start(
@@ -2547,7 +2959,7 @@ impl App {
                         ui,
                         tr(lang, "Fazer backup agora…", "Back up now…"),
                         self.busy.is_none(),
-                        vice,
+                        mode,
                     )
                     .clicked()
                     {
@@ -2556,13 +2968,16 @@ impl App {
                             tasks::plan_backup,
                         );
                     }
-                    if theme::cyan_button(ui, tr(lang, "Recarregar", "Reload"), vice).clicked() {
+                    if theme::cyan_button(ui, tr(lang, "Recarregar", "Reload"), true, mode)
+                        .clicked()
+                    {
                         self.tasks.spawn_blocking(tasks::list_backups);
                     }
                     if theme::cyan_button(
                         ui,
                         tr(lang, "Restaurar Kit…", "Restore Kit…"),
-                        vice,
+                        !self.picker_open && self.busy.is_none(),
+                        mode,
                     )
                     .on_hover_text(tr(
                         lang,
@@ -2571,6 +2986,7 @@ impl App {
                     ))
                     .clicked()
                     {
+                        self.picker_open = true;
                         self.tasks.spawn_blocking(tasks::pick_and_verify_kit);
                     }
                     let can_prune = !old_backups.is_empty() && self.busy.is_none();
@@ -2583,7 +2999,7 @@ impl App {
                             old_backups.len()
                         )
                     };
-                    if theme::danger_button(ui, &prune_label, can_prune, vice)
+                    if theme::danger_button(ui, &prune_label, can_prune, mode)
                         .on_hover_text(tr(
                             lang,
                             "Apaga todos os backups antigos mantendo o mais recente (abre a revisão antes)",
@@ -2647,150 +3063,164 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.push_id("backups-table", |ui| {
-                            TableBuilder::new(ui)
-                                .striped(true)
-                                .resizable(true)
-                                .max_scroll_height(320.0)
-                                .column(Column::initial(250.0))
-                                .column(Column::initial(120.0))
-                                .column(Column::initial(210.0).clip(true))
-                                .column(Column::initial(72.0))
-                                .column(Column::initial(125.0).clip(true))
-                                .column(Column::remainder())
-                                .header(24.0, |mut header| {
-                                    for title in [
-                                        "ID",
-                                        tr(lang, "Criado em (UTC)", "Created (UTC)"),
-                                        tr(lang, "Itens", "Items"),
-                                        tr(lang, "Tamanho", "Size"),
-                                        tr(lang, "Ponto de restauração", "Restore point"),
-                                        tr(lang, "Ações", "Actions"),
-                                    ] {
-                                        header.col(|ui| {
-                                            ui.label(RichText::new(title).strong().color(
-                                                if vice {
-                                                    p.accent_secondary
-                                                } else {
-                                                    p.text_main
-                                                },
-                                            ));
-                                        });
-                                    }
-                                })
-                                .body(|mut body| {
-                                    for (index, backup) in self.backups.iter().enumerate() {
-                                        body.row(28.0, |mut row| {
-                                            row.col(|ui| {
-                                                ui.horizontal(|ui| {
-                                                    ui.monospace(backup.id.to_string());
-                                                    if index == 0 && vice {
-                                                        let badge_c = if p.is_light {
-                                                            Color32::from_rgb(16, 148, 98)
-                                                        } else {
-                                                            theme::PALM_MINT
-                                                        };
-                                                        theme::pill(
-                                                            ui,
-                                                            tr(lang, "NOVO", "LATEST"),
-                                                            badge_c,
-                                                            badge_c.gamma_multiply(0.16),
-                                                            badge_c.gamma_multiply(0.65),
+                            egui::ScrollArea::horizontal()
+                                .id_salt("backups-hscroll")
+                                .show(ui, |ui| {
+                                    TableBuilder::new(ui)
+                                        .striped(true)
+                                        .resizable(true)
+                                        .vscroll(false)
+                                        .column(Column::initial(240.0))
+                                        .column(Column::initial(120.0))
+                                        .column(Column::initial(200.0).clip(true))
+                                        .column(Column::initial(72.0))
+                                        .column(Column::initial(125.0).clip(true))
+                                        .column(Column::initial(260.0).at_least(240.0))
+                                        .header(24.0, |mut header| {
+                                            for title in [
+                                                "ID",
+                                                tr(lang, "Criado em (UTC)", "Created (UTC)"),
+                                                tr(lang, "Itens", "Items"),
+                                                tr(lang, "Tamanho", "Size"),
+                                                tr(lang, "Ponto de restauração", "Restore point"),
+                                                tr(lang, "Ações", "Actions"),
+                                            ] {
+                                                header.col(|ui| {
+                                                    ui.label(
+                                                        RichText::new(title).strong().color(
+                                                            if vice {
+                                                                p.accent_secondary
+                                                            } else {
+                                                                p.text_main
+                                                            },
+                                                        ),
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .body(|mut body| {
+                                            for (index, backup) in self.backups.iter().enumerate() {
+                                                body.row(28.0, |mut row| {
+                                                    row.col(|ui| {
+                                                        ui.horizontal(|ui| {
+                                                            ui.monospace(backup.id.to_string());
+                                                            if index == 0 && vice {
+                                                                theme::pill(
+                                                                    ui,
+                                                                    tr(lang, "NOVO", "LATEST"),
+                                                                    p.ok,
+                                                                    p.ok.gamma_multiply(
+                                                                        if p.is_light {
+                                                                            0.12
+                                                                        } else {
+                                                                            0.16
+                                                                        },
+                                                                    ),
+                                                                    p.ok.gamma_multiply(0.65),
+                                                                );
+                                                            }
+                                                        });
+                                                    });
+                                                    row.col(|ui| {
+                                                        ui.label(
+                                                            backup
+                                                                .created_at
+                                                                .strftime("%Y-%m-%d %H:%M")
+                                                                .to_string(),
                                                         );
-                                                    }
-                                                });
-                                            });
-                                            row.col(|ui| {
-                                                ui.label(
-                                                    backup
-                                                        .created_at
-                                                        .strftime("%Y-%m-%d %H:%M")
-                                                        .to_string(),
-                                                );
-                                            });
-                                            row.col(|ui| {
-                                                ui.label(backup.items.join(", "));
-                                            });
-                                            row.col(|ui| {
-                                                ui.label(size_text(backup.total_bytes));
-                                            });
-                                            row.col(|ui| {
-                                                ui.label(restore_point_text(&backup.restore_point));
-                                            });
-                                            row.col(|ui| {
-                                                ui.horizontal(|ui| {
-                                                    if ui
-                                                        .small_button(tr(
+                                                    });
+                                                    row.col(|ui| {
+                                                        ui.label(backup.items.join(", "));
+                                                    });
+                                                    row.col(|ui| {
+                                                        ui.label(size_text(backup.total_bytes));
+                                                    });
+                                                    row.col(|ui| {
+                                                        ui.label(restore_point_text(
+                                                            &backup.restore_point,
                                                             lang,
-                                                            "Verificar",
-                                                            "Verify",
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        action = Some(RowAction::Verify(
-                                                            backup.id.clone(),
                                                         ));
-                                                    }
-                                                    if ui
-                                                        .small_button(tr(
-                                                            lang,
-                                                            "Exportar kit…",
-                                                            "Export kit…",
-                                                        ))
-                                                        .on_hover_text(tr(
-                                                            lang,
-                                                            "Exporta Kit de Formatação para pendrive/pasta (drivers + relatório + guia)",
-                                                            "Exports Formatting Kit to USB/folder (drivers + report + restore guide)",
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        action = Some(RowAction::Export(
-                                                            backup.id.clone(),
-                                                        ));
-                                                    }
-                                                    if ui
-                                                        .add_enabled(
-                                                            can_mutate,
-                                                            egui::Button::new(tr(
-                                                                lang,
-                                                                "Restaurar…",
-                                                                "Restore…",
-                                                            ))
-                                                            .small(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        action = Some(RowAction::Restore(
-                                                            backup.id.clone(),
-                                                        ));
-                                                    }
-                                                    if ui
-                                                        .add_enabled(
-                                                            can_mutate,
-                                                            egui::Button::new(
-                                                                RichText::new(tr(
+                                                    });
+                                                    row.col(|ui| {
+                                                        ui.horizontal(|ui| {
+                                                            if ui
+                                                                .small_button(tr(
                                                                     lang,
-                                                                    "Apagar…",
-                                                                    "Delete…",
+                                                                    "Verificar",
+                                                                    "Verify",
                                                                 ))
-                                                                .color(theme::HEAT_RED),
-                                                            )
-                                                            .small(),
-                                                        )
-                                                        .on_hover_text(tr(
-                                                            lang,
-                                                            "Apagar permanentemente este backup",
-                                                            "Permanently delete this backup",
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        action = Some(RowAction::Delete(
-                                                            backup.id.clone(),
-                                                        ));
-                                                    }
+                                                                .clicked()
+                                                            {
+                                                                action = Some(RowAction::Verify(
+                                                                    backup.id.clone(),
+                                                                ));
+                                                            }
+                                                            if ui
+                                                                .add_enabled(
+                                                                    !self.picker_open,
+                                                                    egui::Button::new(tr(
+                                                                        lang,
+                                                                        "Exportar kit…",
+                                                                        "Export kit…",
+                                                                    ))
+                                                                    .small(),
+                                                                )
+                                                                .on_hover_text(tr(
+                                                                    lang,
+                                                                    "Exporta Kit de Formatação para pendrive/pasta (drivers + relatório + guia)",
+                                                                    "Exports Formatting Kit to USB/folder (drivers + report + restore guide)",
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                action = Some(RowAction::Export(
+                                                                    backup.id.clone(),
+                                                                ));
+                                                            }
+                                                            if ui
+                                                                .add_enabled(
+                                                                    can_mutate,
+                                                                    egui::Button::new(tr(
+                                                                        lang,
+                                                                        "Restaurar…",
+                                                                        "Restore…",
+                                                                    ))
+                                                                    .small(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                action = Some(RowAction::Restore(
+                                                                    backup.id.clone(),
+                                                                ));
+                                                            }
+                                                            if ui
+                                                                .add_enabled(
+                                                                    can_mutate,
+                                                                    egui::Button::new(
+                                                                        RichText::new(tr(
+                                                                            lang,
+                                                                            "Apagar…",
+                                                                            "Delete…",
+                                                                        ))
+                                                                        .color(p.error),
+                                                                    )
+                                                                    .small(),
+                                                                )
+                                                                .on_hover_text(tr(
+                                                                    lang,
+                                                                    "Apagar permanentemente este backup",
+                                                                    "Permanently delete this backup",
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                action = Some(RowAction::Delete(
+                                                                    backup.id.clone(),
+                                                                ));
+                                                            }
+                                                        });
+                                                    });
                                                 });
-                                            });
+                                            }
                                         });
-                                    }
                                 });
                         });
                     });
@@ -2806,7 +3236,7 @@ impl App {
                             "Limpeza segura do Driver Store (Windows)",
                             "Safe Driver Store cleanup (Windows)",
                         ),
-                        theme::SUNSET_GOLD,
+                        p.warn,
                         vice,
                     );
                     ui.add_space(4.0);
@@ -2824,20 +3254,28 @@ impl App {
                         if theme::cyan_button(
                             ui,
                             tr(lang, "Analisar Driver Store", "Analyze Driver Store"),
-                            vice,
+                            can_mutate,
+                            mode,
                         )
                         .clicked()
-                            && can_mutate
                         {
                             scan_store = true;
                         }
                         if let Some(pkgs) = &self.driver_store {
-                            let superseded: Vec<&DriverStorePackage> =
-                                pkgs.iter().filter(|p| !p.in_use && p.superseded).collect();
+                            let superseded: Vec<&DriverStorePackage> = pkgs
+                                .iter()
+                                .filter(|pkg| !pkg.in_use && pkg.superseded)
+                                .collect();
                             let unused: Vec<&DriverStorePackage> =
-                                pkgs.iter().filter(|p| !p.in_use).collect();
-                            let sup_bytes: u64 = superseded.iter().map(|p| p.size_bytes).sum();
-                            let unused_bytes: u64 = unused.iter().map(|p| p.size_bytes).sum();
+                                pkgs.iter().filter(|pkg| !pkg.in_use).collect();
+                            let safe_unused: Vec<&DriverStorePackage> = unused
+                                .iter()
+                                .copied()
+                                .filter(|pkg| !pkg.disconnected)
+                                .collect();
+                            let sup_bytes: u64 = superseded.iter().map(|pkg| pkg.size_bytes).sum();
+                            let unused_bytes: u64 =
+                                safe_unused.iter().map(|pkg| pkg.size_bytes).sum();
                             if !superseded.is_empty() {
                                 let label = format!(
                                     "{} ({} · {})…",
@@ -2845,29 +3283,33 @@ impl App {
                                     superseded.len(),
                                     size_text(sup_bytes)
                                 );
-                                if theme::gradient_button(ui, &label, can_mutate, vice).clicked() {
+                                if theme::gradient_button(ui, &label, can_mutate, mode).clicked() {
                                     let names: Vec<OemInf> = superseded
                                         .iter()
-                                        .filter_map(|p| OemInf::from_str(&p.published_name).ok())
+                                        .filter_map(|pkg| {
+                                            OemInf::from_str(&pkg.published_name).ok()
+                                        })
                                         .collect();
                                     if !names.is_empty() {
                                         cleanup_targets = Some(names);
                                     }
                                 }
-                            } else if !unused.is_empty() {
+                            } else if !safe_unused.is_empty() {
                                 let label = format!(
                                     "{} ({} · {})…",
                                     tr(lang, "Limpar sem uso", "Clean unused"),
-                                    unused.len(),
+                                    safe_unused.len(),
                                     size_text(unused_bytes)
                                 );
                                 if ui
                                     .add_enabled(can_mutate, egui::Button::new(label))
                                     .clicked()
                                 {
-                                    let names: Vec<OemInf> = unused
+                                    let names: Vec<OemInf> = safe_unused
                                         .iter()
-                                        .filter_map(|p| OemInf::from_str(&p.published_name).ok())
+                                        .filter_map(|pkg| {
+                                            OemInf::from_str(&pkg.published_name).ok()
+                                        })
                                         .collect();
                                     if !names.is_empty() {
                                         cleanup_targets = Some(names);
@@ -2881,7 +3323,7 @@ impl App {
                                     tr(lang, "total", "total"),
                                     unused.len(),
                                     tr(lang, "sem uso", "unused"),
-                                    size_text(unused_bytes),
+                                    size_text(unused.iter().map(|pkg| pkg.size_bytes).sum()),
                                     superseded.len(),
                                     tr(lang, "obsoleto(s)", "superseded"),
                                 ))
@@ -2893,7 +3335,7 @@ impl App {
 
                     if let Some(pkgs) = &self.driver_store {
                         let unused: Vec<&DriverStorePackage> =
-                            pkgs.iter().filter(|p| !p.in_use).collect();
+                            pkgs.iter().filter(|pkg| !pkg.in_use).collect();
                         ui.add_space(8.0);
                         if unused.is_empty() {
                             ui.label(
@@ -2902,108 +3344,161 @@ impl App {
                                     "✓ Nenhum pacote órfão ou obsoleto encontrado no Driver Store.",
                                     "✓ No orphaned or superseded packages found in the Driver Store.",
                                 ))
-                                .color(theme::PALM_MINT),
+                                .color(p.ok),
                             );
                         } else {
                             ui.push_id("driver-store-table", |ui| {
-                                TableBuilder::new(ui)
-                                    .striped(true)
-                                    .resizable(true)
-                                    .max_scroll_height(220.0)
-                                    .column(Column::initial(95.0))
-                                    .column(Column::initial(150.0).clip(true))
-                                    .column(Column::initial(170.0).clip(true))
-                                    .column(Column::initial(125.0).clip(true))
-                                    .column(Column::initial(80.0))
-                                    .column(Column::initial(95.0))
-                                    .column(Column::remainder())
-                                    .header(22.0, |mut header| {
-                                        for title in [
-                                            "INF",
-                                            tr(lang, "Original", "Original"),
-                                            tr(lang, "Fabricante", "Provider"),
-                                            tr(lang, "Versão", "Version"),
-                                            tr(lang, "Tamanho", "Size"),
-                                            "Status",
-                                            tr(lang, "Ação", "Action"),
-                                        ] {
-                                            header.col(|ui| {
-                                                ui.label(RichText::new(title).strong().color(
-                                                    if vice {
-                                                        p.accent_secondary
-                                                    } else {
-                                                        p.text_main
-                                                    },
-                                                ));
-                                            });
-                                        }
-                                    })
-                                    .body(|mut body| {
-                                        for pkg in unused {
-                                            body.row(26.0, |mut row| {
-                                                row.col(|ui| {
-                                                    ui.monospace(&pkg.published_name);
-                                                });
-                                                row.col(|ui| {
-                                                    ui.label(
-                                                        pkg.original_name.as_deref().unwrap_or("-"),
-                                                    );
-                                                });
-                                                row.col(|ui| {
-                                                    ui.label(
-                                                        pkg.provider.as_deref().unwrap_or("-"),
-                                                    );
-                                                });
-                                                row.col(|ui| {
-                                                    ui.monospace(
-                                                        pkg.version.as_deref().unwrap_or("-"),
-                                                    );
-                                                });
-                                                row.col(|ui| {
-                                                    ui.label(size_text(pkg.size_bytes));
-                                                });
-                                                row.col(|ui| {
-                                                    if pkg.superseded {
-                                                        theme::pill(
-                                                            ui,
-                                                            tr(lang, "OBSOLETO", "SUPERSEDED"),
-                                                            theme::SUNSET_GOLD,
-                                                            theme::SUNSET_GOLD
-                                                                .gamma_multiply(0.16),
-                                                            theme::SUNSET_GOLD
-                                                                .gamma_multiply(0.60),
-                                                        );
-                                                    } else {
+                                egui::ScrollArea::horizontal()
+                                    .id_salt("driver-store-hscroll")
+                                    .show(ui, |ui| {
+                                        TableBuilder::new(ui)
+                                            .striped(true)
+                                            .resizable(true)
+                                            .vscroll(false)
+                                            .column(Column::initial(95.0))
+                                            .column(Column::initial(150.0).clip(true))
+                                            .column(Column::initial(160.0).clip(true))
+                                            .column(Column::initial(120.0).clip(true))
+                                            .column(Column::initial(80.0))
+                                            .column(Column::initial(125.0))
+                                            .column(Column::initial(95.0).at_least(90.0))
+                                            .header(22.0, |mut header| {
+                                                for title in [
+                                                    "INF",
+                                                    tr(lang, "Original", "Original"),
+                                                    tr(lang, "Fabricante", "Provider"),
+                                                    tr(lang, "Versão", "Version"),
+                                                    tr(lang, "Tamanho", "Size"),
+                                                    "Status",
+                                                    tr(lang, "Ação", "Action"),
+                                                ] {
+                                                    header.col(|ui| {
                                                         ui.label(
-                                                            RichText::new(tr(
-                                                                lang,
-                                                                "sem uso",
-                                                                "unused",
-                                                            ))
-                                                            .color(p.text_muted),
+                                                            RichText::new(title).strong().color(
+                                                                if vice {
+                                                                    p.accent_secondary
+                                                                } else {
+                                                                    p.text_main
+                                                                },
+                                                            ),
                                                         );
-                                                    }
-                                                });
-                                                row.col(|ui| {
-                                                    if ui
-                                                        .add_enabled(
-                                                            can_mutate,
-                                                            egui::Button::new(tr(
-                                                                lang,
-                                                                "Remover…",
-                                                                "Remove…",
-                                                            ))
-                                                            .small(),
-                                                        )
-                                                        .clicked()
-                                                        && let Ok(oem) =
-                                                            OemInf::from_str(&pkg.published_name)
-                                                    {
-                                                        cleanup_targets = Some(vec![oem]);
-                                                    }
-                                                });
+                                                    });
+                                                }
+                                            })
+                                            .body(|mut body| {
+                                                for pkg in unused {
+                                                    body.row(26.0, |mut row| {
+                                                        row.col(|ui| {
+                                                            ui.monospace(&pkg.published_name);
+                                                        });
+                                                        row.col(|ui| {
+                                                            ui.label(
+                                                                pkg.original_name
+                                                                    .as_deref()
+                                                                    .unwrap_or("-"),
+                                                            );
+                                                        });
+                                                        row.col(|ui| {
+                                                            ui.label(
+                                                                pkg.provider
+                                                                    .as_deref()
+                                                                    .unwrap_or("-"),
+                                                            );
+                                                        });
+                                                        row.col(|ui| {
+                                                            ui.monospace(
+                                                                pkg.version
+                                                                    .as_deref()
+                                                                    .unwrap_or("-"),
+                                                            );
+                                                        });
+                                                        row.col(|ui| {
+                                                            ui.label(size_text(pkg.size_bytes));
+                                                        });
+                                                        row.col(|ui| {
+                                                            if pkg.superseded {
+                                                                theme::pill(
+                                                                    ui,
+                                                                    tr(
+                                                                        lang,
+                                                                        "OBSOLETO",
+                                                                        "SUPERSEDED",
+                                                                    ),
+                                                                    p.warn,
+                                                                    p.warn.gamma_multiply(
+                                                                        if p.is_light {
+                                                                            0.12
+                                                                        } else {
+                                                                            0.16
+                                                                        },
+                                                                    ),
+                                                                    p.warn.gamma_multiply(0.60),
+                                                                );
+                                                            } else if pkg.disconnected {
+                                                                theme::pill(
+                                                                    ui,
+                                                                    tr(
+                                                                        lang,
+                                                                        "DESCONECTADO",
+                                                                        "DISCONNECTED",
+                                                                    ),
+                                                                    p.info,
+                                                                    p.info.gamma_multiply(
+                                                                        if p.is_light {
+                                                                            0.12
+                                                                        } else {
+                                                                            0.16
+                                                                        },
+                                                                    ),
+                                                                    p.info.gamma_multiply(0.60),
+                                                                );
+                                                            } else if pkg.dch_extension {
+                                                                theme::pill(
+                                                                    ui,
+                                                                    tr(
+                                                                        lang,
+                                                                        "EXTENSÃO DCH",
+                                                                        "DCH EXT",
+                                                                    ),
+                                                                    p.violet,
+                                                                    p.violet.gamma_multiply(
+                                                                        if p.is_light {
+                                                                            0.12
+                                                                        } else {
+                                                                            0.16
+                                                                        },
+                                                                    ),
+                                                                    p.violet.gamma_multiply(0.60),
+                                                                );
+                                                            } else {
+                                                                ui.label(
+                                                                    RichText::new(tr(
+                                                                        lang, "sem uso", "unused",
+                                                                    ))
+                                                                    .color(p.text_muted),
+                                                                );
+                                                            }
+                                                        });
+                                                        row.col(|ui| {
+                                                            if ui
+                                                                .add_enabled(
+                                                                    can_mutate,
+                                                                    egui::Button::new(tr(
+                                                                        lang, "Remover…", "Remove…",
+                                                                    ))
+                                                                    .small(),
+                                                                )
+                                                                .clicked()
+                                                                && let Ok(oem) = OemInf::from_str(
+                                                                    &pkg.published_name,
+                                                                )
+                                                            {
+                                                                cleanup_targets = Some(vec![oem]);
+                                                            }
+                                                        });
+                                                    });
+                                                }
                                             });
-                                        }
                                     });
                             });
                         }
@@ -3017,15 +3512,24 @@ impl App {
                 self.tasks.spawn_blocking(move || tasks::verify_backup(id));
             }
             Some(RowAction::Export(id)) => {
+                self.picker_open = true;
                 self.tasks
                     .spawn_blocking(move || tasks::pick_export_folder(id));
             }
             Some(RowAction::Restore(id)) => self.start(
-                "Conferindo o backup e montando o rollback…",
+                tr(
+                    lang,
+                    "Conferindo o backup e montando o rollback…",
+                    "Verifying backup and building rollback plan…",
+                ),
                 move |services, ctx| tasks::plan_rollback(services, id, ctx),
             ),
             Some(RowAction::Delete(id)) => self.start(
-                "Montando o plano de remoção do backup…",
+                tr(
+                    lang,
+                    "Montando o plano de remoção do backup…",
+                    "Building backup deletion plan…",
+                ),
                 move |services, ctx| tasks::plan_delete_backups(services, vec![id], ctx),
             ),
             None => {}
@@ -3069,11 +3573,13 @@ impl App {
                     theme::section_heading(
                         ui,
                         tr(lang, "Histórico de operações", "Operation history"),
-                        theme::LEONIDA_VIOLET,
+                        p.violet,
                         vice,
                     );
                     ui.add_space(8.0);
-                    if theme::cyan_button(ui, tr(lang, "Recarregar", "Reload"), vice).clicked() {
+                    if theme::cyan_button(ui, tr(lang, "Recarregar", "Reload"), true, mode)
+                        .clicked()
+                    {
                         reload = true;
                     }
                     ui.label(
@@ -3092,7 +3598,7 @@ impl App {
         if self.history.is_empty() {
             theme::empty_state_card(
                 ui,
-                theme::LEONIDA_VIOLET,
+                p.violet,
                 tr(
                     lang,
                     "Nenhuma operação no histórico",
@@ -3110,141 +3616,153 @@ impl App {
                 .inner_margin(Margin::same(10))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    TableBuilder::new(ui)
-                        .striped(true)
-                        .resizable(true)
-                        .column(Column::initial(125.0))
-                        .column(Column::initial(85.0))
-                        .column(Column::initial(145.0).clip(true))
-                        .column(Column::initial(95.0))
-                        .column(Column::initial(220.0).clip(true))
-                        .column(Column::remainder())
-                        .header(24.0, |mut header| {
-                            for title in [
-                                tr(lang, "Data (UTC)", "Date (UTC)"),
-                                tr(lang, "Modo", "Mode"),
-                                tr(lang, "Resultado", "Outcome"),
-                                tr(lang, "Comandos", "Commands"),
-                                "Backup",
-                                tr(lang, "Resumo / Ação", "Summary / Action"),
-                            ] {
-                                header.col(|ui| {
-                                    ui.label(RichText::new(title).strong().color(if vice {
-                                        p.accent_secondary
-                                    } else {
-                                        p.text_main
-                                    }));
-                                });
-                            }
-                        })
-                        .body(|mut body| {
-                            for entry in &self.history {
-                                body.row(28.0, |mut row| {
-                                    row.col(|ui| {
-                                        ui.label(
-                                            entry
-                                                .finished_at
-                                                .strftime("%Y-%m-%d %H:%M")
-                                                .to_string(),
-                                        );
-                                    });
-                                    row.col(|ui| {
-                                        let (label, color) = if entry.elevated {
-                                            (tr(lang, "elevado", "elevated"), theme::SUNSET_CORAL)
-                                        } else {
-                                            (tr(lang, "usuário", "user"), p.accent_secondary)
-                                        };
-                                        if vice {
-                                            theme::pill(
-                                                ui,
-                                                label,
-                                                color,
-                                                color.gamma_multiply(0.15),
-                                                color.gamma_multiply(0.55),
-                                            );
-                                        } else {
-                                            ui.label(label);
-                                        }
-                                    });
-                                    row.col(|ui| {
-                                        let (text, color) = match &entry.outcome {
-                                            Some(PlanOutcome::Completed) => (
-                                                tr(lang, "concluído", "completed").into(),
-                                                if p.is_light {
-                                                    Color32::from_rgb(16, 148, 98)
+                    egui::ScrollArea::horizontal()
+                        .id_salt("history-hscroll")
+                        .show(ui, |ui| {
+                            TableBuilder::new(ui)
+                                .striped(true)
+                                .resizable(true)
+                                .column(Column::initial(125.0))
+                                .column(Column::initial(85.0))
+                                .column(Column::initial(145.0).clip(true))
+                                .column(Column::initial(95.0))
+                                .column(Column::initial(220.0).clip(true))
+                                .column(Column::initial(260.0).at_least(200.0))
+                                .header(24.0, |mut header| {
+                                    for title in [
+                                        tr(lang, "Data (UTC)", "Date (UTC)"),
+                                        tr(lang, "Modo", "Mode"),
+                                        tr(lang, "Resultado", "Outcome"),
+                                        tr(lang, "Comandos", "Commands"),
+                                        "Backup",
+                                        tr(lang, "Resumo / Ação", "Summary / Action"),
+                                    ] {
+                                        header.col(|ui| {
+                                            ui.label(RichText::new(title).strong().color(
+                                                if vice {
+                                                    p.accent_secondary
                                                 } else {
-                                                    theme::PALM_MINT
+                                                    p.text_main
                                                 },
-                                            ),
-                                            Some(PlanOutcome::PartiallyCompleted) => (
-                                                tr(lang, "parcial", "partial").into(),
-                                                theme::SUNSET_GOLD,
-                                            ),
-                                            Some(PlanOutcome::Cancelled) => (
-                                                tr(lang, "cancelado", "cancelled").into(),
-                                                theme::SUNSET_GOLD,
-                                            ),
-                                            Some(other) => (outcome_text(other), theme::HEAT_RED),
-                                            None => (
-                                                tr(lang, "registrado", "recorded").into(),
-                                                p.text_muted,
-                                            ),
-                                        };
-                                        ui.label(RichText::new(text).color(color));
-                                    });
-                                    row.col(|ui| {
-                                        if entry.commands_failed > 0 {
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "{} ({} {})",
-                                                    entry.commands_run,
-                                                    entry.commands_failed,
-                                                    tr(lang, "falha", "fail")
-                                                ))
-                                                .color(theme::HEAT_RED),
-                                            );
-                                        } else {
-                                            ui.label(entry.commands_run.to_string());
-                                        }
-                                    });
-                                    row.col(|ui| {
-                                        if let Some(id) = &entry.backup {
-                                            ui.monospace(id.to_string());
-                                        } else {
-                                            ui.label("-");
-                                        }
-                                    });
-                                    row.col(|ui| {
-                                        ui.horizontal(|ui| {
-                                            if let Some(id) = &entry.backup
-                                                && self.backups.iter().any(|b| b.id == *id)
-                                                && ui
-                                                    .add_enabled(
-                                                        can_mutate,
-                                                        egui::Button::new(tr(
-                                                            lang,
-                                                            "Restaurar…",
-                                                            "Restore…",
-                                                        ))
-                                                        .small(),
-                                                    )
-                                                    .clicked()
-                                            {
-                                                restore_id = Some(id.clone());
-                                            }
-                                            if !entry.summary_commands.is_empty() {
-                                                let cmds = entry.summary_commands.join("; ");
-                                                ui.label(
-                                                    RichText::new(cmds)
-                                                        .small()
-                                                        .monospace()
-                                                        .color(p.text_muted),
-                                                );
-                                            }
+                                            ));
                                         });
-                                    });
+                                    }
+                                })
+                                .body(|mut body| {
+                                    for entry in &self.history {
+                                        body.row(28.0, |mut row| {
+                                            row.col(|ui| {
+                                                ui.label(
+                                                    entry
+                                                        .finished_at
+                                                        .strftime("%Y-%m-%d %H:%M")
+                                                        .to_string(),
+                                                );
+                                            });
+                                            row.col(|ui| {
+                                                let (label, color) = if entry.elevated {
+                                                    (tr(lang, "elevado", "elevated"), p.warn_strong)
+                                                } else {
+                                                    (
+                                                        tr(lang, "usuário", "user"),
+                                                        p.accent_secondary,
+                                                    )
+                                                };
+                                                if vice {
+                                                    theme::pill(
+                                                        ui,
+                                                        label,
+                                                        color,
+                                                        color.gamma_multiply(if p.is_light {
+                                                            0.12
+                                                        } else {
+                                                            0.15
+                                                        }),
+                                                        color.gamma_multiply(0.55),
+                                                    );
+                                                } else {
+                                                    ui.label(label);
+                                                }
+                                            });
+                                            row.col(|ui| {
+                                                let (text, color) = match &entry.outcome {
+                                                    Some(PlanOutcome::Completed) => (
+                                                        tr(lang, "concluído", "completed").into(),
+                                                        p.ok,
+                                                    ),
+                                                    Some(PlanOutcome::PartiallyCompleted) => (
+                                                        tr(lang, "parcial", "partial").into(),
+                                                        p.warn,
+                                                    ),
+                                                    Some(PlanOutcome::Cancelled) => (
+                                                        tr(lang, "cancelado", "cancelled").into(),
+                                                        p.warn,
+                                                    ),
+                                                    Some(other) => {
+                                                        (outcome_text(other, lang), p.error)
+                                                    }
+                                                    None => (
+                                                        tr(lang, "registrado", "recorded").into(),
+                                                        p.text_muted,
+                                                    ),
+                                                };
+                                                ui.label(RichText::new(text).color(color));
+                                            });
+                                            row.col(|ui| {
+                                                if entry.commands_failed > 0 {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "{} ({} {})",
+                                                            entry.commands_run,
+                                                            entry.commands_failed,
+                                                            tr(lang, "falha", "fail")
+                                                        ))
+                                                        .color(p.error),
+                                                    );
+                                                } else {
+                                                    ui.label(entry.commands_run.to_string());
+                                                }
+                                            });
+                                            row.col(|ui| {
+                                                if let Some(id) = &entry.backup {
+                                                    ui.monospace(id.to_string());
+                                                } else {
+                                                    ui.label("-");
+                                                }
+                                            });
+                                            row.col(|ui| {
+                                                ui.horizontal(|ui| {
+                                                    if let Some(id) = &entry.backup
+                                                        && self.backups.iter().any(|b| b.id == *id)
+                                                        && ui
+                                                            .add_enabled(
+                                                                can_mutate,
+                                                                egui::Button::new(tr(
+                                                                    lang,
+                                                                    "Restaurar…",
+                                                                    "Restore…",
+                                                                ))
+                                                                .small(),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        restore_id = Some(id.clone());
+                                                    }
+                                                    if !entry.summary_commands.is_empty() {
+                                                        let cmds =
+                                                            entry.summary_commands.join("; ");
+                                                        ui.label(
+                                                            RichText::new(cmds)
+                                                                .small()
+                                                                .monospace()
+                                                                .color(p.text_muted),
+                                                        );
+                                                    }
+                                                });
+                                            });
+                                        });
+                                    }
                                 });
-                            }
                         });
                 });
         }
@@ -3256,20 +3774,26 @@ impl App {
         }
         if let Some(id) = restore_id {
             self.start(
-                "Conferindo o backup e montando o rollback…",
+                tr(
+                    lang,
+                    "Conferindo o backup e montando o rollback…",
+                    "Verifying backup and building rollback plan…",
+                ),
                 move |services, ctx| tasks::plan_rollback(services, id, ctx),
             );
         }
     }
 
     fn log_tab(&mut self, ui: &mut Ui) {
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
         let lang = self.lang();
         ui.horizontal(|ui| {
             theme::section_heading(
                 ui,
                 tr(lang, "Registro de execução", "Execution log"),
-                theme::VICE_CYAN,
+                p.accent_secondary,
                 vice,
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3297,7 +3821,7 @@ impl App {
                     ui.label(
                         RichText::new(tr(lang, "Copiado ✓", "Copied ✓"))
                             .small()
-                            .color(theme::PALM_MINT),
+                            .color(p.ok),
                     );
                 }
             });
@@ -3312,28 +3836,38 @@ impl App {
                 "{} {done}/{total} ({pct}%)",
                 tr(lang, "Progresso:", "Progress:")
             );
-            theme::progress_bar(ui, frac, &label, vice);
+            theme::progress_bar(ui, frac, &label, mode);
         }
         ui.add_space(8.0);
-        theme::terminal_frame(vice).show(ui, |ui| {
+        theme::terminal_frame(mode).show(ui, |ui| {
+            let row_height = ui.text_style_height(&egui::TextStyle::Monospace) + 3.0;
+            let total_rows = self.log.len();
             egui::ScrollArea::vertical()
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
+                .show_rows(ui, row_height, total_rows.max(1), |ui, row_range| {
                     if self.log.is_empty() {
                         ui.monospace(
                             RichText::new(tr(lang, "Aguardando eventos…", "Waiting for events…"))
                                 .color(theme::TEXT_DIM),
                         );
+                        return;
                     }
-                    for line in &self.log {
+                    // Fundo do terminal é sempre escuro (BG_WELL), então cores neon mantêm ótimo contraste.
+                    for idx in row_range {
+                        let Some(line) = self.log.get(idx) else {
+                            continue;
+                        };
                         let color = if !vice {
                             Color32::LIGHT_GRAY
                         } else if line.starts_with('—') {
                             theme::VICE_PINK
                         } else if line.starts_with('▶') {
                             theme::VICE_CYAN
-                        } else if line.starts_with("erro:") || line.contains("FALHOU") {
+                        } else if line.starts_with("erro:")
+                            || line.contains("FALHOU")
+                            || line.contains("FAILED")
+                        {
                             theme::HEAT_RED
                         } else if line.starts_with("aviso:") {
                             theme::SUNSET_GOLD
@@ -3345,7 +3879,10 @@ impl App {
                         } else {
                             theme::TEXT_MUTED
                         };
-                        ui.label(RichText::new(line).monospace().color(color));
+                        ui.add(
+                            egui::Label::new(RichText::new(line).monospace().color(color))
+                                .truncate(),
+                        );
                     }
                 });
         });
@@ -3362,6 +3899,9 @@ impl App {
         let mut clear_caches = false;
         let mut open_path: Option<PathBuf> = None;
 
+        let mut inf_dir_editing = false;
+        let mut inf_dir_committed = false;
+
         egui::ScrollArea::vertical().show(ui, |ui| {
             // Cartão de Aparência / Tema / Escala / Idioma.
             theme::full_card(ui, mode, |ui| {
@@ -3375,7 +3915,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label(tr(lang, "Tema da interface:", "Interface theme:"));
                     for choice in ThemeMode::ALL {
-                        ui.selectable_value(&mut self.settings.theme, choice, choice.label());
+                        ui.selectable_value(&mut self.settings.theme, choice, choice.label(lang));
                     }
                 });
                 ui.add_space(4.0);
@@ -3425,7 +3965,8 @@ impl App {
                     if theme::cyan_button(
                         ui,
                         tr(lang, "Verificar atualização agora", "Check for update now"),
-                        vice,
+                        true,
+                        mode,
                     )
                     .clicked()
                     {
@@ -3465,7 +4006,7 @@ impl App {
                 theme::section_heading(
                     ui,
                     tr(lang, "Retenção de backups", "Backup retention"),
-                    theme::SUNSET_GOLD,
+                    p.warn,
                     vice,
                 );
                 ui.add_space(6.0);
@@ -3501,23 +4042,18 @@ impl App {
                         "Verificação automática (agendador nativo do SO)",
                         "Automatic check (native OS scheduler)",
                     ),
-                    theme::PALM_MINT,
+                    p.ok,
                     vice,
                 );
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| match &self.schedule_status {
                     Some(st) if st.enabled => {
-                        let badge_c = if p.is_light {
-                            Color32::from_rgb(16, 148, 98)
-                        } else {
-                            theme::PALM_MINT
-                        };
                         theme::pill(
                             ui,
                             tr(lang, "ATIVO", "ENABLED"),
-                            badge_c,
-                            badge_c.gamma_multiply(0.16),
-                            badge_c.gamma_multiply(0.65),
+                            p.ok,
+                            p.ok.gamma_multiply(if p.is_light { 0.12 } else { 0.16 }),
+                            p.ok.gamma_multiply(0.65),
                         );
                         if let Some(interval) = st.interval {
                             let label = match lang {
@@ -3547,13 +4083,23 @@ impl App {
                 });
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if theme::cyan_button(ui, tr(lang, "Ativar diária", "Enable daily"), vice)
-                        .clicked()
+                    if theme::cyan_button(
+                        ui,
+                        tr(lang, "Ativar diária", "Enable daily"),
+                        true,
+                        mode,
+                    )
+                    .clicked()
                     {
                         sched_action = Some(Some(ScheduleInterval::Daily));
                     }
-                    if theme::cyan_button(ui, tr(lang, "Ativar semanal", "Enable weekly"), vice)
-                        .clicked()
+                    if theme::cyan_button(
+                        ui,
+                        tr(lang, "Ativar semanal", "Enable weekly"),
+                        true,
+                        mode,
+                    )
+                    .clicked()
                     {
                         sched_action = Some(Some(ScheduleInterval::Weekly));
                     }
@@ -3583,7 +4129,16 @@ impl App {
             if Platform::current() == Some(Platform::Linux) {
                 ui.add_space(10.0);
                 theme::full_card(ui, mode, |ui| {
-                    theme::section_heading(ui, "Linux", theme::PALM_MINT, vice);
+                    theme::section_heading(ui, "Linux", p.ok, vice);
+                    ui.add_space(6.0);
+                    ui.checkbox(
+                        &mut self.settings.allow_firmware_on_battery,
+                        tr(
+                            lang,
+                            "Permitir atualização de firmware (fwupd/UEFI) fora da tomada (não recomendado)",
+                            "Allow firmware (fwupd/UEFI) updates on battery (not recommended)",
+                        ),
+                    );
                     ui.add_space(6.0);
                     if theme::cyan_button(
                         ui,
@@ -3592,7 +4147,8 @@ impl App {
                             "Instalar atalho no menu de aplicativos",
                             "Install desktop application shortcut",
                         ),
-                        vice,
+                        true,
+                        mode,
                     )
                     .clicked()
                     {
@@ -3614,7 +4170,7 @@ impl App {
             if Platform::current() == Some(Platform::Windows) {
                 ui.add_space(10.0);
                 theme::full_card(ui, mode, |ui| {
-                    theme::section_heading(ui, "Windows", theme::SUNSET_CORAL, vice);
+                    theme::section_heading(ui, "Windows", p.warn_strong, vice);
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         ui.label(tr(
@@ -3622,18 +4178,30 @@ impl App {
                             "Pasta de drivers baixados (.inf, .zip ou .cab):",
                             "Local driver folder (.inf, .zip, or .cab):",
                         ));
-                        ui.text_edit_singleline(&mut self.settings.inf_dir);
+                        let edit_resp = ui.text_edit_singleline(&mut self.settings.inf_dir);
+                        inf_dir_editing = edit_resp.has_focus();
+                        if edit_resp.lost_focus() {
+                            inf_dir_committed = true;
+                        }
                         if ui
-                            .button(tr(lang, "Escolher pasta…", "Browse…"))
+                            .add_enabled(
+                                !self.picker_open,
+                                egui::Button::new(tr(lang, "Escolher pasta…", "Browse…")),
+                            )
                             .clicked()
                         {
+                            self.picker_open = true;
                             self.tasks.spawn_blocking(tasks::pick_folder_windows);
                         }
                     });
                     ui.label(
-                        RichText::new("Só pacotes com assinatura WHQL/atestação da Microsoft são instalados; você também pode arrastar e soltar uma pasta ou arquivo .inf/.zip/.cab direto na janela.")
-                            .small()
-                            .color(p.text_muted),
+                        RichText::new(tr(
+                            lang,
+                            "Só pacotes com assinatura WHQL/atestação da Microsoft são instalados; você também pode arrastar e soltar uma pasta ou arquivo .inf/.zip/.cab direto na janela.",
+                            "Only WHQL / Microsoft-attested packages are installed; you can also drag and drop a folder or .inf/.zip/.cab file onto this window.",
+                        ))
+                        .small()
+                        .color(p.text_muted),
                     );
                     ui.checkbox(
                         &mut self.settings.vendor_tools,
@@ -3683,7 +4251,7 @@ impl App {
                 theme::section_heading(
                     ui,
                     tr(lang, "Pastas e versão", "Paths & version"),
-                    theme::LEONIDA_VIOLET,
+                    p.violet,
                     vice,
                 );
                 ui.add_space(6.0);
@@ -3759,28 +4327,53 @@ impl App {
                     .color(if p.is_light {
                         p.accent_primary
                     } else if vice {
-                        theme::SUNSET_GOLD
+                        p.warn
                     } else {
-                        Color32::GRAY
+                        p.text_muted
                     }),
                 );
             });
         });
 
-        if self.settings != before {
+        let ignored_changed = self.settings.ignored_updates != before.ignored_updates;
+        let only_inf_typing = self.settings != before
+            && self.settings.inf_dir != before.inf_dir
+            && inf_dir_editing
+            && !inf_dir_committed;
+        if (self.settings != before && !only_inf_typing) || inf_dir_committed {
             if self.settings.theme != before.theme || self.settings.ui_scale != before.ui_scale {
                 theme::apply(ui.ctx(), self.settings.theme, self.settings.ui_scale);
             }
-            self.settings
-                .save(self.user_paths.as_ref().map(|p| p.config.as_path()));
+            let cfg_dir = self.user_paths.as_ref().map(|p| p.config.as_path());
+            if ignored_changed {
+                self.settings.save(cfg_dir);
+            } else {
+                self.settings.save_gui_only(cfg_dir);
+            }
         }
         if check_update_now {
             self.tasks.spawn_blocking(|| tasks::check_self_update(true));
         }
         if clear_caches {
             let paths = self.user_paths.clone();
+            let inf_dir = (!self.settings.inf_dir.trim().is_empty())
+                .then(|| PathBuf::from(self.settings.inf_dir.trim()));
+            let dropped_markers = [
+                paths.as_ref().map(|p| p.cache.join("dropped-drivers")),
+                Some(std::env::temp_dir().join("drivercalango-dropped")),
+            ];
+            if let Some(current_inf) = &inf_dir
+                && dropped_markers
+                    .iter()
+                    .flatten()
+                    .any(|marker| current_inf.starts_with(marker))
+            {
+                self.settings.inf_dir.clear();
+                self.settings
+                    .save_gui_only(self.user_paths.as_ref().map(|p| p.config.as_path()));
+            }
             self.tasks
-                .spawn_blocking(move || tasks::clear_temp_caches(paths));
+                .spawn_blocking(move || tasks::clear_temp_caches(paths, inf_dir));
         }
         if let Some(path) = open_path {
             self.tasks.spawn_blocking(move || tasks::open_folder(path));
@@ -3805,6 +4398,8 @@ impl App {
 
     /// Janela de revisão: exatamente o que será executado, antes de pedir a elevação.
     fn review(&mut self, ctx: &egui::Context) {
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
         let lang = self.lang();
         let Some(planned) = &self.planned else {
@@ -3851,34 +4446,44 @@ impl App {
                 names.len(),
                 tr(lang, "pacote(s)", "package(s)")
             ),
+            PlanKind::RepairDkms => tr(
+                lang,
+                "Revisar reparo de módulos DKMS",
+                "Review DKMS module repair",
+            )
+            .to_owned(),
         };
         let response = egui::Modal::new(egui::Id::unique("drivercalango-review")).show(ctx, |ui| {
             ui.set_width(ctx.content_rect().width().min(920.0) - 80.0);
             if vice {
-                let (stripe, _) =
-                    ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.0), egui::Sense::hover());
+                let (stripe, _) = ui.allocate_exact_size(
+                    egui::vec2(ui.available_width(), 3.0),
+                    egui::Sense::hover(),
+                );
                 theme::paint_sunset_stripe(ui.painter(), stripe);
                 ui.add_space(6.0);
             }
-            ui.heading(RichText::new(title).strong().color(if vice {
-                theme::SUNSET_GOLD
+            ui.heading(RichText::new(title).strong().color(if p.is_light {
+                p.text_main
+            } else if vice {
+                p.warn
             } else {
-                Color32::WHITE
+                p.text_main
             }));
             ui.label(
-                RichText::new("Nada foi alterado ainda. Isto é exatamente o que será executado:")
-                    .color(if vice {
-                        theme::TEXT_MUTED
-                    } else {
-                        Color32::LIGHT_GRAY
-                    }),
+                RichText::new(tr(
+                    lang,
+                    "Nada foi alterado ainda. Isto é exatamente o que será executado:",
+                    "Nothing has been changed yet. This is exactly what will be executed:",
+                ))
+                .color(p.text_muted),
             );
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
                 .max_height(ctx.content_rect().height() * 0.58)
                 .show(ui, |ui| {
                     if let Some(elevated) = &planned.preview.elevated {
-                        plan_section(ui, elevated, vice);
+                        plan_section(ui, elevated, mode, lang);
                         if elevated.plan.actions.iter().any(|a| {
                             matches!(
                                 a.action,
@@ -3889,8 +4494,12 @@ impl App {
                         }) {
                             ui.add_space(6.0);
                             ui.colored_label(
-                                theme::SUNSET_GOLD,
-                                "⚠ Aviso (firmware): não há cópia do firmware; voltar à versão anterior depende de o LVFS ainda publicá-la e de o dispositivo aceitar downgrade.",
+                                p.warn,
+                                tr(
+                                    lang,
+                                    "⚠ Aviso (firmware): não há cópia do firmware; voltar à versão anterior depende de o LVFS ainda publicá-la e de o dispositivo aceitar downgrade.",
+                                    "⚠ Warning (firmware): firmware cannot be copied before flashing; downgrading depends on LVFS still hosting the older version and device support.",
+                                ),
                             );
                         }
                         if elevated.plan.actions.iter().any(|a| {
@@ -3903,8 +4512,12 @@ impl App {
                         }) {
                             ui.add_space(6.0);
                             ui.colored_label(
-                                theme::SUNSET_GOLD,
-                                "⚠ Aviso (rollback): após restaurar, o Windows Update pode voltar a oferecer o driver novo.",
+                                p.warn,
+                                tr(
+                                    lang,
+                                    "⚠ Aviso (rollback): após restaurar, o Windows Update pode voltar a oferecer o driver novo.",
+                                    "⚠ Warning (rollback): after restoring, Windows Update may offer the newer driver again.",
+                                ),
                             );
                         }
                         if planned.report.capabilities.secure_boot == Some(true)
@@ -3912,38 +4525,54 @@ impl App {
                         {
                             ui.add_space(6.0);
                             ui.colored_label(
-                                theme::SUNSET_GOLD,
-                                "⚠ Aviso (Secure Boot + DKMS/MOK): após reiniciar, a tela azul do MOK Manager pode pedir a senha temporária criada para autorizar a chave do módulo (Enroll MOK → Continue → Yes).",
+                                p.warn,
+                                tr(
+                                    lang,
+                                    "⚠ Aviso (Secure Boot + DKMS/MOK): após reiniciar, a tela azul do MOK Manager pode pedir a senha temporária criada para autorizar a chave do módulo (Enroll MOK → Continue → Yes).",
+                                    "⚠ Warning (Secure Boot + DKMS/MOK): after rebooting, the blue MOK Manager screen may ask for the temporary password to enroll the module signing key (Enroll MOK → Continue → Yes).",
+                                ),
                             );
                         }
                     }
-                    if planned.report.capabilities.power.is_some_and(|p| !p.on_ac)
+                    if planned.report.capabilities.power.is_some_and(|pw| !pw.on_ac)
                         && matches!(planned.kind, PlanKind::Update)
                     {
                         ui.add_space(6.0);
                         ui.colored_label(
-                            theme::SUNSET_GOLD,
-                            "⚠ Aviso (bateria): este computador está fora da tomada. Conecte o carregador antes de aplicar atualizações de driver ou firmware.",
+                            p.warn,
+                            tr(
+                                lang,
+                                "⚠ Aviso (bateria): este computador está fora da tomada. Conecte o carregador antes de aplicar atualizações de driver ou firmware.",
+                                "⚠ Warning (battery): this computer is running on battery. Plug in AC power before applying driver or firmware updates.",
+                            ),
                         );
                     }
                     if let Some(user) = &planned.preview.user {
                         ui.add_space(8.0);
                         theme::section_heading(
                             ui,
-                            "Aplicativos, sem elevação (versões atuais registradas antes)",
-                            theme::VICE_CYAN,
+                            tr(
+                                lang,
+                                "Aplicativos, sem elevação (versões atuais registradas antes)",
+                                "Applications, without elevation (current versions recorded first)",
+                            ),
+                            p.accent_secondary,
                             vice,
                         );
                         let platform = Platform::current().unwrap_or(Platform::Linux);
                         for action in &user.actions {
-                            action_section(ui, platform, action, vice);
+                            action_section(ui, platform, action, mode);
                         }
                     }
                     if is_delete {
                         ui.add_space(6.0);
                         ui.colored_label(
-                            theme::HEAT_RED,
-                            "⚠ Atenção: esta ação apaga o(s) backup(s) permanentemente; não será mais possível restaurar esse estado.",
+                            p.error,
+                            tr(
+                                lang,
+                                "⚠ Atenção: esta ação apaga o(s) backup(s) permanentemente; não será mais possível restaurar esse estado.",
+                                "⚠ Caution: this action permanently deletes the backup(s); you will no longer be able to restore that state.",
+                            ),
                         );
                     }
                 });
@@ -3953,21 +4582,27 @@ impl App {
                 .preview
                 .elevated
                 .as_ref()
-                .is_some_and(|p| p.elevation_required)
+                .is_some_and(|prev| prev.elevation_required)
             {
                 ui.label(
                     RichText::new(match (planned.report.system.elevated, Platform::current()) {
-                        (true, _) => "Rodando como administrador: nenhuma senha será pedida.",
-                        (false, Some(Platform::Windows)) => {
-                            "O Windows vai pedir permissão de administrador (UAC) uma única vez."
-                        }
-                        (false, _) => "O sistema vai pedir sua senha (polkit) uma única vez.",
+                        (true, _) => tr(
+                            lang,
+                            "Rodando como administrador: nenhuma senha será pedida.",
+                            "Running as administrator: no password prompt will appear.",
+                        ),
+                        (false, Some(Platform::Windows)) => tr(
+                            lang,
+                            "O Windows vai pedir permissão de administrador (UAC) uma única vez.",
+                            "Windows will prompt for administrator permission (UAC) once.",
+                        ),
+                        (false, _) => tr(
+                            lang,
+                            "O sistema vai pedir sua senha (polkit) uma única vez.",
+                            "The system will ask for your password (polkit) once.",
+                        ),
                     })
-                    .color(if vice {
-                        theme::VICE_CYAN
-                    } else {
-                        Color32::LIGHT_GRAY
-                    }),
+                    .color(p.accent_secondary),
                 );
             }
             ui.add_space(6.0);
@@ -3977,11 +4612,11 @@ impl App {
                         ui,
                         tr(lang, "Apagar permanentemente", "Delete permanently"),
                         true,
-                        vice,
+                        mode,
                     )
                     .clicked()
                 } else {
-                    theme::gradient_button(ui, tr(lang, "Aplicar agora", "Apply now"), true, vice)
+                    theme::gradient_button(ui, tr(lang, "Aplicar agora", "Apply now"), true, mode)
                         .clicked()
                 };
                 if confirm_clicked {
@@ -4009,6 +4644,11 @@ impl App {
                             lang,
                             "Limpando Driver Store (backup primeiro)…",
                             "Cleaning Driver Store (backup first)…",
+                        ),
+                        PlanKind::RepairDkms => tr(
+                            lang,
+                            "Reparando módulos DKMS (backup primeiro)…",
+                            "Repairing DKMS modules (backup first)…",
                         ),
                         _ => tr(
                             lang,
@@ -4057,32 +4697,42 @@ impl App {
                     ui.add_space(6.0);
                 }
                 ui.heading(
-                    RichText::new(format!("Encontrar driver — {}", item.device_name))
-                        .strong()
-                        .color(if p.is_light {
-                            p.text_main
-                        } else if vice {
-                            theme::SUNSET_GOLD
-                        } else {
-                            Color32::WHITE
-                        }),
+                    RichText::new(format!(
+                        "{} — {}",
+                        tr(lang, "Encontrar driver", "Find driver"),
+                        item.device_name
+                    ))
+                    .strong()
+                    .color(if p.is_light {
+                        p.text_main
+                    } else if vice {
+                        p.warn
+                    } else {
+                        p.text_main
+                    }),
                 );
                 ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if item.likely_optional {
                         theme::pill(
                             ui,
-                            "OPCIONAL NESTE SISTEMA",
+                            tr(lang, "OPCIONAL NESTE SISTEMA", "OPTIONAL ON THIS SYSTEM"),
                             p.accent_secondary,
-                            p.accent_secondary.gamma_multiply(0.16),
+                            p.accent_secondary
+                                .gamma_multiply(if p.is_light { 0.12 } else { 0.16 }),
                             p.accent_secondary.gamma_multiply(0.65),
                         );
                     } else {
                         theme::pill(
                             ui,
-                            "BUSCA OFICIAL POR HARDWARE ID",
+                            tr(
+                                lang,
+                                "BUSCA OFICIAL POR HARDWARE ID",
+                                "OFFICIAL HARDWARE ID LOOKUP",
+                            ),
                             p.accent_primary,
-                            p.accent_primary.gamma_multiply(0.16),
+                            p.accent_primary
+                                .gamma_multiply(if p.is_light { 0.12 } else { 0.16 }),
                             p.accent_primary.gamma_multiply(0.65),
                         );
                     }
@@ -4093,9 +4743,9 @@ impl App {
                         theme::pill(
                             ui,
                             &format!("OEM: {oem}"),
-                            theme::SUNSET_GOLD,
-                            theme::SUNSET_GOLD.gamma_multiply(0.14),
-                            theme::SUNSET_GOLD.gamma_multiply(0.55),
+                            p.warn,
+                            p.warn.gamma_multiply(if p.is_light { 0.12 } else { 0.14 }),
+                            p.warn.gamma_multiply(0.55),
                         );
                     }
                 });
@@ -4126,7 +4776,7 @@ impl App {
                                     ui.label(
                                         RichText::new(tr(lang, "Copiado ✓", "Copied ✓"))
                                             .small()
-                                            .color(theme::PALM_MINT),
+                                            .color(p.ok),
                                     );
                                 }
                             });
@@ -4138,7 +4788,7 @@ impl App {
                 let advice_accent = if item.likely_optional {
                     p.accent_secondary
                 } else {
-                    theme::SUNSET_GOLD
+                    p.warn
                 };
                 Frame::new()
                     .fill(advice_accent.gamma_multiply(0.09))
@@ -4153,7 +4803,11 @@ impl App {
                 ui.add_space(10.0);
                 theme::section_heading(
                     ui,
-                    "Links oficiais de download e diagnóstico",
+                    tr(
+                        lang,
+                        "Links oficiais de download e diagnóstico",
+                        "Official download & diagnostic links",
+                    ),
                     p.accent_primary,
                     vice,
                 );
@@ -4163,7 +4817,11 @@ impl App {
                     .max_height(ctx.content_rect().height() * 0.42)
                     .show(ui, |ui| {
                         if item.links.is_empty() {
-                            ui.label("Nenhum link oficial disponível para este identificador.");
+                            ui.label(tr(
+                                lang,
+                                "Nenhum link oficial disponível para este identificador.",
+                                "No official link available for this identifier.",
+                            ));
                         }
                         for link in &item.links {
                             theme::card_frame_mode(mode)
@@ -4195,7 +4853,8 @@ impl App {
                                                 if theme::cyan_button(
                                                     ui,
                                                     tr(lang, "Abrir ↗", "Open ↗"),
-                                                    vice,
+                                                    true,
+                                                    mode,
                                                 )
                                                 .clicked()
                                                 {
@@ -4222,7 +4881,7 @@ impl App {
                             "Check official channels",
                         ),
                         self.busy.is_none(),
-                        vice,
+                        mode,
                     )
                     .clicked()
                     {
@@ -4252,6 +4911,8 @@ impl App {
 
     /// Modal de comparação antes/depois entre o scan anterior e o atual.
     fn diff_modal(&mut self, ctx: &egui::Context) {
+        let mode = self.theme_mode();
+        let p = mode.palette();
         let vice = self.is_vice();
         let lang = self.lang();
         let Some(diff) = self.diff_modal.clone() else {
@@ -4276,10 +4937,12 @@ impl App {
                         "Scan comparison (before → after)",
                     ))
                     .strong()
-                    .color(if vice {
-                        theme::SUNSET_GOLD
+                    .color(if p.is_light {
+                        p.text_main
+                    } else if vice {
+                        p.warn
                     } else {
-                        Color32::WHITE
+                        p.text_main
                     }),
                 );
                 ui.label(
@@ -4289,11 +4952,7 @@ impl App {
                         diff.after_at.strftime("%Y-%m-%d %H:%M UTC")
                     ))
                     .small()
-                    .color(if vice {
-                        theme::TEXT_MUTED
-                    } else {
-                        Color32::GRAY
-                    }),
+                    .color(p.text_muted),
                 );
                 ui.add_space(8.0);
 
@@ -4308,12 +4967,12 @@ impl App {
                                     "✓ No changes detected between the two scans.",
                                 ))
                                 .strong()
-                                .color(theme::PALM_MINT),
+                                .color(p.ok),
                             );
                             return;
                         }
                         if let Some((before, after)) = &diff.os_changed {
-                            ui.label(format!("SO: {before} → {after}"));
+                            ui.label(format!("{}: {before} → {after}", tr(lang, "SO", "OS")));
                         }
                         if let Some((before, after)) = &diff.kernel_changed {
                             ui.label(format!(
@@ -4331,7 +4990,7 @@ impl App {
                                     tr(lang, "Drivers alterados", "Changed drivers"),
                                     diff.driver_changes.len()
                                 ),
-                                theme::VICE_CYAN,
+                                p.accent_secondary,
                                 vice,
                             );
                             for c in &diff.driver_changes {
@@ -4354,13 +5013,15 @@ impl App {
                                     tr(lang, "Mudanças de status", "Status changes"),
                                     diff.status_changes.len()
                                 ),
-                                theme::SUNSET_GOLD,
+                                p.warn,
                                 vice,
                             );
                             for c in &diff.status_changes {
                                 ui.label(format!(
-                                    "• {}: {:?} → {:?}",
-                                    c.device_name, c.before, c.after
+                                    "• {}: {} → {}",
+                                    c.device_name,
+                                    device_status_text(&c.before, lang),
+                                    device_status_text(&c.after, lang)
                                 ));
                             }
                         }
@@ -4373,14 +5034,18 @@ impl App {
                                     tr(lang, "Dispositivos adicionados", "Devices added"),
                                     diff.devices_added.len()
                                 ),
-                                theme::PALM_MINT,
+                                p.ok,
                                 vice,
                             );
                             for d in &diff.devices_added {
                                 ui.label(format!(
                                     "+ {} ({})",
                                     d.name,
-                                    d.driver.as_deref().unwrap_or("sem driver")
+                                    d.driver.as_deref().unwrap_or(tr(
+                                        lang,
+                                        "sem driver",
+                                        "no driver"
+                                    ))
                                 ));
                             }
                         }
@@ -4393,7 +5058,7 @@ impl App {
                                     tr(lang, "Dispositivos removidos", "Devices removed"),
                                     diff.devices_removed.len()
                                 ),
-                                theme::HEAT_RED,
+                                p.error,
                                 vice,
                             );
                             for d in &diff.devices_removed {
@@ -4405,7 +5070,7 @@ impl App {
                             theme::section_heading(
                                 ui,
                                 &format!("Firmware ({})", diff.firmware_changes.len()),
-                                theme::LEONIDA_VIOLET,
+                                p.violet,
                                 vice,
                             );
                             for f in &diff.firmware_changes {
@@ -4426,15 +5091,21 @@ impl App {
                                     tr(lang, "Pacotes de driver", "Driver packages"),
                                     diff.package_changes.len()
                                 ),
-                                theme::VICE_PINK,
+                                p.accent_primary,
                                 vice,
                             );
-                            for p in &diff.package_changes {
+                            for pkg in &diff.package_changes {
                                 ui.label(format!(
                                     "• {}: {} → {}",
-                                    p.name,
-                                    p.before_version.as_deref().unwrap_or("(novo)"),
-                                    p.after_version.as_deref().unwrap_or("(removido)")
+                                    pkg.name,
+                                    pkg.before_version
+                                        .as_deref()
+                                        .unwrap_or(tr(lang, "(novo)", "(new)")),
+                                    pkg.after_version.as_deref().unwrap_or(tr(
+                                        lang,
+                                        "(removido)",
+                                        "(removed)"
+                                    ))
                                 ));
                             }
                         }
@@ -4451,24 +5122,18 @@ impl App {
     }
 
     fn tab_badge(&self, tab: Tab) -> Option<(String, Color32)> {
+        let p = self.theme_mode().palette();
         match tab {
             Tab::Devices => {
                 let report = self.report.as_ref()?;
-                let platform = report.system.platform;
-                let problems = report
-                    .inventory
-                    .devices
-                    .iter()
-                    .filter(|d| match d.status {
-                        DeviceStatus::Error { .. } => true,
-                        DeviceStatus::NoDriver => !driver_lookup::is_likely_optional(platform, d),
-                        _ => false,
-                    })
-                    .count();
+                let problems = self.metrics.problems();
                 if problems > 0 {
-                    Some((problems.to_string(), theme::SUNSET_GOLD))
+                    Some((problems.to_string(), p.warn))
                 } else {
-                    Some((report.inventory.devices.len().to_string(), theme::VICE_CYAN))
+                    Some((
+                        report.inventory.devices.len().to_string(),
+                        p.accent_secondary,
+                    ))
                 }
             }
             Tab::Updates => {
@@ -4481,18 +5146,14 @@ impl App {
                     .count();
                 Some((
                     count.to_string(),
-                    if count > 0 {
-                        theme::VICE_PINK
-                    } else {
-                        theme::PALM_MINT
-                    },
+                    if count > 0 { p.accent_primary } else { p.ok },
                 ))
             }
             Tab::Backups if !self.backups.is_empty() => {
-                Some((self.backups.len().to_string(), theme::VICE_CYAN))
+                Some((self.backups.len().to_string(), p.accent_secondary))
             }
             Tab::History if !self.history.is_empty() => {
-                Some((self.history.len().to_string(), theme::LEONIDA_VIOLET))
+                Some((self.history.len().to_string(), p.violet))
             }
             _ => None,
         }
@@ -4520,26 +5181,31 @@ fn plan_touches_dkms(plan: &calango_core::plan::ExecutionPlan) -> bool {
     })
 }
 
-fn status_label(status: ActionStatus) -> &'static str {
+fn status_label(status: ActionStatus, lang: ResolvedLang) -> &'static str {
     match status {
         ActionStatus::Succeeded => "ok",
-        ActionStatus::SucceededRebootRequired => "ok (reinício pendente)",
-        ActionStatus::SucceededWithWarning => "ok, com aviso",
-        ActionStatus::Failed => "FALHOU",
-        ActionStatus::NotRun => "não executada",
+        ActionStatus::SucceededRebootRequired => {
+            tr(lang, "ok (reinício pendente)", "ok (reboot required)")
+        }
+        ActionStatus::SucceededWithWarning => tr(lang, "ok, com aviso", "ok, with warning"),
+        ActionStatus::Failed => tr(lang, "FALHOU", "FAILED"),
+        ActionStatus::NotRun => tr(lang, "não executada", "not run"),
     }
 }
 
-fn summary(outcome: &UpdateOutcome) -> String {
+fn summary(outcome: &UpdateOutcome, lang: ResolvedLang) -> String {
     let part = |title: &str, report: &ExecutionReport| {
         let failed = report
             .actions
             .iter()
             .filter(|a| a.status == ActionStatus::Failed)
             .count();
-        let mut text = format!("{title}: {}", outcome_text(&report.outcome));
+        let mut text = format!("{title}: {}", outcome_text(&report.outcome, lang));
         if failed > 0 {
-            text.push_str(&format!(" ({failed} falha(s); veja o Registro)"));
+            text.push_str(&format!(
+                " ({failed} {})",
+                tr(lang, "falha(s); veja o Registro", "failure(s); see Log")
+            ));
         }
         if let Some(backup) = &report.backup {
             text.push_str(&format!(" · backup {backup}"));
@@ -4548,45 +5214,51 @@ fn summary(outcome: &UpdateOutcome) -> String {
     };
     let mut parts: Vec<String> = Vec::new();
     if let Some(report) = &outcome.elevated {
-        parts.push(part("Sistema", report));
+        parts.push(part(tr(lang, "Sistema", "System"), report));
     }
     if let Some(report) = &outcome.user {
-        parts.push(part("Aplicativos", report));
+        parts.push(part(tr(lang, "Aplicativos", "Apps"), report));
     }
     if outcome.reboot_required() {
-        parts.push("reinicie o computador para concluir".into());
+        parts.push(
+            tr(
+                lang,
+                "reinicie o computador para concluir",
+                "restart your computer to finish",
+            )
+            .into(),
+        );
     }
     parts.join(" — ")
 }
 
-fn phase_color(phase: Phase) -> Color32 {
+fn phase_color(phase: Phase, mode: ThemeMode) -> Color32 {
+    let p = mode.palette();
     match phase {
-        Phase::Prepare => theme::LEONIDA_VIOLET,
-        Phase::Backup => theme::VICE_CYAN,
-        Phase::Verify => theme::SUNSET_GOLD,
-        Phase::Apply => theme::VICE_PINK,
+        Phase::Prepare => p.violet,
+        Phase::Backup => p.accent_secondary,
+        Phase::Verify => p.warn,
+        Phase::Apply => p.accent_primary,
     }
 }
 
-fn action_section(ui: &mut Ui, platform: Platform, action: &ActionPreview, vice: bool) {
+fn action_section(ui: &mut Ui, platform: Platform, action: &ActionPreview, mode: ThemeMode) {
+    let p = mode.palette();
+    let vice = mode.is_stylized();
     ui.add_space(4.0);
     ui.horizontal_wrapped(|ui| {
         ui.label(
             RichText::new(format!("{:>2}.", action.id + 1))
                 .strong()
-                .color(if vice {
-                    theme::TEXT_MUTED
-                } else {
-                    Color32::GRAY
-                }),
+                .color(p.text_muted),
         );
-        let color = phase_color(action.phase);
+        let color = phase_color(action.phase, mode);
         if vice {
             theme::pill(
                 ui,
                 &action.phase.to_string(),
                 color,
-                color.gamma_multiply(0.16),
+                color.gamma_multiply(if p.is_light { 0.12 } else { 0.16 }),
                 color.gamma_multiply(0.60),
             );
         } else {
@@ -4598,33 +5270,21 @@ fn action_section(ui: &mut Ui, platform: Platform, action: &ActionPreview, vice:
         ui.label(
             RichText::new(format!("      ↳ {trust}"))
                 .small()
-                .color(if vice {
-                    theme::PALM_MINT
-                } else {
-                    Color32::GRAY
-                }),
+                .color(p.ok),
         );
     }
     for step in &action.steps {
         ui.label(
             RichText::new(format!("     {}", step_text(platform, step)))
                 .monospace()
-                .color(if vice {
-                    theme::TEXT_MUTED
-                } else {
-                    Color32::LIGHT_GRAY
-                }),
+                .color(p.text_muted),
         );
     }
     if let Some(simulation) = &action.simulation {
         ui.label(
             RichText::new(format!("     {}:", simulation.title))
                 .small()
-                .color(if vice {
-                    theme::VICE_CYAN
-                } else {
-                    Color32::GRAY
-                }),
+                .color(p.accent_secondary),
         );
         for line in &simulation.lines {
             ui.monospace(format!("       {line}"));
@@ -4632,10 +5292,15 @@ fn action_section(ui: &mut Ui, platform: Platform, action: &ActionPreview, vice:
     }
 }
 
-fn plan_section(ui: &mut Ui, preview: &PlanPreview, vice: bool) {
+fn plan_section(ui: &mut Ui, preview: &PlanPreview, mode: ThemeMode, lang: ResolvedLang) {
+    let p = mode.palette();
     let platform = preview.plan.platform;
     ui.collapsing(
-        "Preparação da pasta protegida (sempre, antes do plano)",
+        tr(
+            lang,
+            "Preparação da pasta protegida (sempre, antes do plano)",
+            "Protected directory bootstrap (always runs before the plan)",
+        ),
         |ui| {
             for step in &preview.bootstrap {
                 ui.monospace(step_text(platform, step));
@@ -4643,21 +5308,29 @@ fn plan_section(ui: &mut Ui, preview: &PlanPreview, vice: bool) {
         },
     );
     for action in &preview.actions {
-        action_section(ui, platform, action, vice);
+        action_section(ui, platform, action, mode);
     }
     ui.add_space(4.0);
     ui.label(
         RichText::new(format!(
-            "Plano {} · válido até {}",
+            "{} {} · {} {}",
+            tr(lang, "Plano", "Plan"),
             preview.plan.id,
+            tr(lang, "válido até", "valid until"),
             preview.plan.expires_at.strftime("%H:%M:%S UTC")
         ))
         .small()
-        .color(if vice { theme::TEXT_DIM } else { Color32::GRAY }),
+        .color(p.text_dim),
     );
 }
 
 impl eframe::App for App {
+    fn on_exit(&mut self) {
+        if let Some((_, cancel)) = &self.busy {
+            cancel.cancel();
+        }
+    }
+
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(msg) = self.rx.try_recv() {
             self.handle(msg);
@@ -4671,12 +5344,13 @@ impl eframe::App for App {
         let vice = self.is_vice();
         let lang = self.lang();
 
-        // Atalhos de teclado globais (quando nenhum campo de texto tem foco).
-        if !ctx.egui_wants_keyboard_input() {
-            let (scan_pressed, esc_pressed, tab_shortcut) = ctx.input(|i| {
+        // Atalhos de teclado globais (apenas quando nenhum modal nem campo de texto está ativo).
+        let modal_open =
+            self.planned.is_some() || self.lookup_modal.is_some() || self.diff_modal.is_some();
+        if !modal_open && !ctx.egui_wants_keyboard_input() {
+            let (scan_pressed, tab_shortcut) = ctx.input(|i| {
                 let scan = i.key_pressed(egui::Key::F5)
                     || (i.modifiers.command && i.key_pressed(egui::Key::R));
-                let esc = i.key_pressed(egui::Key::Escape);
                 let mut tab_idx: Option<usize> = None;
                 if i.modifiers.command {
                     for (idx, key) in [
@@ -4697,18 +5371,8 @@ impl eframe::App for App {
                         }
                     }
                 }
-                (scan, esc, tab_idx)
+                (scan, tab_idx)
             });
-            if esc_pressed {
-                if self.lookup_modal.is_some() {
-                    self.lookup_modal = None;
-                    self.lookup_copied = false;
-                } else if self.diff_modal.is_some() {
-                    self.diff_modal = None;
-                } else if self.planned.is_some() {
-                    self.planned = None;
-                }
-            }
             if let Some(idx) = tab_shortcut
                 && let Some(&target) = Tab::ALL.get(idx)
             {
@@ -4741,7 +5405,7 @@ impl eframe::App for App {
             let stripe = Rect::from_min_max(Pos2::new(r.left(), r.bottom() - 3.0), r.max);
             let painter = ui.painter_at(r);
             if self.busy.is_some() {
-                theme::paint_shimmer_bar(&painter, stripe, ctx.input(|i| i.time));
+                theme::paint_shimmer_bar(&painter, stripe, ctx.input(|i| i.time), mode);
             } else {
                 theme::paint_sunset_stripe(&painter, stripe);
             }
@@ -4785,6 +5449,7 @@ impl eframe::App for App {
                             &self.brand_icon,
                             env!("CARGO_PKG_VERSION"),
                             mode,
+                            lang,
                         );
                     });
                 });
@@ -4873,30 +5538,19 @@ impl eframe::App for App {
         }
         if !dropped_paths.is_empty() {
             if Platform::current() == Some(Platform::Windows) {
-                match tasks::stage_dropped_drivers(self.user_paths.as_ref(), &dropped_paths) {
-                    Ok(dir) => {
-                        self.settings.inf_dir = dir.to_string_lossy().into_owned();
-                        self.settings
-                            .save(self.user_paths.as_ref().map(|p| p.config.as_path()));
-                        self.set_notice(
-                            true,
-                            format!(
-                                "{} {}",
-                                tr(lang, "Pasta de drivers carregada:", "Driver folder loaded:"),
-                                dir.display()
-                            ),
-                        );
-                        self.start(
-                            tr(
-                                lang,
-                                "Analisando drivers arrastados (WHQL)…",
-                                "Scanning dropped drivers (WHQL)…",
-                            ),
-                            tasks::find_updates,
-                        );
-                    }
-                    Err(err) => self.set_notice(false, err),
-                }
+                let paths = self.user_paths.clone();
+                self.set_notice(
+                    true,
+                    tr(
+                        lang,
+                        "Preparando pacotes de driver arrastados…",
+                        "Staging dropped driver packages…",
+                    )
+                    .to_owned(),
+                );
+                self.tasks.spawn_blocking(move || {
+                    Msg::DriversStaged(tasks::stage_dropped_drivers(paths.as_ref(), &dropped_paths))
+                });
             } else {
                 self.set_notice(
                     false,

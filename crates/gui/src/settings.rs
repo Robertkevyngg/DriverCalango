@@ -95,19 +95,24 @@ impl Settings {
         settings
     }
 
-    pub fn save(&self, config_dir: Option<&Path>) {
+    pub fn save_gui_only(&self, config_dir: Option<&Path>) {
         let Some(dir) = config_dir else {
             return;
         };
-        let result = std::fs::create_dir_all(dir).and_then(|()| {
-            std::fs::write(
-                Self::file(dir),
-                serde_json::to_vec_pretty(self).unwrap_or_default(),
-            )
+        let result = calango_core::fsutil::ensure_user_dir_nolink(dir).and_then(|()| {
+            let data = serde_json::to_vec_pretty(self).unwrap_or_default();
+            calango_core::fsutil::write_atomic(&Self::file(dir), &data)
         });
         if let Err(err) = result {
             tracing::warn!(error = %err, "não foi possível salvar as preferências");
         }
+    }
+
+    pub fn save(&self, config_dir: Option<&Path>) {
+        self.save_gui_only(config_dir);
+        let Some(dir) = config_dir else {
+            return;
+        };
         let shared = UserConfig {
             ignored_updates: self.ignored_updates.clone(),
         };
@@ -152,5 +157,25 @@ mod tests {
         let reloaded_cfg = UserConfig::load(Some(tmp.path()));
         assert!(reloaded_cfg.is_ignored("pkg:linux-firmware"));
         assert!(reloaded_cfg.is_ignored("winget:Git.Git"));
+    }
+
+    #[test]
+    fn save_gui_only_preserves_external_cli_ignored_updates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut gui = Settings::default();
+        gui.save(Some(tmp.path()));
+
+        // CLI adiciona um item ignorado enquanto a GUI está aberta.
+        let mut cli_cfg = UserConfig::load(Some(tmp.path()));
+        cli_cfg.ignore("winget:Foo.Bar");
+        cli_cfg.save(Some(tmp.path())).unwrap();
+
+        // Usuário altera apenas o tema na GUI.
+        gui.theme = ThemeMode::MiamiDaylight;
+        gui.save_gui_only(Some(tmp.path()));
+
+        let reloaded = Settings::load(Some(tmp.path()));
+        assert_eq!(reloaded.theme, ThemeMode::MiamiDaylight);
+        assert!(reloaded.ignored_updates.contains("winget:Foo.Bar"));
     }
 }

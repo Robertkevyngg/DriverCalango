@@ -2,9 +2,11 @@
 //! a interface nunca espera por elas (não congela) — só redesenha quando chega mensagem.
 
 use std::future::Future;
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use tokio_util::sync::CancellationToken;
@@ -53,31 +55,46 @@ pub enum PlanKind {
     DeleteBackups(Vec<BackupId>),
     Refresh,
     Cleanup(Vec<String>),
+    RepairDkms,
+}
+
+/// Release mais nova encontrada no GitHub + se pode ser instalada automaticamente aqui.
+#[derive(Debug, Clone)]
+pub struct AvailableRelease {
+    pub release: calango_updater::Release,
+    pub can_install: std::result::Result<(), String>,
 }
 
 #[derive(Debug)]
 pub enum Msg {
-    Scanned(Result<Box<ScanReport>, String>),
-    Updates(Result<Box<(ScanReport, UpdateSearch)>, String>),
-    Planned(Result<Box<Planned>, String>),
+    Scanned {
+        result: std::result::Result<Box<ScanReport>, String>,
+        post_apply: Option<(Option<BackupId>, Vec<diagnostics::RegressionFinding>)>,
+    },
+    Updates(std::result::Result<Box<(ScanReport, UpdateSearch)>, String>),
+    Planned(std::result::Result<Box<Planned>, String>),
     Progress(ProgressEvent),
-    Applied(Result<UpdateOutcome, String>),
-    Backups(Result<Vec<BackupSummary>, String>),
-    Verified(Result<String, String>),
+    Applied(std::result::Result<UpdateOutcome, String>),
+    Backups(std::result::Result<Vec<BackupSummary>, String>),
+    Verified(std::result::Result<String, String>),
     SelfUpdate {
         manual: bool,
-        result: Result<Option<calango_updater::Release>, String>,
+        result: std::result::Result<Option<AvailableRelease>, String>,
     },
     SelfUpdateProgress(u64, u64),
-    SelfUpdateInstalled(Result<String, String>),
-    Info(Result<String, String>),
+    SelfUpdateInstalled(std::result::Result<String, String>),
+    Info(std::result::Result<String, String>),
     FolderPicked(Option<String>),
     ExportTargetPicked(BackupId, Option<String>),
+    DriversStaged(std::result::Result<PathBuf, String>),
     History(Vec<HistoryEntry>),
-    Schedule(Result<ScheduleStatus, String>),
-    DriverStore(Result<Vec<DriverStorePackage>, String>),
-    Diff(Result<Box<ScanDiff>, String>),
-    KitVerified(Result<Option<Box<VerifiedKit>>, String>),
+    Schedule {
+        manual: bool,
+        result: std::result::Result<ScheduleStatus, String>,
+    },
+    DriverStore(std::result::Result<Vec<DriverStorePackage>, String>),
+    Diff(std::result::Result<Box<ScanDiff>, String>),
+    KitVerified(std::result::Result<Option<Box<VerifiedKit>>, String>),
 }
 
 /// Progresso das operações → canal da interface.
@@ -96,9 +113,17 @@ impl ProgressSink for GuiProgress {
 
 /// Executor das tarefas da interface.
 pub struct Tasks {
-    runtime: tokio::runtime::Runtime,
+    runtime: Option<tokio::runtime::Runtime>,
     tx: Sender<Msg>,
     egui: eframe::egui::Context,
+}
+
+impl Drop for Tasks {
+    fn drop(&mut self) {
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_timeout(Duration::from_millis(300));
+        }
+    }
 }
 
 impl Tasks {
@@ -108,7 +133,11 @@ impl Tasks {
             .enable_all()
             .build()
             .context("runtime de background")?;
-        Ok(Self { runtime, tx, egui })
+        Ok(Self {
+            runtime: Some(runtime),
+            tx,
+            egui,
+        })
     }
 
     pub fn op_context(&self, cancel: CancellationToken) -> OpContext {
@@ -125,8 +154,11 @@ impl Tasks {
     where
         F: Future<Output = Msg> + Send + 'static,
     {
+        let Some(rt) = &self.runtime else {
+            return;
+        };
         let (tx, egui) = (self.tx.clone(), self.egui.clone());
-        self.runtime.spawn(async move {
+        rt.spawn(async move {
             let msg = task.await;
             let _ = tx.send(msg);
             egui.request_repaint();
@@ -138,8 +170,11 @@ impl Tasks {
     where
         F: FnOnce(Sender<Msg>, eframe::egui::Context) -> Msg + Send + 'static,
     {
+        let Some(rt) = &self.runtime else {
+            return;
+        };
         let (tx, egui) = (self.tx.clone(), self.egui.clone());
-        self.runtime.spawn_blocking(move || {
+        rt.spawn_blocking(move || {
             let msg = task(tx.clone(), egui.clone());
             let _ = tx.send(msg);
             egui.request_repaint();
@@ -151,8 +186,11 @@ impl Tasks {
     where
         F: FnOnce() -> Msg + Send + 'static,
     {
+        let Some(rt) = &self.runtime else {
+            return;
+        };
         let (tx, egui) = (self.tx.clone(), self.egui.clone());
-        self.runtime.spawn_blocking(move || {
+        rt.spawn_blocking(move || {
             let _ = tx.send(task());
             egui.request_repaint();
         });
@@ -184,6 +222,10 @@ impl Services {
     /// Runner atrás do `DryRunRunner`: a interface nunca executa nada que altere o sistema;
     /// isso só acontece no worker elevado (ou nas ações de apps sem elevação).
     pub fn engine(&self) -> Result<Engine> {
+        self.engine_with_restore_mode(false)
+    }
+
+    pub fn engine_with_restore_mode(&self, restore_mode: bool) -> Result<Engine> {
         let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
         let runner: Arc<dyn CommandRunner> =
             Arc::new(DryRunRunner::new(self.real_runner(&locator)));
@@ -198,7 +240,7 @@ impl Services {
             sources: SourceOptions {
                 local_inf_dir: (!settings.inf_dir.trim().is_empty())
                     .then(|| PathBuf::from(settings.inf_dir.trim())),
-                restore_mode: false,
+                restore_mode,
                 vendor_tools: settings.vendor_tools,
                 winget_include_unknown: settings.winget_include_unknown,
             },
@@ -243,11 +285,12 @@ impl Services {
         if let Some(paths) = &self.user_paths {
             let last = paths.data.join("last-scan.json");
             let prev = paths.data.join("previous-scan.json");
-            let _ = std::fs::create_dir_all(&paths.data).and_then(|()| {
-                if last.is_file() {
-                    let _ = std::fs::copy(&last, &prev);
+            let _ = calango_core::fsutil::ensure_user_dir_nolink(&paths.data).and_then(|()| {
+                if let Ok(existing) = std::fs::read(&last) {
+                    let _ = calango_core::fsutil::write_atomic(&prev, &existing);
                 }
-                std::fs::write(&last, serde_json::to_vec_pretty(report).unwrap_or_default())
+                let data = serde_json::to_vec_pretty(report).unwrap_or_default();
+                calango_core::fsutil::write_atomic(&last, &data)
             });
         }
     }
@@ -265,14 +308,56 @@ pub async fn scan(services: Services, ctx: OpContext) -> Msg {
         anyhow::Ok(report)
     }
     .await;
-    Msg::Scanned(result.map(Box::new).map_err(|e| text(&e)))
+    Msg::Scanned {
+        result: result.map(Box::new).map_err(|e| text(&e)),
+        post_apply: None,
+    }
 }
 
-pub async fn find_updates(services: Services, ctx: OpContext) -> Msg {
+pub async fn scan_after_apply(
+    services: Services,
+    before: Option<ScanReport>,
+    backup_id: Option<BackupId>,
+    ctx: OpContext,
+) -> Msg {
     let result = async {
         let engine = services.engine()?;
         let report = engine.scan(&ScanOptions::default(), &ctx).await?;
         services.save_report(&report);
+        let regressions = before
+            .as_ref()
+            .map(|prev| {
+                let diff = diff_scans(prev, &report);
+                diagnostics::detect_regressions(&diff, &report)
+            })
+            .unwrap_or_default();
+        anyhow::Ok((report, regressions))
+    }
+    .await;
+    match result {
+        Ok((report, regressions)) => Msg::Scanned {
+            result: Ok(Box::new(report)),
+            post_apply: Some((backup_id, regressions)),
+        },
+        Err(err) => Msg::Scanned {
+            result: Err(text(&err)),
+            post_apply: None,
+        },
+    }
+}
+
+pub async fn find_updates(services: Services, ctx: OpContext) -> Msg {
+    find_updates_mode(services, false, ctx).await
+}
+
+pub async fn find_updates_restore_kit(services: Services, ctx: OpContext) -> Msg {
+    find_updates_mode(services, true, ctx).await
+}
+
+async fn find_updates_mode(services: Services, restore_mode: bool, ctx: OpContext) -> Msg {
+    let result = async {
+        let engine = services.engine_with_restore_mode(restore_mode)?;
+        let report = engine.scan(&ScanOptions::default(), &ctx).await?;
         let mut search = engine.find_updates(&report, &[], &ctx).await;
         if !services.settings.include_apps {
             search
@@ -284,6 +369,28 @@ pub async fn find_updates(services: Services, ctx: OpContext) -> Msg {
     }
     .await;
     Msg::Updates(result.map(Box::new).map_err(|e| text(&e)))
+}
+
+pub async fn plan_dkms_repair(services: Services, report: ScanReport, ctx: OpContext) -> Msg {
+    let result = async {
+        let engine = services.engine()?;
+        let plan = engine.plan_dkms_repair(&report)?;
+        let preview = engine.preview(&plan, &ctx).await?;
+        anyhow::Ok(Planned {
+            kind: PlanKind::RepairDkms,
+            plan: UpdatePlan {
+                elevated: Some(plan),
+                user: None,
+            },
+            preview: UpdatePreview {
+                elevated: Some(preview),
+                user: None,
+            },
+            report,
+        })
+    }
+    .await;
+    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
 }
 
 pub async fn plan_update(
@@ -498,6 +605,10 @@ pub async fn plan_refresh(services: Services, ctx: OpContext) -> Msg {
     Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
 }
 
+fn md_cell(s: &str) -> String {
+    s.replace('|', "\\|").replace(['\r', '\n'], " ")
+}
+
 pub fn export_markdown_report(
     user_paths: Option<UserPaths>,
     report: ScanReport,
@@ -507,7 +618,8 @@ pub fn export_markdown_report(
         let base = user_paths
             .map(|p| p.data.join("reports"))
             .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-reports"));
-        std::fs::create_dir_all(&base).context("não foi possível criar pasta de relatórios")?;
+        calango_core::fsutil::ensure_user_dir_nolink(&base)
+            .context("não foi possível criar pasta de relatórios")?;
         let ts = report.finished_at.strftime("%Y%m%d-%H%M%SZ");
         let path = base.join(format!("relatorio-{ts}.md"));
         let mut md = String::new();
@@ -529,6 +641,24 @@ pub fn export_markdown_report(
                 if sb { "ativo" } else { "desativado" }
             );
         }
+        if let Some(power) = report.capabilities.power {
+            let pct = power
+                .battery_percent
+                .map(|p| format!(" ({p}%)"))
+                .unwrap_or_default();
+            let _ = writeln!(
+                md,
+                "- **Energia:** {}{pct}",
+                if power.on_ac {
+                    "Tomada (AC)"
+                } else {
+                    "Bateria"
+                }
+            );
+        }
+        if report.capabilities.reboot_required == Some(true) {
+            let _ = writeln!(md, "- **Reinício:** Pendente");
+        }
         let _ = writeln!(
             md,
             "- **Dispositivos:** {} · **Firmware:** {} · **Apps inventariados:** {}",
@@ -536,6 +666,18 @@ pub fn export_markdown_report(
             report.inventory.firmware.len(),
             report.inventory.system_packages.len() + report.inventory.applications.len()
         );
+        if !report.inventory.broken_dkms_modules.is_empty() {
+            let _ = writeln!(
+                md,
+                "- **Módulos DKMS pendentes:** {}",
+                report.inventory.broken_dkms_modules.join(", ")
+            );
+        }
+        let old_drivers =
+            diagnostics::find_old_drivers(&report, diagnostics::current_utc_date(), 2);
+        if !old_drivers.is_empty() {
+            let _ = writeln!(md, "- **Drivers antigos (>2 anos):** {}", old_drivers.len());
+        }
         let _ = writeln!(md);
         let _ = writeln!(md, "## Dispositivos");
         let _ = writeln!(md, "| Classe | Dispositivo | Driver | Versão | Status |");
@@ -546,9 +688,9 @@ pub fn export_markdown_report(
                 md,
                 "| {:?} | {} | {} | {} | {:?} |",
                 dev.class,
-                dev.name.replace('|', "/"),
-                drv.map(|d| d.name.as_str()).unwrap_or("-"),
-                drv.and_then(|d| d.version.as_deref()).unwrap_or("-"),
+                md_cell(&dev.name),
+                md_cell(drv.map(|d| d.name.as_str()).unwrap_or("-")),
+                md_cell(drv.and_then(|d| d.version.as_deref()).unwrap_or("-")),
                 dev.status
             );
         }
@@ -562,16 +704,17 @@ pub fn export_markdown_report(
                     let _ = writeln!(
                         md,
                         "| `{}` | {} | {} → {} | {:?} |",
-                        c.id,
-                        c.title.replace('|', "/"),
-                        c.current_version.as_deref().unwrap_or("?"),
-                        c.available_version.as_deref().unwrap_or("?"),
+                        md_cell(&c.id),
+                        md_cell(&c.title),
+                        md_cell(c.current_version.as_deref().unwrap_or("?")),
+                        md_cell(c.available_version.as_deref().unwrap_or("?")),
                         c.risk
                     );
                 }
             }
         }
-        std::fs::write(&path, md).context("falha ao gravar relatório")?;
+        calango_core::fsutil::write_nofollow(&path, md.as_bytes())
+            .context("falha ao gravar relatório")?;
         Ok(format!("Relatório salvo em: {}", path.display()))
     })();
     Msg::Info(res.map_err(|e| text(&e)))
@@ -579,18 +722,21 @@ pub fn export_markdown_report(
 
 pub fn install_linux_desktop_shortcut() -> Msg {
     let res: Result<String> = (|| {
-        let exe = std::env::current_exe().context("executável atual não encontrado")?;
+        let exe = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or(std::env::current_exe().context("executável atual não encontrado")?);
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
             .context("variável HOME indisponível")?;
         let apps_dir = home.join(".local/share/applications");
         let icons_dir = home.join(".local/share/icons/hicolor/scalable/apps");
-        std::fs::create_dir_all(&apps_dir)?;
-        std::fs::create_dir_all(&icons_dir)?;
+        calango_core::fsutil::ensure_user_dir_nolink(&apps_dir)?;
+        calango_core::fsutil::ensure_user_dir_nolink(&icons_dir)?;
         let icon_path = icons_dir.join("drivercalango.svg");
-        std::fs::write(
+        calango_core::fsutil::write_atomic(
             &icon_path,
-            include_str!("../../../packaging/linux/drivercalango.svg"),
+            include_bytes!("../../../packaging/linux/drivercalango.svg"),
         )?;
         let desktop_path = apps_dir.join("drivercalango.desktop");
         // Spec Freedesktop Desktop Entry: dentro de aspas, escapar `\`, `"`, `` ` ``, `$` e `%`.
@@ -609,8 +755,10 @@ pub fn install_linux_desktop_shortcut() -> Msg {
             "[Desktop Entry]\n\
 Type=Application\n\
 Name=DriverCalango\n\
-GenericName=Atualizador de drivers e apps\n\
-Comment=Detecta, faz backup e atualiza drivers, firmware e aplicativos por canais oficiais\n\
+GenericName=Driver, Firmware & App Updater\n\
+GenericName[pt_BR]=Atualizador de drivers, firmware e apps\n\
+Comment=Inspect, back up, and update drivers, firmware, and apps via official channels\n\
+Comment[pt_BR]=Detecta, faz backup e atualiza drivers, firmware e aplicativos por canais oficiais\n\
 Exec=\"{exec_escaped}\"\n\
 Icon=drivercalango\n\
 Terminal=false\n\
@@ -618,7 +766,7 @@ Categories=System;Settings;HardwareSettings;\n\
 Keywords=driver;firmware;fwupd;update;atualização;\n\
 StartupWMClass=drivercalango\n"
         );
-        std::fs::write(&desktop_path, desktop)?;
+        calango_core::fsutil::write_atomic(&desktop_path, desktop.as_bytes())?;
         Ok(format!(
             "Atalho instalado no menu do sistema: {}",
             desktop_path.display()
@@ -628,23 +776,81 @@ StartupWMClass=drivercalango\n"
 }
 
 #[cfg(windows)]
-pub fn pick_folder_windows() -> Msg {
+fn run_windows_folder_dialog(description: &str) -> Option<PathBuf> {
+    use std::os::windows::process::CommandExt as _;
     use std::process::Command;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let ps = std::env::var_os("SystemRoot")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
         .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let script = "Add-Type -AssemblyName System.Windows.Forms; \
-        $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-        $d.Description = 'Selecione a pasta com drivers (.inf, .zip ou .cab)'; \
-        if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }";
-    let picked = Command::new(ps)
-        .args(["-NoLogo", "-NoProfile", "-STA", "-Command", script])
+    let escaped = description.replace('\'', "''");
+    let script = format!(
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+         Add-Type -AssemblyName System.Windows.Forms; \
+         $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
+         $d.Description = '{escaped}'; \
+         if ($d.ShowDialog() -eq 'OK') {{ [Console]::Write($d.SelectedPath) }}"
+    );
+    Command::new(ps)
+        .args(["-NoLogo", "-NoProfile", "-STA", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(not(windows))]
+fn run_linux_folder_dialog(title: &str) -> std::result::Result<Option<PathBuf>, String> {
+    use std::process::Command;
+
+    let zenity = Command::new("zenity")
+        .args([
+            "--file-selection",
+            "--directory",
+            &format!("--title={title}"),
+        ])
+        .output();
+    match zenity {
+        Ok(out) => {
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return Ok((!path.is_empty()).then(|| PathBuf::from(path)));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("falha ao abrir zenity: {err}")),
+    }
+
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    let kdialog = Command::new("kdialog")
+        .args(["--getexistingdirectory", &home, "--title", title])
+        .output();
+    match kdialog {
+        Ok(out) => {
+            if !out.status.success() {
+                return Ok(None);
+            }
+            let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Err(
+            "nenhum seletor de pastas gráfico encontrado (instale `zenity` ou `kdialog`) — na CLI use `calango restore-kit <pasta>`"
+                .into(),
+        ),
+        Err(err) => Err(format!("falha ao abrir kdialog: {err}")),
+    }
+}
+
+#[cfg(windows)]
+pub fn pick_folder_windows() -> Msg {
+    let picked = run_windows_folder_dialog("Selecione a pasta com drivers (.inf, .zip ou .cab)")
+        .map(|p| p.to_string_lossy().into_owned());
     Msg::FolderPicked(picked)
 }
 
@@ -654,15 +860,20 @@ pub fn pick_folder_windows() -> Msg {
 }
 
 pub fn check_self_update(manual: bool) -> Msg {
-    Msg::SelfUpdate {
-        manual,
-        result: calango_updater::Updater::new(
-            env!("CARGO_PKG_VERSION"),
-            calango_updater::BinaryKind::Gui,
-        )
-        .and_then(|u| u.check())
-        .map_err(|e| e.to_string()),
-    }
+    let result =
+        calango_updater::Updater::new(env!("CARGO_PKG_VERSION"), calango_updater::BinaryKind::Gui)
+            .and_then(|u| {
+                let release = u.check()?;
+                Ok(release.map(|rel| {
+                    let can_install = u.can_install(&rel).map_err(|e| e.to_string());
+                    AvailableRelease {
+                        release: rel,
+                        can_install,
+                    }
+                }))
+            })
+            .map_err(|e| e.to_string());
+    Msg::SelfUpdate { manual, result }
 }
 
 pub fn open_folder(path: PathBuf) -> Msg {
@@ -727,11 +938,12 @@ pub fn load_audit_history(user_paths: Option<UserPaths>) -> Msg {
 pub async fn schedule_status(services: Services, ctx: OpContext) -> Msg {
     let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
     let runner = services.real_runner(&locator);
-    Msg::Schedule(
-        schedule::status(&*runner, &ctx)
+    Msg::Schedule {
+        manual: false,
+        result: schedule::status(&*runner, &ctx)
             .await
             .map_err(|e| e.to_string()),
-    )
+    }
 }
 
 pub async fn schedule_enable(
@@ -747,17 +959,21 @@ pub async fn schedule_enable(
         Ok::<_, anyhow::Error>(schedule::enable(&*runner, &cli_exe, interval, &ctx).await?)
     }
     .await;
-    Msg::Schedule(res.map_err(|e| text(&e)))
+    Msg::Schedule {
+        manual: true,
+        result: res.map_err(|e| text(&e)),
+    }
 }
 
 pub async fn schedule_disable(services: Services, ctx: OpContext) -> Msg {
     let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
     let runner = services.real_runner(&locator);
-    Msg::Schedule(
-        schedule::disable(&*runner, &ctx)
+    Msg::Schedule {
+        manual: true,
+        result: schedule::disable(&*runner, &ctx)
             .await
             .map_err(|e| e.to_string()),
-    )
+    }
 }
 
 pub async fn list_driver_store(services: Services, ctx: OpContext) -> Msg {
@@ -809,6 +1025,11 @@ pub fn compute_diff(user_paths: Option<UserPaths>, current: ScanReport) -> Msg {
             .with_context(|| format!("não foi possível ler {}", chosen.display()))?;
         let previous: ScanReport = serde_json::from_slice(&bytes)
             .with_context(|| format!("scan anterior inválido em {}", chosen.display()))?;
+        if previous.id == current.id {
+            anyhow::bail!(
+                "ainda não há um segundo scan distinto para comparar; clique em Escanear ou aplique atualizações primeiro"
+            );
+        }
         Ok(diff_scans(&previous, &current))
     })();
     Msg::Diff(res.map(Box::new).map_err(|e| text(&e)))
@@ -816,32 +1037,23 @@ pub fn compute_diff(user_paths: Option<UserPaths>, current: ScanReport) -> Msg {
 
 #[cfg(windows)]
 pub fn pick_export_folder(id: BackupId) -> Msg {
-    use std::process::Command;
-    let ps = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let script = "Add-Type -AssemblyName System.Windows.Forms; \
-        $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-        $d.Description = 'Escolha a pasta ou pendrive para o Kit de Formatação'; \
-        if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }";
-    let picked = Command::new(ps)
-        .args(["-NoLogo", "-NoProfile", "-STA", "-Command", script])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty());
+    let picked = run_windows_folder_dialog("Escolha a pasta ou pendrive para o Kit de Formatação")
+        .map(|p| p.to_string_lossy().into_owned());
     Msg::ExportTargetPicked(id, picked)
 }
 
 #[cfg(not(windows))]
 pub fn pick_export_folder(id: BackupId) -> Msg {
-    let default = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join(format!("DriverCalango-Kit-{id}"));
-    Msg::ExportTargetPicked(id, Some(default.to_string_lossy().into_owned()))
+    match run_linux_folder_dialog("Escolha a pasta ou pendrive para o Kit de Formatação") {
+        Ok(picked) => Msg::ExportTargetPicked(id, picked.map(|p| p.to_string_lossy().into_owned())),
+        Err(_) => {
+            let default = std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir)
+                .join(format!("DriverCalango-Kit-{id}"));
+            Msg::ExportTargetPicked(id, Some(default.to_string_lossy().into_owned()))
+        }
+    }
 }
 
 pub fn export_backup_kit(id: BackupId, dest: PathBuf, report: Option<ScanReport>) -> Msg {
@@ -877,7 +1089,7 @@ pub fn export_html_report(
         let base = user_paths
             .map(|p| p.data.join("reports"))
             .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-reports"));
-        calango_core::fsutil::create_dir_checked(&base, false)?;
+        calango_core::fsutil::ensure_user_dir_nolink(&base)?;
         let ts = report.finished_at.strftime("%Y%m%d-%H%M%SZ");
         let path = base.join(format!("relatorio-{ts}.html"));
         let html = diagnostics::render_html_report(&report, search.as_ref());
@@ -887,12 +1099,17 @@ pub fn export_html_report(
     Msg::Info(res.map_err(|e| text(&e)))
 }
 
-pub fn clear_temp_caches(user_paths: Option<UserPaths>) -> Msg {
+pub fn clear_temp_caches(user_paths: Option<UserPaths>, inf_dir: Option<PathBuf>) -> Msg {
     let res: Result<String> = (|| {
         let mut dirs = Vec::new();
         if let Some(paths) = &user_paths {
             dirs.push(paths.cache.join("dropped-drivers"));
             dirs.push(paths.cache.join(".calango-extracted"));
+        }
+        if let Some(inf) = &inf_dir
+            && !inf.as_os_str().is_empty()
+        {
+            dirs.push(inf.join(".calango-extracted"));
         }
         dirs.push(std::env::temp_dir().join("drivercalango-dropped"));
 
@@ -943,46 +1160,19 @@ fn dir_size_bytes(root: &std::path::Path) -> u64 {
     total
 }
 
-#[cfg(windows)]
-fn pick_kit_folder() -> Option<PathBuf> {
-    use std::process::Command;
-    let ps = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
-        .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let script = "Add-Type -AssemblyName System.Windows.Forms; \
-        $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-        $d.Description = 'Selecione a pasta do Kit de Formatação (contendo manifest.json)'; \
-        if ($d.ShowDialog() -eq 'OK') { [Console]::Write($d.SelectedPath) }";
-    Command::new(ps)
-        .args(["-NoLogo", "-NoProfile", "-STA", "-Command", script])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from)
-}
-
-#[cfg(not(windows))]
-fn pick_kit_folder() -> Option<PathBuf> {
-    use std::process::Command;
-    let out = Command::new("zenity")
-        .args([
-            "--file-selection",
-            "--directory",
-            "--title=Selecione a pasta do Kit de Formatação (contendo manifest.json)",
-        ])
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (!path.is_empty()).then(|| PathBuf::from(path))
-}
-
 pub fn pick_and_verify_kit() -> Msg {
-    let Some(dir) = pick_kit_folder() else {
-        return Msg::KitVerified(Ok(None));
+    #[cfg(windows)]
+    let picked = Ok(run_windows_folder_dialog(
+        "Selecione a pasta do Kit de Formatação (contendo manifest.json)",
+    ));
+    #[cfg(not(windows))]
+    let picked =
+        run_linux_folder_dialog("Selecione a pasta do Kit de Formatação (contendo manifest.json)");
+
+    let dir = match picked {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return Msg::KitVerified(Ok(None)),
+        Err(err) => return Msg::KitVerified(Err(err)),
     };
     Msg::KitVerified(
         verify_kit(&dir)
@@ -998,8 +1188,8 @@ pub fn stage_dropped_drivers(
     dropped: &[PathBuf],
 ) -> std::result::Result<PathBuf, String> {
     const MAX_ARCHIVES: usize = 20;
-    const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
-    const MAX_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
+    const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
+    const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
     if dropped.is_empty() {
         return Err("nenhum arquivo recebido".into());
@@ -1023,6 +1213,48 @@ pub fn stage_dropped_drivers(
         }
     }
 
+    // Se o usuário selecionou múltiplos arquivos de uma mesma pasta (ex.: `.inf` + `.cat` + `.sys`),
+    // usamos diretamente essa pasta sem copiar gigabytes de arquivos.
+    let mut shared_parent: Option<&std::path::Path> = None;
+    let mut has_inf = false;
+    let mut all_regular_same_parent = true;
+    for path in dropped {
+        let Ok(meta) = std::fs::symlink_metadata(path) else {
+            all_regular_same_parent = false;
+            break;
+        };
+        if calango_core::fsutil::is_link(&meta) {
+            return Err(format!(
+                "link simbólico recusado por segurança: {}",
+                path.display()
+            ));
+        }
+        if !meta.is_file() {
+            all_regular_same_parent = false;
+            break;
+        }
+        if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("inf"))
+        {
+            has_inf = true;
+        }
+        match (shared_parent, path.parent()) {
+            (None, Some(parent)) => shared_parent = Some(parent),
+            (Some(a), Some(b)) if a == b => {}
+            _ => {
+                all_regular_same_parent = false;
+                break;
+            }
+        }
+    }
+    if all_regular_same_parent
+        && has_inf
+        && let Some(parent) = shared_parent
+    {
+        return Ok(parent.to_path_buf());
+    }
+
     let mut archives = Vec::new();
     let mut total_bytes = 0u64;
     for path in dropped {
@@ -1042,13 +1274,13 @@ pub fn stage_dropped_drivers(
         {
             if meta.len() > MAX_ARCHIVE_BYTES {
                 return Err(format!(
-                    "{} excede o limite de 512 MiB por arquivo",
+                    "{} excede o limite de 1 GiB por arquivo",
                     path.display()
                 ));
             }
             total_bytes = total_bytes.saturating_add(meta.len());
             if total_bytes > MAX_TOTAL_BYTES {
-                return Err("conjunto de arquivos arrastados excede o limite de 1 GiB".into());
+                return Err("conjunto de arquivos arrastados excede o limite de 2 GiB".into());
             }
             archives.push(path);
             if archives.len() > MAX_ARCHIVES {
@@ -1067,20 +1299,41 @@ pub fn stage_dropped_drivers(
     let base = user_paths
         .map(|p| p.cache.join("dropped-drivers"))
         .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-dropped"));
+    if let Some(parent) = base.parent() {
+        calango_core::fsutil::ensure_user_dir_nolink(parent)
+            .map_err(|e| format!("falha ao preparar pasta de cache: {e}"))?;
+    }
     let _ = calango_core::fsutil::remove_tree(&base);
     calango_core::fsutil::create_dir_checked(&base, true)
         .map_err(|e| format!("falha ao preparar pasta temporária: {e}"))?;
-    for src in archives {
-        let Some(name) = src.file_name() else {
+    let mut copied_total = 0u64;
+    for (idx, src) in archives.into_iter().enumerate() {
+        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let dst = base.join(name);
-        let mut input = calango_core::fsutil::open_nofollow(src)
+        let mut dst = base.join(name);
+        if dst.exists() {
+            dst = base.join(format!("{idx:02}-{name}"));
+        }
+        let input = calango_core::fsutil::open_nofollow(src)
             .map_err(|e| format!("não foi possível ler {}: {e}", src.display()))?;
+        let mut bounded = input.take(MAX_ARCHIVE_BYTES + 1);
         let mut output = calango_core::fsutil::create_file_nofollow(&dst)
             .map_err(|e| format!("não foi possível criar {}: {e}", dst.display()))?;
-        std::io::copy(&mut input, &mut output)
+        let copied = std::io::copy(&mut bounded, &mut output)
             .map_err(|e| format!("não foi possível copiar {}: {e}", src.display()))?;
+        if copied > MAX_ARCHIVE_BYTES {
+            let _ = calango_core::fsutil::remove_tree(&base);
+            return Err(format!(
+                "{} excede o limite de 1 GiB durante a cópia",
+                src.display()
+            ));
+        }
+        copied_total = copied_total.saturating_add(copied);
+        if copied_total > MAX_TOTAL_BYTES {
+            let _ = calango_core::fsutil::remove_tree(&base);
+            return Err("conjunto de arquivos arrastados excede o limite de 2 GiB".into());
+        }
     }
     Ok(base)
 }

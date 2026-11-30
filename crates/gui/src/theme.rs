@@ -5,10 +5,12 @@
 //! mantendo nitidez em qualquer DPI e fallback limpo por software.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, FontId, Frame, Margin, Pos2, Rect, Response, RichText,
-    Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, Vec2, epaint,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Frame, Margin, Pos2, Rect, Response,
+    RichText, Sense, Shape, Stroke, StrokeKind, TextStyle, Ui, Vec2, epaint,
 };
 use serde::{Deserialize, Serialize};
+
+use crate::i18n::{ResolvedLang, tr};
 
 /// Tema selecionado pelo usuário nas configurações da GUI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -33,12 +35,12 @@ impl ThemeMode {
         Self::Classic,
     ];
 
-    pub const fn label(self) -> &'static str {
+    pub const fn label(self, lang: ResolvedLang) -> &'static str {
         match self {
             Self::ViceSunset => "Vice Sunset (GTA VI)",
             Self::LeonidaMidnight => "Leonida Midnight",
-            Self::MiamiDaylight => "Miami Daylight (Claro)",
-            Self::Classic => "Clássico escuro",
+            Self::MiamiDaylight => tr(lang, "Miami Daylight (Claro)", "Miami Daylight (Light)"),
+            Self::Classic => tr(lang, "Clássico escuro", "Classic dark"),
         }
     }
 
@@ -69,6 +71,14 @@ impl ThemeMode {
                 text_dim: TEXT_DIM,
                 accent_primary: VICE_PINK,
                 accent_secondary: VICE_CYAN,
+                ok: PALM_MINT,
+                warn: SUNSET_GOLD,
+                warn_strong: SUNSET_CORAL,
+                error: HEAT_RED,
+                info: VICE_CYAN,
+                violet: LEONIDA_VIOLET,
+                disabled_bg: Color32::from_rgb(35, 24, 56),
+                disabled_fg: TEXT_DIM,
                 is_light: false,
             },
             Self::LeonidaMidnight => Palette {
@@ -83,20 +93,36 @@ impl ThemeMode {
                 text_dim: Color32::from_rgb(98, 114, 148),
                 accent_primary: VICE_CYAN,
                 accent_secondary: LEONIDA_VIOLET,
+                ok: PALM_MINT,
+                warn: SUNSET_GOLD,
+                warn_strong: SUNSET_CORAL,
+                error: HEAT_RED,
+                info: VICE_CYAN,
+                violet: LEONIDA_VIOLET,
+                disabled_bg: Color32::from_rgb(22, 29, 48),
+                disabled_fg: Color32::from_rgb(98, 114, 148),
                 is_light: false,
             },
             Self::MiamiDaylight => Palette {
                 bg_deep: Color32::from_rgb(246, 243, 251),
                 bg_panel: Color32::from_rgb(255, 252, 255),
                 bg_card: Color32::from_rgb(255, 255, 255),
-                bg_card_alt: Color32::from_rgb(244, 236, 252),
-                bg_well: Color32::from_rgb(236, 231, 245),
-                border: Color32::from_rgb(214, 200, 232),
+                bg_card_alt: Color32::from_rgb(240, 231, 250),
+                bg_well: Color32::from_rgb(234, 228, 244),
+                border: Color32::from_rgb(208, 194, 228),
                 text_main: Color32::from_rgb(28, 18, 48),
-                text_muted: Color32::from_rgb(92, 74, 122),
-                text_dim: Color32::from_rgb(132, 114, 162),
-                accent_primary: Color32::from_rgb(218, 34, 122),
-                accent_secondary: Color32::from_rgb(0, 146, 168),
+                text_muted: Color32::from_rgb(84, 66, 114),
+                text_dim: Color32::from_rgb(106, 90, 134),
+                accent_primary: Color32::from_rgb(198, 22, 108),
+                accent_secondary: Color32::from_rgb(0, 118, 140),
+                ok: Color32::from_rgb(14, 124, 82),
+                warn: Color32::from_rgb(166, 94, 0),
+                warn_strong: Color32::from_rgb(196, 60, 22),
+                error: Color32::from_rgb(194, 24, 62),
+                info: Color32::from_rgb(0, 118, 140),
+                violet: Color32::from_rgb(108, 48, 212),
+                disabled_bg: Color32::from_rgb(232, 224, 242),
+                disabled_fg: Color32::from_rgb(122, 108, 148),
                 is_light: true,
             },
             Self::Classic => Palette {
@@ -111,6 +137,14 @@ impl ThemeMode {
                 text_dim: Color32::from_gray(124),
                 accent_primary: Color32::from_rgb(92, 168, 255),
                 accent_secondary: Color32::from_rgb(80, 212, 198),
+                ok: Color32::from_rgb(94, 224, 152),
+                warn: Color32::from_rgb(245, 192, 86),
+                warn_strong: Color32::from_rgb(245, 128, 92),
+                error: Color32::from_rgb(245, 92, 112),
+                info: Color32::from_rgb(92, 196, 232),
+                violet: Color32::from_rgb(166, 130, 245),
+                disabled_bg: Color32::from_gray(42),
+                disabled_fg: Color32::from_gray(118),
                 is_light: false,
             },
         }
@@ -150,7 +184,7 @@ impl UiScale {
     }
 }
 
-/// Cores de superfície e texto derivadas do [`ThemeMode`] ativo.
+/// Cores de superfície, texto e semântica derivadas do [`ThemeMode`] ativo.
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub bg_deep: Color32,
@@ -164,6 +198,14 @@ pub struct Palette {
     pub text_dim: Color32,
     pub accent_primary: Color32,
     pub accent_secondary: Color32,
+    pub ok: Color32,
+    pub warn: Color32,
+    pub warn_strong: Color32,
+    pub error: Color32,
+    pub info: Color32,
+    pub violet: Color32,
+    pub disabled_bg: Color32,
+    pub disabled_fg: Color32,
     pub is_light: bool,
 }
 
@@ -236,12 +278,8 @@ pub fn apply(ctx: &egui::Context, mode: ThemeMode, scale: UiScale) {
         visuals.code_bg_color = p.bg_well;
         visuals.override_text_color = Some(p.text_main);
         visuals.hyperlink_color = p.accent_secondary;
-        visuals.warn_fg_color = if p.is_light {
-            Color32::from_rgb(196, 114, 0)
-        } else {
-            SUNSET_GOLD
-        };
-        visuals.error_fg_color = HEAT_RED;
+        visuals.warn_fg_color = p.warn;
+        visuals.error_fg_color = p.error;
         visuals.window_corner_radius = CornerRadius::same(14);
         visuals.window_stroke = Stroke::new(1.5, p.accent_primary.gamma_multiply(0.55));
         visuals.menu_corner_radius = CornerRadius::same(10);
@@ -595,17 +633,19 @@ pub fn full_card<R>(
     })
 }
 
-pub fn terminal_frame(vice: bool) -> Frame {
+pub fn terminal_frame(mode: ThemeMode) -> Frame {
+    let p = mode.palette();
+    let stylized = mode.is_stylized();
     Frame::new()
-        .fill(if vice {
+        .fill(if stylized {
             BG_WELL
         } else {
             Color32::from_rgb(18, 18, 22)
         })
         .stroke(Stroke::new(
             1.0,
-            if vice {
-                VICE_CYAN.gamma_multiply(0.35)
+            if stylized {
+                p.accent_secondary.gamma_multiply(0.45)
             } else {
                 Color32::from_gray(60)
             },
@@ -631,10 +671,16 @@ pub fn pill(ui: &mut Ui, text: &str, fg: Color32, bg: Color32, border: Color32) 
 }
 
 /// Botão principal com gradiente Vice Sunset (`rosa → coral → ouro`) e brilho no hover.
-pub fn gradient_button(ui: &mut Ui, label: &str, enabled: bool, vice: bool) -> Response {
-    if !vice {
-        return ui.add_enabled(enabled, egui::Button::new(RichText::new(label).strong()));
+pub fn gradient_button(ui: &mut Ui, label: &str, enabled: bool, mode: ThemeMode) -> Response {
+    if !mode.is_stylized() {
+        let resp = ui.add_enabled(enabled, egui::Button::new(RichText::new(label).strong()));
+        return if enabled {
+            resp.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            resp
+        };
     }
+    let p = mode.palette();
     let font = FontId::proportional(13.5);
     let galley = ui
         .painter()
@@ -648,7 +694,10 @@ pub fn gradient_button(ui: &mut Ui, label: &str, enabled: bool, vice: bool) -> R
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(desired, sense);
+    let (rect, mut response) = ui.allocate_exact_size(desired, sense);
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
         let radius = CornerRadius::same(9);
@@ -703,19 +752,14 @@ pub fn gradient_button(ui: &mut Ui, label: &str, enabled: bool, vice: bool) -> R
                 Color32::from_rgb(20, 8, 28),
             );
         } else {
-            painter.rect_filled(rect, radius, Color32::from_rgb(35, 24, 56));
-            painter.rect_stroke(
-                rect,
-                radius,
-                Stroke::new(1.0, BORDER_SUBTLE),
-                StrokeKind::Inside,
-            );
+            painter.rect_filled(rect, radius, p.disabled_bg);
+            painter.rect_stroke(rect, radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
             painter.text(
                 rect.center(),
                 Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(13.5),
-                TEXT_DIM,
+                p.disabled_fg,
             );
         }
     }
@@ -723,17 +767,17 @@ pub fn gradient_button(ui: &mut Ui, label: &str, enabled: bool, vice: bool) -> R
 }
 
 /// Botão secundário com contorno ciano neon.
-pub fn cyan_button(ui: &mut Ui, label: &str, vice: bool) -> Response {
-    if !vice {
-        return ui.button(label);
+pub fn cyan_button(ui: &mut Ui, label: &str, enabled: bool, mode: ThemeMode) -> Response {
+    if !mode.is_stylized() {
+        let resp = ui.add_enabled(enabled, egui::Button::new(label));
+        return if enabled {
+            resp.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            resp
+        };
     }
-    let is_light = !ui.visuals().dark_mode;
-    let accent = if is_light {
-        Color32::from_rgb(0, 140, 164)
-    } else {
-        VICE_CYAN
-    };
-    let base_bg = ui.visuals().widgets.inactive.bg_fill;
+    let p = mode.palette();
+    let accent = p.accent_secondary;
     let font = FontId::proportional(13.0);
     let galley = ui
         .painter()
@@ -742,57 +786,71 @@ pub fn cyan_button(ui: &mut Ui, label: &str, vice: bool) -> Response {
         (galley.size().x + 24.0).max(88.0),
         (galley.size().y + 14.0).max(32.0),
     );
-    let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, mut response) = ui.allocate_exact_size(desired, sense);
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
     if ui.is_rect_visible(rect) {
-        let hovered = response.hovered();
-        let fill = if response.is_pointer_button_down_on() {
+        let hovered = enabled && response.hovered();
+        let fill = if !enabled {
+            p.disabled_bg
+        } else if response.is_pointer_button_down_on() {
             accent.gamma_multiply(0.24)
         } else if hovered {
             accent.gamma_multiply(0.14)
         } else {
-            base_bg
+            p.bg_card
         };
-        let stroke = Stroke::new(
-            if hovered { 1.4 } else { 1.0 },
-            if hovered {
-                accent
-            } else {
-                accent.gamma_multiply(0.60)
-            },
-        );
+        let stroke = if !enabled {
+            Stroke::new(1.0, p.border)
+        } else {
+            Stroke::new(
+                if hovered { 1.4 } else { 1.0 },
+                if hovered {
+                    accent
+                } else {
+                    accent.gamma_multiply(0.65)
+                },
+            )
+        };
+        let fg = if !enabled {
+            p.disabled_fg
+        } else if hovered {
+            p.text_main
+        } else {
+            accent
+        };
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(8), fill);
         painter.rect_stroke(rect, CornerRadius::same(8), stroke, StrokeKind::Inside);
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            font,
-            if hovered {
-                ui.visuals().text_color()
-            } else {
-                accent
-            },
-        );
+        painter.text(rect.center(), Align2::CENTER_CENTER, label, font, fg);
     }
     response
 }
 
 /// Botão de ação destrutiva (ex.: apagar backups antigos) com contorno vermelho-neon.
-pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool, vice: bool) -> Response {
-    if !vice {
-        return ui.add_enabled(
+pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool, mode: ThemeMode) -> Response {
+    let p = mode.palette();
+    if !mode.is_stylized() {
+        let resp = ui.add_enabled(
             enabled,
-            egui::Button::new(RichText::new(label).color(HEAT_RED)),
+            egui::Button::new(RichText::new(label).color(p.error)),
         );
+        return if enabled {
+            resp.on_hover_cursor(CursorIcon::PointingHand)
+        } else {
+            resp
+        };
     }
-    let base_bg = ui.visuals().widgets.inactive.bg_fill;
-    let disabled_bg = ui.visuals().faint_bg_color;
-    let border_dim = ui.visuals().widgets.noninteractive.bg_stroke.color;
     let font = FontId::proportional(13.0);
     let galley = ui
         .painter()
-        .layout_no_wrap(label.to_owned(), font.clone(), HEAT_RED);
+        .layout_no_wrap(label.to_owned(), font.clone(), p.error);
     let desired = Vec2::new(
         (galley.size().x + 24.0).max(96.0),
         (galley.size().y + 14.0).max(32.0),
@@ -802,36 +860,39 @@ pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool, vice: bool) -> Res
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(desired, sense);
+    let (rect, mut response) = ui.allocate_exact_size(desired, sense);
+    if enabled {
+        response = response.on_hover_cursor(CursorIcon::PointingHand);
+    }
     if ui.is_rect_visible(rect) {
         let hovered = enabled && response.hovered();
         let fill = if !enabled {
-            disabled_bg
+            p.disabled_bg
         } else if response.is_pointer_button_down_on() {
-            HEAT_RED.gamma_multiply(0.28)
+            p.error.gamma_multiply(0.28)
         } else if hovered {
-            HEAT_RED.gamma_multiply(0.18)
+            p.error.gamma_multiply(0.16)
         } else {
-            base_bg
+            p.bg_card
         };
         let stroke = if !enabled {
-            Stroke::new(1.0, border_dim)
+            Stroke::new(1.0, p.border)
         } else {
             Stroke::new(
                 if hovered { 1.4 } else { 1.0 },
                 if hovered {
-                    HEAT_RED
+                    p.error
                 } else {
-                    HEAT_RED.gamma_multiply(0.65)
+                    p.error.gamma_multiply(0.65)
                 },
             )
         };
         let fg = if !enabled {
-            ui.visuals().weak_text_color()
+            p.disabled_fg
         } else if hovered {
-            ui.visuals().text_color()
+            p.text_main
         } else {
-            HEAT_RED
+            p.error
         };
         let painter = ui.painter();
         painter.rect_filled(rect, CornerRadius::same(8), fill);
@@ -1187,6 +1248,7 @@ pub fn sidebar_tab(
     }
     let desired = Vec2::new(ui.available_width().max(196.0), 38.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let hover_t =
@@ -1216,11 +1278,16 @@ pub fn sidebar_tab(
                 ],
             );
         } else if hover_t > 0.01 {
-            painter.rect_filled(rect, radius, p.bg_card.gamma_multiply(hover_t));
+            let hover_fill = if p.is_light {
+                lerp_color(p.bg_panel, p.bg_card_alt, hover_t)
+            } else {
+                p.bg_card.gamma_multiply(hover_t)
+            };
+            painter.rect_filled(rect, radius, hover_fill);
             painter.rect_stroke(
                 rect,
                 radius,
-                Stroke::new(1.0, p.accent_secondary.gamma_multiply(0.40 * hover_t)),
+                Stroke::new(1.0, p.accent_secondary.gamma_multiply(0.45 * hover_t)),
                 StrokeKind::Inside,
             );
         }
@@ -1239,12 +1306,29 @@ pub fn sidebar_tab(
             icon_color,
         );
 
+        let badge_metrics = badge.map(|(badge_text, color)| {
+            let galley = painter.layout_no_wrap(
+                badge_text.to_owned(),
+                FontId::proportional(11.0),
+                Color32::WHITE,
+            );
+            let pill_w = (galley.size().x + 12.0).max(22.0);
+            (badge_text, color, pill_w)
+        });
+        let text_right = match badge_metrics {
+            Some((_, _, pill_w)) => rect.right() - pill_w - 14.0,
+            None => rect.right() - 8.0,
+        };
+        let text_clip = Rect::from_min_max(
+            Pos2::new(rect.left() + 36.0, rect.top()),
+            Pos2::new(text_right.max(rect.left() + 44.0), rect.bottom()),
+        );
         let text_color = if selected || hovered {
             p.text_main
         } else {
             p.text_muted
         };
-        painter.text(
+        painter.with_clip_rect(text_clip).text(
             Pos2::new(rect.left() + 38.0, rect.center().y),
             Align2::LEFT_CENTER,
             label,
@@ -1252,13 +1336,7 @@ pub fn sidebar_tab(
             text_color,
         );
 
-        if let Some((badge_text, color)) = badge {
-            let galley = painter.layout_no_wrap(
-                badge_text.to_owned(),
-                FontId::proportional(11.0),
-                Color32::WHITE,
-            );
-            let pill_w = (galley.size().x + 12.0).max(22.0);
+        if let Some((badge_text, color, pill_w)) = badge_metrics {
             let pill_rect = Rect::from_min_max(
                 Pos2::new(rect.right() - pill_w - 8.0, rect.center().y - 9.0),
                 Pos2::new(rect.right() - 8.0, rect.center().y + 9.0),
@@ -1266,7 +1344,7 @@ pub fn sidebar_tab(
             painter.rect_filled(
                 pill_rect,
                 CornerRadius::same(9),
-                color.gamma_multiply(if p.is_light { 0.16 } else { 0.24 }),
+                color.gamma_multiply(if p.is_light { 0.14 } else { 0.24 }),
             );
             painter.rect_stroke(
                 pill_rect,
@@ -1324,7 +1402,10 @@ pub fn kpi_card(
             );
         });
     });
-    let response = inner.response.interact(Sense::click());
+    let response = inner
+        .response
+        .interact(Sense::click())
+        .on_hover_cursor(CursorIcon::PointingHand);
     if stylized {
         let rect = response.rect;
         let hover_t = ui.ctx().animate_bool_with_time(
@@ -1366,6 +1447,7 @@ pub fn filter_chip(
         .layout_no_wrap(label.to_owned(), font.clone(), fg);
     let desired = Vec2::new(galley.size().x + 20.0, 26.0);
     let (rect, response) = ui.allocate_exact_size(desired, Sense::click());
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
     if ui.is_rect_visible(rect) {
         let hovered = response.hovered();
         let bg = if selected {
@@ -1500,11 +1582,12 @@ pub fn empty_state_card(
 }
 
 /// Faixa shimmer neon animada indicando atividade em background.
-pub fn paint_shimmer_bar(painter: &egui::Painter, rect: Rect, time_secs: f64) {
+pub fn paint_shimmer_bar(painter: &egui::Painter, rect: Rect, time_secs: f64, mode: ThemeMode) {
     if !rect.is_positive() {
         return;
     }
-    painter.rect_filled(rect, CornerRadius::ZERO, BG_WELL);
+    let clipped = painter.with_clip_rect(rect);
+    clipped.rect_filled(rect, CornerRadius::ZERO, mode.palette().bg_well);
     let period = 1.6_f64;
     let t = ((time_secs % period) / period) as f32;
     let seg_w = rect.width() * 0.34;
@@ -1515,7 +1598,7 @@ pub fn paint_shimmer_bar(painter: &egui::Painter, rect: Rect, time_secs: f64) {
     );
     if bar.is_positive() {
         paint_h_gradient(
-            painter,
+            &clipped,
             bar,
             &[
                 (0.0, VICE_CYAN.gamma_multiply(0.0)),
@@ -1536,15 +1619,7 @@ pub fn paint_toast(
     mode: ThemeMode,
 ) -> bool {
     let p = mode.palette();
-    let accent = if ok {
-        if p.is_light {
-            Color32::from_rgb(16, 148, 98)
-        } else {
-            PALM_MINT
-        }
-    } else {
-        HEAT_RED
-    };
+    let accent = if ok { p.ok } else { p.error };
     let mut closed = false;
     egui::Area::new(egui::Id::unique("drivercalango-toast"))
         .order(egui::Order::Foreground)
@@ -1557,17 +1632,27 @@ pub fn paint_toast(
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
                     ui.set_max_width(440.0);
-                    ui.horizontal(|ui| {
+                    ui.horizontal_top(|ui| {
                         let badge = if ok { "✓" } else { "!" };
                         pill(
                             ui,
                             badge,
                             accent,
-                            accent.gamma_multiply(0.18),
+                            accent.gamma_multiply(if p.is_light { 0.14 } else { 0.18 }),
                             accent.gamma_multiply(0.75),
                         );
-                        ui.label(RichText::new(text).strong().color(p.text_main));
-                        if ui.small_button("×").clicked() {
+                        ui.vertical(|ui| {
+                            ui.set_max_width(340.0);
+                            ui.add(
+                                egui::Label::new(RichText::new(text).strong().color(p.text_main))
+                                    .wrap(),
+                            );
+                        });
+                        if ui
+                            .small_button("×")
+                            .on_hover_cursor(CursorIcon::PointingHand)
+                            .clicked()
+                        {
                             closed = true;
                         }
                     });
@@ -1603,7 +1688,7 @@ pub fn paint_hero_banner(
     let vice = mode.is_stylized();
     let mut cta_clicked = false;
     let width = ui.available_width();
-    let height = 136.0;
+    let height = 148.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
 
     if ui.is_rect_visible(rect) {
@@ -1646,8 +1731,8 @@ pub fn paint_hero_banner(
             }
 
             // Sol pôr-do-sol Vice + palmeiras neon na lateral direita (só se houver espaço).
-            if width > 460.0 {
-                let sun_center = Pos2::new(inner.right() - 108.0, inner.top() + 66.0);
+            if width > 500.0 {
+                let sun_center = Pos2::new(inner.right() - 108.0, inner.top() + 70.0);
                 paint_vice_sun(&clipped, sun_center, 44.0);
                 paint_palm_silhouette(
                     &clipped,
@@ -1703,19 +1788,21 @@ pub fn paint_hero_banner(
     }
 
     // Conteúdo de texto e CTA sobre o lado esquerdo do banner.
+    let right_margin = if vice && width > 500.0 { 200.0 } else { 20.0 };
     let content_rect = Rect::from_min_max(
-        Pos2::new(rect.left() + 20.0, rect.top() + 16.0),
+        Pos2::new(rect.left() + 20.0, rect.top() + 14.0),
         Pos2::new(
-            (rect.right() - 200.0).max(rect.left() + 260.0),
-            rect.bottom() - 12.0,
+            (rect.right() - right_margin).max(rect.left() + 120.0),
+            rect.bottom() - 10.0,
         ),
     );
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+    child.set_clip_rect(content_rect);
     child.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 6.0;
         ui.label(
             RichText::new(headline)
-                .font(FontId::proportional(21.0))
+                .font(FontId::proportional(20.5))
                 .strong()
                 .color(Color32::WHITE),
         );
@@ -1723,7 +1810,7 @@ pub fn paint_hero_banner(
             RichText::new(subtitle)
                 .font(FontId::proportional(13.0))
                 .color(if vice {
-                    TEXT_MUTED
+                    Color32::from_rgb(228, 216, 246)
                 } else {
                     Color32::LIGHT_GRAY
                 }),
@@ -1735,13 +1822,13 @@ pub fn paint_hero_banner(
                     ui,
                     text,
                     *color,
-                    color.gamma_multiply(0.18),
-                    color.gamma_multiply(0.65),
+                    color.gamma_multiply(0.22),
+                    color.gamma_multiply(0.70),
                 );
             }
             if let Some(cta_label) = cta {
                 ui.add_space(6.0);
-                if gradient_button(ui, cta_label, true, vice).clicked() {
+                if gradient_button(ui, cta_label, true, mode).clicked() {
                     cta_clicked = true;
                 }
             }
@@ -1757,6 +1844,7 @@ pub fn paint_sidebar_footer(
     icon: &egui::TextureHandle,
     version: &str,
     mode: ThemeMode,
+    lang: ResolvedLang,
 ) {
     let p = mode.palette();
     if !mode.is_stylized() {
@@ -1784,7 +1872,12 @@ pub fn paint_sidebar_footer(
             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
             Color32::WHITE,
         );
-        painter.text(
+        let text_clip = Rect::from_min_max(
+            Pos2::new(rect.left() + 50.0, rect.top()),
+            Pos2::new(rect.right() - 8.0, rect.bottom()),
+        );
+        let tp = painter.with_clip_rect(text_clip);
+        tp.text(
             Pos2::new(rect.left() + 54.0, rect.top() + 22.0),
             Align2::LEFT_CENTER,
             mode.footer_title(),
@@ -1795,29 +1888,30 @@ pub fn paint_sidebar_footer(
                 SUNSET_GOLD
             },
         );
-        painter.text(
+        tp.text(
             Pos2::new(rect.left() + 54.0, rect.top() + 40.0),
             Align2::LEFT_CENTER,
-            format!("v{version} · oficial"),
+            format!("v{version} · {}", tr(lang, "oficial", "official")),
             FontId::proportional(11.0),
             p.text_muted,
         );
     }
 }
 
-/// Barra de progresso estilizada Vice Sunset (ciano → rosa → ouro).
-pub fn progress_bar(ui: &mut Ui, fraction: f32, label: &str, vice: bool) {
+/// Barra de progresso estilizada Vice Sunset (ciano → rosa → ouro) com contraste garantido.
+pub fn progress_bar(ui: &mut Ui, fraction: f32, label: &str, mode: ThemeMode) {
     let frac = fraction.clamp(0.0, 1.0);
-    if !vice {
+    if !mode.is_stylized() {
         ui.add(egui::ProgressBar::new(frac).text(label));
         return;
     }
+    let p = mode.palette();
     let width = ui.available_width().max(120.0);
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 22.0), Sense::hover());
     if ui.is_rect_visible(rect) {
         let painter = ui.painter_at(rect);
         let radius = CornerRadius::same(99);
-        painter.rect_filled(rect, radius, BG_WELL);
+        painter.rect_filled(rect, radius, p.bg_well);
         let fill_w = (rect.width() * frac).max(if frac > 0.0 { 10.0 } else { 0.0 });
         if fill_w > 0.0 {
             let fill_rect = Rect::from_min_max(
@@ -1834,17 +1928,26 @@ pub fn progress_bar(ui: &mut Ui, fraction: f32, label: &str, vice: bool) {
                 &[(0.0, VICE_CYAN), (0.55, VICE_PINK), (1.0, SUNSET_GOLD)],
             );
         }
-        painter.rect_stroke(
-            rect,
-            radius,
-            Stroke::new(1.0, BORDER_SUBTLE),
-            StrokeKind::Inside,
+        painter.rect_stroke(rect, radius, Stroke::new(1.0, p.border), StrokeKind::Inside);
+        let font = FontId::proportional(11.5);
+        let galley = painter.layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE);
+        let pill_rect = Rect::from_center_size(
+            rect.center(),
+            Vec2::new(
+                (galley.size().x + 12.0).min(rect.width() - 4.0),
+                rect.height() - 4.0,
+            ),
+        );
+        painter.rect_filled(
+            pill_rect,
+            CornerRadius::same(99),
+            Color32::from_rgba_unmultiplied(16, 10, 28, 195),
         );
         painter.text(
             rect.center(),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(11.5),
+            font,
             Color32::WHITE,
         );
     }

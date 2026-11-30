@@ -1,11 +1,13 @@
 //! Internacionalização simples (`pt-BR` e `en-US`) sem dependências extras.
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Language {
-    /// Detecta pelo locale do sistema (`LANG` / `LC_ALL` / `LC_MESSAGES`), padrão `pt-BR`.
+    /// Detecta pelo locale do sistema (`LC_ALL` / `LC_MESSAGES` / `LANGUAGE` / `LANG`), padrão `pt-BR`.
     #[default]
     Auto,
     PtBr,
@@ -37,18 +39,23 @@ impl Language {
 }
 
 fn detect_system_language() -> ResolvedLang {
-    for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
-        if let Ok(val) = std::env::var(var) {
-            let lower = val.to_ascii_lowercase();
-            if lower.starts_with("pt") {
-                return ResolvedLang::PtBr;
-            }
-            if lower.starts_with("en") {
-                return ResolvedLang::EnUs;
+    static DETECTED: OnceLock<ResolvedLang> = OnceLock::new();
+    *DETECTED.get_or_init(|| {
+        for var in ["LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
+            if let Ok(val) = std::env::var(var) {
+                for entry in val.split(':') {
+                    let lower = entry.trim().to_ascii_lowercase();
+                    if lower.starts_with("pt") {
+                        return ResolvedLang::PtBr;
+                    }
+                    if lower.starts_with("en") {
+                        return ResolvedLang::EnUs;
+                    }
+                }
             }
         }
-    }
-    ResolvedLang::PtBr
+        ResolvedLang::PtBr
+    })
 }
 
 pub const fn tr(lang: ResolvedLang, pt: &'static str, en: &'static str) -> &'static str {
