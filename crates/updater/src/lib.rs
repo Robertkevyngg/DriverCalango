@@ -417,7 +417,7 @@ impl Updater {
         }
         match &self.installation {
             Installation::Package { exe } => Err(UpdateError::ManagedInstall(format!(
-                "{} foi instalado por pacote (.deb/.rpm): atualize pelo gerenciador de pacotes ou baixe o pacote novo em {}",
+                "{} foi instalado por pacote (.deb/.rpm): atualize pelo gerenciador de pacotes (com o repositório APT configurado: sudo apt update && sudo apt upgrade) ou baixe o pacote novo em {}",
                 exe.display(),
                 release.page
             ))),

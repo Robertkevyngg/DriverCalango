@@ -84,6 +84,31 @@ O workflow [release.yml](../.github/workflows/release.yml) integra o
 Sem `SIGNPATH_API_TOKEN` / `SIGNPATH_ORGANIZATION_ID`, o workflow continua funcionando e apenas
 emite um aviso indicando que os binários Windows foram gerados sem assinatura Authenticode.
 
+### 3. Repositório APT (`sudo apt upgrade`)
+
+O job `apt-repo` do workflow de release publica um repositório APT assinado no
+GitHub Pages (`https://robertkevyngg.github.io/DriverCalango`) com os `.deb` amd64 e arm64
+da última versão estável. Para ativar (uma vez):
+
+1. Gere uma chave só para o repositório (sem senha, pois o CI assina sozinho):
+   `gpg --batch --passphrase '' --quick-gen-key "DriverCalango APT" ed25519 sign 5y`
+2. Exporte a chave privada e salve como segredo `APT_GPG_PRIVATE_KEY`
+   (Settings → Secrets and variables → Actions):
+   `gpg --armor --export-secret-keys "DriverCalango APT"`. Guarde também uma cópia
+   offline; se ela mudar, todo mundo precisa baixar a chave pública de novo.
+3. Em Settings → Pages, em **Source**, escolha **GitHub Actions**.
+
+Sem o segredo, o job é pulado com aviso. Para o usuário, a configuração é feita uma vez:
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo wget -O /etc/apt/keyrings/drivercalango.gpg https://robertkevyngg.github.io/DriverCalango/drivercalango.gpg
+sudo wget -O /etc/apt/sources.list.d/drivercalango.sources https://robertkevyngg.github.io/DriverCalango/drivercalango.sources
+sudo apt update && sudo apt install drivercalango
+```
+
+Depois disso, `sudo apt update && sudo apt upgrade` traz cada versão nova.
+
 ## Política de assinatura de código (Code Signing Policy)
 
 Free code signing provided by [SignPath.io](https://signpath.io/), certificate by
