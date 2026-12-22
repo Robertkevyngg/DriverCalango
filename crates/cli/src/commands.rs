@@ -208,10 +208,15 @@ impl Session {
         })
     }
 
-    fn data_dir(&self) -> PathBuf {
+    fn data_dir(&self) -> Result<PathBuf> {
         self.user_paths
             .as_ref()
-            .map_or_else(std::env::temp_dir, |p| p.data.clone())
+            .map(|p| p.data.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "pasta de dados do usuário indisponível (defina HOME, XDG_DATA_HOME ou LOCALAPPDATA)"
+                )
+            })
     }
 
     fn elevator(&self, report: &ScanReport) -> Result<Arc<dyn Elevator>> {
@@ -221,7 +226,7 @@ impl Session {
             ElevatorOptions {
                 exe,
                 prefer_graphical: false,
-                plan_dir: self.data_dir().join("plans"),
+                plan_dir: self.data_dir()?.join("plans"),
                 runner: self.real_runner(&locator),
             },
             &*locator,
@@ -290,13 +295,25 @@ impl Session {
         ))
     }
 
-    async fn scan_for_plan(&self, engine: &Engine) -> Result<ScanReport> {
-        let report = engine
+    /// Scan somente-leitura (não sobrescreve `last-scan.json` nem `previous-scan.json`).
+    async fn scan_readonly(&self, engine: &Engine) -> Result<ScanReport> {
+        engine
             .scan(&ScanOptions::default(), &self.ctx)
             .await
-            .context("falha no scan")?;
-        self.save_report(&report);
-        Ok(report)
+            .context("falha no scan")
+    }
+
+    /// Salva `report` como linha de base antes de mutar o sistema (ignora relatórios mínimos de `probe()`).
+    fn save_baseline_if_full(&self, report: &ScanReport) {
+        let inv = &report.inventory;
+        let has_inventory = !inv.devices.is_empty()
+            || !inv.driver_packages.is_empty()
+            || !inv.system_packages.is_empty()
+            || !inv.applications.is_empty()
+            || !inv.firmware.is_empty();
+        if has_inventory {
+            self.save_report(report);
+        }
     }
 
     pub async fn scan(&self, args: &ScanArgs) -> Result<Outcome> {
@@ -368,7 +385,7 @@ impl Session {
 
     pub async fn updates(&self, args: &UpdatesArgs) -> Result<Outcome> {
         let engine = self.engine(Some(&args.sources), false)?;
-        let report = self.scan_for_plan(&engine).await?;
+        let report = self.scan_readonly(&engine).await?;
         let mut search = engine
             .find_updates(&report, &Self::only_sources(&args.sources), &self.ctx)
             .await;
@@ -417,16 +434,28 @@ impl Session {
             retention: args.retention.policy(),
             record: None,
         })?;
-        let report = self.scan_for_plan(&engine).await?;
+        let report = self.scan_readonly(&engine).await?;
         let search = engine
             .find_updates(&report, &Self::only_sources(&args.sources), &self.ctx)
             .await;
-        for source in search.sources.iter().filter(|s| s.error.is_some()) {
-            tracing::warn!(
-                "fonte {} falhou: {}",
-                render::source_name(source.kind),
-                source.error.as_deref().unwrap_or_default()
-            );
+        let failed_sources: Vec<(SourceKind, String)> = search
+            .sources
+            .iter()
+            .filter_map(|s| s.error.as_ref().map(|e| (s.kind, e.clone())))
+            .collect();
+        let attempted = search
+            .sources
+            .iter()
+            .filter(|s| {
+                !matches!(
+                    s.availability,
+                    calango_core::platform::Availability::Unavailable { .. }
+                )
+            })
+            .count();
+        let all_failed = attempted > 0 && failed_sources.len() == attempted;
+        for (kind, err) in &failed_sources {
+            tracing::warn!("fonte {} falhou: {err}", render::source_name(*kind));
         }
 
         let cfg = self.load_config();
@@ -437,6 +466,7 @@ impl Session {
                 let before = all.selected.len();
                 all.selected.retain(|c| !cfg.is_ignored(&c.id));
                 skipped_ignored = before.saturating_sub(all.selected.len());
+                all.excluded_high_risk.retain(|c| !cfg.is_ignored(&c.id));
             }
             all
         } else {
@@ -465,13 +495,26 @@ impl Session {
             ))
             .into());
         }
+        let errors_json: Vec<serde_json::Value> = failed_sources
+            .iter()
+            .map(|(kind, e)| json!({ "source": kind, "error": e }))
+            .collect();
         if outcome.selected.is_empty() {
             if self.json {
                 Self::print_json(&json!({
                     "preview": null,
                     "excluded_high_risk": outcome.excluded_high_risk,
                     "skipped_ignored": skipped_ignored,
+                    "errors": errors_json,
                 }))?;
+            } else if !failed_sources.is_empty() {
+                println!(
+                    "Não foi possível consultar {} fonte(s) (0 atualizações confirmadas):",
+                    failed_sources.len()
+                );
+                for (kind, err) in &failed_sources {
+                    println!("  • {}: {err}", render::source_name(*kind));
+                }
             } else {
                 println!("Nada a atualizar.");
                 if skipped_ignored > 0 {
@@ -485,7 +528,18 @@ impl Session {
                     );
                 }
             }
-            return Ok(Outcome::Success);
+            return Ok(if all_failed {
+                Outcome::Failed
+            } else if !failed_sources.is_empty() {
+                Outcome::Partial
+            } else {
+                Outcome::Success
+            });
+        }
+        if !self.json && !self.quiet {
+            for (kind, err) in &failed_sources {
+                eprintln!("aviso: fonte {} falhou: {err}", render::source_name(*kind));
+            }
         }
         if skipped_ignored > 0 && !self.json {
             println!(
@@ -502,14 +556,21 @@ impl Session {
                 &plan,
                 &preview,
                 Some(&outcome),
+                Some(skipped_ignored),
+                &errors_json,
                 &args.apply,
             )
             .await?;
-        Ok(exit)
+        Ok(if exit == Outcome::Success && !failed_sources.is_empty() {
+            Outcome::Partial
+        } else {
+            exit
+        })
     }
 
     /// Mostra o plano e, sem `--dry-run`, confirma e aplica: worker (uma elevação) e depois
     /// os aplicativos sem elevação. Devolve também o `BackupId` criado, se houver.
+    #[allow(clippy::too_many_arguments)]
     async fn run_update_with_backup(
         &self,
         engine: &Engine,
@@ -517,13 +578,26 @@ impl Session {
         plan: &UpdatePlan,
         preview: &UpdatePreview,
         selection: Option<&SelectionOutcome>,
+        skipped_ignored: Option<usize>,
+        source_errors: &[serde_json::Value],
         apply: &ApplyArgs,
     ) -> Result<(Outcome, Option<BackupId>)> {
         let excluded = selection.map(|s| &s.excluded_high_risk);
         let secure_boot = report.capabilities.secure_boot == Some(true);
         if apply.dry_run {
             if self.json {
-                Self::print_json(&json!({ "preview": preview, "excluded_high_risk": excluded }))?;
+                let mut obj = serde_json::Map::new();
+                obj.insert("preview".into(), serde_json::to_value(preview)?);
+                if let Some(ex) = excluded {
+                    obj.insert("excluded_high_risk".into(), serde_json::to_value(ex)?);
+                }
+                if let Some(skipped) = skipped_ignored {
+                    obj.insert("skipped_ignored".into(), json!(skipped));
+                }
+                if !source_errors.is_empty() {
+                    obj.insert("errors".into(), json!(source_errors));
+                }
+                Self::print_json(&serde_json::Value::Object(obj))?;
             } else {
                 render::preview(
                     preview,
@@ -549,6 +623,7 @@ impl Session {
             println!("Nada foi alterado.");
             return Ok((Outcome::Cancelled, None));
         }
+        self.save_baseline_if_full(report);
 
         let mut result = UpdateOutcome {
             elevated: None,
@@ -578,21 +653,23 @@ impl Session {
             }
             if stop {
                 let backup = result.elevated.as_ref().and_then(|r| r.backup.clone());
-                let out = self.finish(preview, &result, excluded)?;
+                let out =
+                    self.finish(preview, &result, excluded, skipped_ignored, source_errors)?;
                 return Ok((out, backup));
             }
         }
         if let Some(user) = &plan.user {
             let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
             let runner = self.real_runner(&locator);
+            let data_dir = self.data_dir()?;
             result.user = Some(
                 engine
-                    .apply_user(user, &*runner, Some(&self.data_dir()), &self.ctx)
+                    .apply_user(user, &*runner, Some(&data_dir), &self.ctx)
                     .await?,
             );
         }
         let backup = result.elevated.as_ref().and_then(|r| r.backup.clone());
-        let out = self.finish(preview, &result, excluded)?;
+        let out = self.finish(preview, &result, excluded, skipped_ignored, source_errors)?;
         Ok((out, backup))
     }
 
@@ -601,13 +678,23 @@ impl Session {
         preview: &UpdatePreview,
         result: &UpdateOutcome,
         excluded: Option<&Vec<calango_core::model::UpdateCandidate>>,
+        skipped_ignored: Option<usize>,
+        source_errors: &[serde_json::Value],
     ) -> Result<Outcome> {
         if self.json {
-            Self::print_json(&json!({
-                "preview": preview,
-                "result": result,
-                "excluded_high_risk": excluded,
-            }))?;
+            let mut obj = serde_json::Map::new();
+            obj.insert("preview".into(), serde_json::to_value(preview)?);
+            obj.insert("result".into(), serde_json::to_value(result)?);
+            if let Some(ex) = excluded {
+                obj.insert("excluded_high_risk".into(), serde_json::to_value(ex)?);
+            }
+            if let Some(skipped) = skipped_ignored {
+                obj.insert("skipped_ignored".into(), json!(skipped));
+            }
+            if !source_errors.is_empty() {
+                obj.insert("errors".into(), json!(source_errors));
+            }
+            Self::print_json(&serde_json::Value::Object(obj))?;
         } else {
             if let (Some(report), Some(p)) = (&result.elevated, &preview.elevated) {
                 render::report("Sistema (worker elevado)", report, &summaries(p));
@@ -634,7 +721,7 @@ impl Session {
             retention: args.retention.policy(),
             ..EngineBuildOpts::default()
         })?;
-        let report = self.scan_for_plan(&engine).await?;
+        let report = self.scan_readonly(&engine).await?;
         let targets = if args.all {
             all_backup_targets(&report)
         } else {
@@ -683,6 +770,7 @@ impl Session {
             println!("Nada foi alterado.");
             return Ok(Outcome::Cancelled);
         }
+        self.save_baseline_if_full(&report);
         let elevator = self.elevator(&report)?;
         if !self.json && !self.quiet {
             match elevator.method() {
@@ -765,7 +853,7 @@ impl Session {
             elevated: Some(preview.plan.clone()),
             user: None,
         };
-        self.run_update_with_backup(engine, report, &plan, &wrapped, None, apply)
+        self.run_update_with_backup(engine, report, &plan, &wrapped, None, None, &[], apply)
             .await
     }
 
@@ -874,7 +962,7 @@ impl Session {
 
     pub async fn check(&self, args: &crate::args::CheckArgs) -> Result<Outcome> {
         let engine = self.engine(Some(&args.sources), false)?;
-        let report = self.scan_for_plan(&engine).await?;
+        let report = self.scan_readonly(&engine).await?;
         let mut search = engine
             .find_updates(&report, &Self::only_sources(&args.sources), &self.ctx)
             .await;
@@ -1062,7 +1150,7 @@ impl Session {
             retention: args.retention.policy(),
             ..EngineBuildOpts::default()
         })?;
-        let report = self.scan_for_plan(&engine).await?;
+        let report = self.scan_readonly(&engine).await?;
         let plan = engine
             .plan_rollback(&report, &verified)
             .with_context(|| format!("não foi possível planejar o rollback para {id}"))?;
@@ -1163,43 +1251,52 @@ impl Session {
         Ok(Outcome::Success)
     }
 
+    fn read_scan_file(path: &std::path::Path, not_found_msg: String) -> Result<ScanReport> {
+        let bytes = match calango_core::fsutil::read_limited(path, 32 * 1024 * 1024) {
+            Ok(bytes) => bytes,
+            Err(calango_core::CoreError::Io { source, .. })
+                if source.kind() == std::io::ErrorKind::NotFound =>
+            {
+                return Err(UsageError(not_found_msg).into());
+            }
+            Err(err) => return Err(err.into()),
+        };
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("arquivo de scan inválido: {}", path.display()))
+    }
+
     pub async fn diff(&self, args: &DiffArgs) -> Result<Outcome> {
         let (before, after) = if args.saved {
-            let prev_path = self.data_dir().join("previous-scan.json");
-            let last_path = self.data_dir().join("last-scan.json");
-            let prev_bytes =
-                calango_core::fsutil::read_limited(&prev_path, 32 * 1024 * 1024).map_err(|_| {
-                    UsageError(format!(
-                        "scan anterior não encontrado em {}; são necessários pelo menos dois `calango scan` salvos",
-                        prev_path.display()
-                    ))
-                })?;
-            let last_bytes = calango_core::fsutil::read_limited(&last_path, 32 * 1024 * 1024)
-                .map_err(|_| {
-                    UsageError(format!(
-                        "último scan não encontrado em {}; rode `calango scan` primeiro",
-                        last_path.display()
-                    ))
-                })?;
-            let before: ScanReport = serde_json::from_slice(&prev_bytes)
-                .with_context(|| format!("arquivo de scan inválido: {}", prev_path.display()))?;
-            let after: ScanReport = serde_json::from_slice(&last_bytes)
-                .with_context(|| format!("arquivo de scan inválido: {}", last_path.display()))?;
+            let data_dir = self.data_dir()?;
+            let prev_path = data_dir.join("previous-scan.json");
+            let last_path = data_dir.join("last-scan.json");
+            let before = Self::read_scan_file(
+                &prev_path,
+                format!(
+                    "scan anterior não encontrado em {}; são necessários pelo menos dois `calango scan` salvos",
+                    prev_path.display()
+                ),
+            )?;
+            let after = Self::read_scan_file(
+                &last_path,
+                format!(
+                    "último scan não encontrado em {}; rode `calango scan` primeiro",
+                    last_path.display()
+                ),
+            )?;
             (before, after)
         } else {
             let before_path = match &args.against {
                 Some(path) => path.clone(),
-                None => self.data_dir().join("last-scan.json"),
+                None => self.data_dir()?.join("last-scan.json"),
             };
-            let before_bytes = calango_core::fsutil::read_limited(&before_path, 32 * 1024 * 1024)
-                .map_err(|_| {
-                    UsageError(format!(
-                        "scan anterior não encontrado em {}; rode `calango scan` primeiro ou informe `--against <arquivo>`",
-                        before_path.display()
-                    ))
-                })?;
-            let before: ScanReport = serde_json::from_slice(&before_bytes)
-                .with_context(|| format!("arquivo de scan inválido: {}", before_path.display()))?;
+            let before = Self::read_scan_file(
+                &before_path,
+                format!(
+                    "scan anterior não encontrado em {}; rode `calango scan` primeiro ou informe `--against <arquivo>`",
+                    before_path.display()
+                ),
+            )?;
 
             // `calango diff` é estritamente somente-leitura: nunca sobrescreve `last-scan.json`
             // para que rodá-lo duas vezes produza sempre o mesmo diff.
@@ -1353,9 +1450,13 @@ impl Session {
                 Self::print_json(&json!({ "packages": packages, "selected": [] }))?;
             } else {
                 render::driver_store(&packages, &selected);
-                println!(
-                    "Nenhum pacote antigo substituído encontrado para limpeza (use --all-unused para incluir pacotes sem dispositivo ativo)."
-                );
+                if args.all_unused {
+                    println!("Nenhum pacote sem uso encontrado para limpeza no Driver Store.");
+                } else {
+                    println!(
+                        "Nenhum pacote antigo substituído encontrado para limpeza (use --all-unused para incluir pacotes sem dispositivo ativo)."
+                    );
+                }
             }
             return Ok(Outcome::Success);
         }
@@ -1397,7 +1498,7 @@ impl Session {
                     retention: args.retention.policy(),
                     ..EngineBuildOpts::default()
                 })?;
-                let report = self.scan_for_plan(&engine).await?;
+                let report = self.scan_readonly(&engine).await?;
                 match engine.plan_restore_kit_linux(&report, &kit)? {
                     Some(plan) => {
                         let preview = engine.preview(&plan, &self.ctx).await?;
@@ -1479,11 +1580,20 @@ impl Session {
             retention: args.retention.policy(),
             ..EngineBuildOpts::default()
         })?;
-        let report = self.scan_for_plan(&engine).await?;
+        let report = self.scan_readonly(&engine).await?;
         let search = engine
             .find_updates(&report, &[SourceKind::LocalInfRepository], &self.ctx)
             .await;
-        if !self.json {
+        let source_errors: Vec<serde_json::Value> = search
+            .sources
+            .iter()
+            .filter_map(|src| {
+                src.error
+                    .as_ref()
+                    .map(|e| json!({ "source": src.kind, "error": e }))
+            })
+            .collect();
+        if !self.json && !self.quiet {
             for src in &search.sources {
                 if let Some(err) = &src.error {
                     eprintln!("aviso: fonte do kit falhou: {err}");
@@ -1500,28 +1610,52 @@ impl Session {
                     "kit": kit,
                     "candidates": [],
                     "sources": search.sources,
+                    "errors": source_errors,
                 }))?;
+            } else if !source_errors.is_empty() {
+                println!(
+                    "Não foi possível ler os drivers do kit (veja os erros acima; nenhum driver foi instalado)."
+                );
             } else {
                 println!(
                     "Nenhum driver do kit precisa ser instalado (todos já estão atualizados ou sem hardware correspondente nesta máquina)."
                 );
             }
-            return Ok(Outcome::Success);
+            return Ok(if source_errors.is_empty() {
+                Outcome::Success
+            } else {
+                Outcome::Failed
+            });
         }
         let plan = engine.plan_update(&report, &search.candidates)?;
         let preview = engine.preview_update(&plan, &self.ctx).await?;
         let (exit, _) = self
-            .run_update_with_backup(&engine, &report, &plan, &preview, None, &args.apply)
+            .run_update_with_backup(
+                &engine,
+                &report,
+                &plan,
+                &preview,
+                None,
+                None,
+                &source_errors,
+                &args.apply,
+            )
             .await?;
         Ok(exit)
     }
 
     pub async fn repair_dkms(&self, args: &RepairDkmsArgs) -> Result<Outcome> {
+        if calango_core::model::Platform::current() != Some(calango_core::model::Platform::Linux) {
+            return Err(calango_core::CoreError::Unsupported(
+                "reparo de módulos DKMS só se aplica ao Linux".into(),
+            )
+            .into());
+        }
         let engine = self.engine_full(EngineBuildOpts {
             retention: args.retention.policy(),
             ..EngineBuildOpts::default()
         })?;
-        let report = self.scan_for_plan(&engine).await?;
+        let report = self.scan_readonly(&engine).await?;
         let broken = Engine::broken_dkms_modules(&report);
         if broken.is_empty() && !args.force {
             if self.json {
@@ -1767,5 +1901,44 @@ mod tests {
             Outcome::of(&[&report(PlanOutcome::Cancelled)]),
             Outcome::Cancelled
         );
+    }
+
+    #[test]
+    fn read_scan_file_distinguishes_missing_from_policy_errors() {
+        let dir = std::env::temp_dir().join(format!(
+            "calango-cli-test-{}-{}",
+            std::process::id(),
+            calango_core::plan::PlanId(Default::default())
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("nao-existe.json");
+        let err = Session::read_scan_file(&missing, "ausente".into()).unwrap_err();
+        assert!(err.downcast_ref::<UsageError>().is_some());
+
+        #[cfg(unix)]
+        {
+            let target = dir.join("real.json");
+            std::fs::write(&target, b"{}").unwrap();
+            let link = dir.join("link.json");
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = Session::read_scan_file(&link, "ausente".into()).unwrap_err();
+            assert!(
+                err.downcast_ref::<UsageError>().is_none(),
+                "symlink recusado não deve ser mascarado como 'não encontrado'"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn data_dir_fails_cleanly_without_user_paths() {
+        let session = Session {
+            json: false,
+            quiet: true,
+            ctx: OpContext::detached(),
+            user_paths: None,
+        };
+        assert!(session.data_dir().is_err());
     }
 }

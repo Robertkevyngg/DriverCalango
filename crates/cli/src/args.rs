@@ -528,7 +528,7 @@ pub struct SelfUpdateArgs {
     pub check: bool,
 
     /// Instala sem perguntar.
-    #[arg(short = 'y', long)]
+    #[arg(short = 'y', long, conflicts_with = "check")]
     pub yes: bool,
 }
 
@@ -661,5 +661,6 @@ mod tests {
             ])
             .is_ok()
         );
+        assert!(Cli::try_parse_from(["calango", "self-update", "--check", "--yes"]).is_err());
     }
 }

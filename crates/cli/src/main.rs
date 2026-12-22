@@ -62,11 +62,13 @@ impl ProgressSink for StderrProgress {
 
 /// Ctrl+C cancela as operações em andamento (comandos canceláveis são encerrados; o worker
 /// termina a ação atual e para).
-fn cancel_on_ctrl_c(ctx: &OpContext) {
+fn cancel_on_ctrl_c(ctx: &OpContext, quiet: bool) {
     let token = ctx.cancel.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
-            eprintln!("cancelando…");
+            if !quiet {
+                eprintln!("cancelando…");
+            }
             token.cancel();
         }
     });
@@ -149,7 +151,7 @@ async fn run(cli: Cli) -> ExitCode {
             }),
         )
     };
-    cancel_on_ctrl_c(&ctx);
+    cancel_on_ctrl_c(&ctx, cli.quiet);
 
     let session = Session {
         json: cli.json,
