@@ -157,6 +157,45 @@ pub struct DriverStorePackage {
     pub disconnected: bool,
 }
 
+/// Kernel instalado no Linux (usado pela limpeza segura de kernels antigos).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstalledKernel {
+    pub package: String,
+    pub version: String,
+    pub size_bytes: u64,
+    /// Kernel atualmente em execução (`uname -r`): NUNCA pode ser removido.
+    pub running: bool,
+    /// Último kernel anterior mantido como fallback seguro: NUNCA é selecionado automaticamente.
+    pub fallback: bool,
+    /// Elegível para remoção segura (mais antigo que o atual + fallback).
+    pub removable: bool,
+}
+
+/// Revisão antiga desativada de um Snap (Linux).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DisabledSnap {
+    pub name: String,
+    pub revision: String,
+    pub version: String,
+}
+
+/// Relatório somente-leitura de pacotes órfãos / revisões desabilitadas (Linux).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OrphanReport {
+    pub apt_autoremove: Vec<String>,
+    pub disabled_snaps: Vec<DisabledSnap>,
+}
+
+impl OrphanReport {
+    pub fn is_empty(&self) -> bool {
+        self.apt_autoremove.is_empty() && self.disabled_snaps.is_empty()
+    }
+
+    pub fn total_items(&self) -> usize {
+        self.apt_autoremove.len() + self.disabled_snaps.len()
+    }
+}
+
 /// O que existe nesta máquina. O scan degrada graciosamente: ferramenta ausente vira aviso.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -181,6 +220,18 @@ pub struct Capabilities {
     /// Windows: chaves `CBS\RebootPending` / `WindowsUpdate\Auto Update\RebootRequired`.
     #[serde(default)]
     pub reboot_required: Option<bool>,
+    /// Espaço livre em bytes no volume de sistema/backups (para o checklist de pré-voo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_disk_bytes: Option<u64>,
+    /// Linux: espaço livre em bytes em `/boot` (relevante para atualizações de kernel/initramfs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boot_free_bytes: Option<u64>,
+    /// Windows: proteção BitLocker ativa no volume do sistema (aviso pré-voo antes de firmware UEFI/TPM).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bitlocker_protected: Option<bool>,
+    /// Linux: existe ao menos uma chave MOK registrada no Secure Boot (`mokutil --list-enrolled`)?
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mok_enrolled: Option<bool>,
 }
 
 impl Capabilities {

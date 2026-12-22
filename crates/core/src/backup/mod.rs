@@ -69,6 +69,11 @@ impl BackupManifest {
     pub fn file_count(&self) -> usize {
         self.entries.iter().map(|e| e.files.len()).sum()
     }
+
+    /// Entradas deste backup que podem ser restauradas no rollback (exclui snapshots só de diagnóstico).
+    pub fn restorable_entries(&self) -> Vec<&BackupEntry> {
+        self.entries.iter().filter(|e| e.is_restorable()).collect()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -134,6 +139,11 @@ impl BackupEntry {
             BackupContent::FlatpakCommit { flatpak_ref, .. } => format!("Flatpak {flatpak_ref}"),
             BackupContent::ChocoPackage { name, version } => format!("choco {name} {version}"),
         }
+    }
+
+    /// `true` quando esta entrada pode ser restaurada individualmente no rollback.
+    pub const fn is_restorable(&self) -> bool {
+        !matches!(self.content, BackupContent::KernelModules { .. })
     }
 }
 

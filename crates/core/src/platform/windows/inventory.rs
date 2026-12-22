@@ -24,6 +24,8 @@ pub(super) struct SystemData {
     pub hardware_vendor: Option<String>,
     pub power: Option<PowerData>,
     pub reboot_required: Option<bool>,
+    pub free_disk_bytes: Option<u64>,
+    pub bitlocker_protected: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -117,6 +119,8 @@ pub(super) fn apply_capabilities(data: &SystemData, caps: &mut Capabilities) {
         battery_percent: p.battery_percent,
     });
     caps.reboot_required = data.reboot_required;
+    caps.free_disk_bytes = data.free_disk_bytes;
+    caps.bitlocker_protected = data.bitlocker_protected;
 }
 
 /// Dispositivos presentes, com o driver assinado de cada um. Sem `include_virtual`, ficam de

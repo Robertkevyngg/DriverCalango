@@ -253,6 +253,136 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
             true,
             *legacy_fwupd,
         ))],
+        LinuxAction::PinPackages {
+            manager,
+            packages,
+            pin,
+        } => {
+            let names = packages.iter().map(ToString::to_string);
+            let spec = match manager {
+                Apt => privileged(
+                    "pkg.pin",
+                    Tool::AptMark,
+                    if *pin {
+                        "Travar pacotes no APT (apt-mark hold)"
+                    } else {
+                        "Destravar pacotes no APT (apt-mark unhold)"
+                    },
+                )
+                .arg(if *pin { "hold" } else { "unhold" })
+                .args(names),
+                Dnf => privileged(
+                    "pkg.pin",
+                    Tool::Dnf,
+                    if *pin {
+                        "Travar pacotes no DNF (dnf versionlock add)"
+                    } else {
+                        "Destravar pacotes no DNF (dnf versionlock delete)"
+                    },
+                )
+                .args(["versionlock", if *pin { "add" } else { "delete" }, "-y"])
+                .args(names),
+                Zypper => privileged(
+                    "pkg.pin",
+                    Tool::Zypper,
+                    if *pin {
+                        "Travar pacotes no Zypper (zypper addlock)"
+                    } else {
+                        "Destravar pacotes no Zypper (zypper removelock)"
+                    },
+                )
+                .args([
+                    "--non-interactive",
+                    if *pin { "addlock" } else { "removelock" },
+                ])
+                .args(names),
+                Pacman => {
+                    return Err(CoreError::Unsupported(
+                        "no Arch/pacman o travamento de pacotes é feito via IgnorePkg em /etc/pacman.conf; use a trava do DriverCalango"
+                            .into(),
+                    ));
+                }
+            };
+            vec![Step::run(spec)]
+        }
+        LinuxAction::RemoveOldKernels { manager, packages } => {
+            let names = packages.iter().map(ToString::to_string);
+            let spec = match manager {
+                Apt => privileged(
+                    "pkg.purge-kernels",
+                    Tool::AptGet,
+                    "Remover pacotes de kernel antigos (apt-get purge)",
+                )
+                .args(["purge", "-y", "--"])
+                .args(names)
+                .env("DEBIAN_FRONTEND", "noninteractive"),
+                Dnf => privileged(
+                    "pkg.purge-kernels",
+                    Tool::Dnf,
+                    "Remover pacotes de kernel antigos (dnf remove)",
+                )
+                .args(["remove", "-y", "--"])
+                .args(names),
+                Zypper => privileged(
+                    "pkg.purge-kernels",
+                    Tool::Zypper,
+                    "Remover pacotes de kernel antigos (zypper remove)",
+                )
+                .args(["--non-interactive", "remove", "--"])
+                .args(names)
+                .exit_code(102, ExitMeaning::SuccessRebootRequired)
+                .exit_code(103, ExitMeaning::Success),
+                Pacman => {
+                    return Err(CoreError::Unsupported(
+                        "limpeza automática de kernels antigos não se aplica ao Arch/pacman".into(),
+                    ));
+                }
+            };
+            vec![Step::run(spec)]
+        }
+        LinuxAction::AutoremovePackages { manager } => {
+            let spec = match manager {
+                Apt => privileged(
+                    "pkg.autoremove",
+                    Tool::AptGet,
+                    "Remover dependências órfãs (apt-get autoremove)",
+                )
+                .args(["autoremove", "-y"])
+                .env("DEBIAN_FRONTEND", "noninteractive"),
+                Dnf => privileged(
+                    "pkg.autoremove",
+                    Tool::Dnf,
+                    "Remover dependências órfãs (dnf autoremove)",
+                )
+                .args(["autoremove", "-y"]),
+                Zypper | Pacman => {
+                    return Err(CoreError::Unsupported(format!(
+                        "limpeza automática de órfãos (autoremove) não é suportada para {manager}"
+                    )));
+                }
+            };
+            vec![Step::run(spec)]
+        }
+        LinuxAction::RemoveDisabledSnaps { snaps } => snaps
+            .iter()
+            .map(|entry| {
+                Step::run(
+                    privileged(
+                        "snap.remove-revision",
+                        Tool::Snap,
+                        format!(
+                            "Remover revisão desabilitada {} do snap {}",
+                            entry.revision, entry.snap
+                        ),
+                    )
+                    .args([
+                        "remove",
+                        entry.snap.as_str(),
+                        &format!("--revision={}", entry.revision),
+                    ]),
+                )
+            })
+            .collect(),
     })
 }
 
@@ -581,5 +711,57 @@ mod tests {
             })
             .collect();
         insta::assert_json_snapshot!(rendered);
+    }
+
+    #[test]
+    fn pin_kernel_cleanup_and_orphan_actions_compile_safely() {
+        let pin = compile(&LinuxAction::PinPackages {
+            manager: PackageManagerKind::Apt,
+            packages: vec![PackageName::from_str("nvidia-driver-560").unwrap()],
+            pin: true,
+        })
+        .unwrap();
+        let StepKind::Run(spec) = &pin[0].kind else {
+            panic!("esperado comando apt-mark");
+        };
+        assert_eq!(spec.tool, Tool::AptMark);
+        assert_eq!(spec.args, ["hold", "nvidia-driver-560"]);
+        assert_eq!(spec.privilege, crate::exec::Privilege::Elevated);
+
+        let purge = compile(&LinuxAction::RemoveOldKernels {
+            manager: PackageManagerKind::Apt,
+            packages: vec![PackageName::from_str("linux-image-6.8.0-44-generic").unwrap()],
+        })
+        .unwrap();
+        let StepKind::Run(spec) = &purge[0].kind else {
+            panic!("esperado comando apt-get purge");
+        };
+        assert_eq!(spec.tool, Tool::AptGet);
+        assert_eq!(
+            spec.args,
+            ["purge", "-y", "--", "linux-image-6.8.0-44-generic"]
+        );
+
+        let autoremove = compile(&LinuxAction::AutoremovePackages {
+            manager: PackageManagerKind::Apt,
+        })
+        .unwrap();
+        let StepKind::Run(spec) = &autoremove[0].kind else {
+            panic!("esperado comando apt-get autoremove");
+        };
+        assert_eq!(spec.args, ["autoremove", "-y"]);
+
+        let snap_rm = compile(&LinuxAction::RemoveDisabledSnaps {
+            snaps: vec![crate::plan::SnapRemoval {
+                snap: SnapName::from_str("firefox").unwrap(),
+                revision: SnapRevision::from_str("4136").unwrap(),
+            }],
+        })
+        .unwrap();
+        let StepKind::Run(spec) = &snap_rm[0].kind else {
+            panic!("esperado comando snap remove");
+        };
+        assert_eq!(spec.tool, Tool::Snap);
+        assert_eq!(spec.args, ["remove", "firefox", "--revision=4136"]);
     }
 }

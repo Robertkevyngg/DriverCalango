@@ -92,10 +92,16 @@ pub enum Tool {
     RpmOstree,
     /// `transactional-update` (openSUSE MicroOS/Aeon): detecção de ambiente transacional imutável.
     TransactionalUpdate,
+    /// `df` (Linux): espaço livre em disco e `/boot` para o checklist de pré-voo.
+    Df,
+    /// `mokutil` (Linux): consulta chaves MOK registradas quando o Secure Boot está ativo.
+    Mokutil,
+    /// `apt-mark` (Debian/Ubuntu): congelar/descongelar (`hold`/`unhold`) versões de pacotes.
+    AptMark,
 }
 
 impl Tool {
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 33] = [
         Self::WindowsPowerShell,
         Self::PnpUtil,
         Self::Icacls,
@@ -106,6 +112,7 @@ impl Tool {
         Self::Modinfo,
         Self::Fwupdmgr,
         Self::AptGet,
+        Self::AptMark,
         Self::DpkgQuery,
         Self::Dnf,
         Self::Zypper,
@@ -123,6 +130,8 @@ impl Tool {
         Self::Systemctl,
         Self::RpmOstree,
         Self::TransactionalUpdate,
+        Self::Df,
+        Self::Mokutil,
         Self::Winget,
         Self::Choco,
         Self::Scoop,
@@ -141,6 +150,7 @@ impl Tool {
             Self::Modinfo => "modinfo",
             Self::Fwupdmgr => "fwupdmgr",
             Self::AptGet => "apt-get",
+            Self::AptMark => "apt-mark",
             Self::DpkgQuery => "dpkg-query",
             Self::Dnf => "dnf",
             Self::Zypper => "zypper",
@@ -158,6 +168,8 @@ impl Tool {
             Self::Systemctl => "systemctl",
             Self::RpmOstree => "rpm-ostree",
             Self::TransactionalUpdate => "transactional-update",
+            Self::Df => "df",
+            Self::Mokutil => "mokutil",
             Self::Winget => "winget.exe",
             Self::Choco => "choco.exe",
             Self::Scoop => "scoop.cmd",

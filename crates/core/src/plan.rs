@@ -276,6 +276,30 @@ pub enum LinuxAction {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         legacy_fwupd: bool,
     },
+    /// Trava ou destrava pacotes no gerenciador do SO (`apt-mark hold/unhold`,
+    /// `dnf versionlock add/delete`, `zypper addlock/removelock`).
+    PinPackages {
+        manager: PackageManagerKind,
+        packages: Vec<PackageName>,
+        pin: bool,
+    },
+    /// Limpeza segura de pacotes versionados de kernel antigos (sempre exige backup prévio;
+    /// o worker valida que todos os nomes são pacotes versionados de kernel).
+    RemoveOldKernels {
+        manager: PackageManagerKind,
+        packages: Vec<PackageName>,
+    },
+    /// Remove dependências órfãs não utilizadas (`apt-get autoremove -y` / `dnf autoremove -y`).
+    AutoremovePackages { manager: PackageManagerKind },
+    /// Remove revisões antigas desabilitadas de Snaps (`snap remove <snap> --revision=<rev>`).
+    RemoveDisabledSnaps { snaps: Vec<SnapRemoval> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SnapRemoval {
+    pub snap: SnapName,
+    pub revision: SnapRevision,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -450,7 +474,11 @@ impl PrivilegedAction {
                 | LinuxAction::SnapRevert { .. }
                 | LinuxAction::FlatpakUpdate { .. }
                 | LinuxAction::FlatpakInstall { .. }
-                | LinuxAction::FlatpakRollback { .. } => Phase::Apply,
+                | LinuxAction::FlatpakRollback { .. }
+                | LinuxAction::PinPackages { .. }
+                | LinuxAction::RemoveOldKernels { .. }
+                | LinuxAction::AutoremovePackages { .. }
+                | LinuxAction::RemoveDisabledSnaps { .. } => Phase::Apply,
             },
             Self::Common(CommonAction::CommitBackup { .. }) => Phase::Backup,
             Self::Common(CommonAction::DeleteBackup { .. }) => Phase::Apply,
@@ -647,6 +675,37 @@ impl PrivilegedAction {
                 } => format!(
                     "Voltar o firmware do dispositivo {} para {version}",
                     short_id(device_id.as_str())
+                ),
+                LinuxAction::PinPackages {
+                    manager,
+                    packages,
+                    pin,
+                } => {
+                    let verb = if *pin { "Travar" } else { "Destravar" };
+                    let list = packages
+                        .iter()
+                        .map(PackageName::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("{verb} {} pacote(s) no {manager}: {list}", packages.len())
+                }
+                LinuxAction::RemoveOldKernels { manager, packages } => {
+                    let list = packages
+                        .iter()
+                        .map(PackageName::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!(
+                        "Remover {} kernel(s) antigo(s) com {manager}: {list}",
+                        packages.len()
+                    )
+                }
+                LinuxAction::AutoremovePackages { manager } => {
+                    format!("Remover pacotes órfãos não utilizados ({manager} autoremove)")
+                }
+                LinuxAction::RemoveDisabledSnaps { snaps } => format!(
+                    "Remover {} revisão(ões) antiga(s) desabilitada(s) de Snap",
+                    snaps.len()
                 ),
             },
             Self::Common(CommonAction::CommitBackup { slot }) => {
@@ -875,6 +934,28 @@ impl ExecutionPlan {
                 PrivilegedAction::Common(CommonAction::SetRetention { keep_last: 0, .. }) => {
                     return reject("retenção deve manter pelo menos 1 backup");
                 }
+                PrivilegedAction::Linux(LinuxAction::PinPackages { packages, .. })
+                    if packages.is_empty() =>
+                {
+                    return reject("trava de pacotes sem nenhum pacote especificado");
+                }
+                PrivilegedAction::Linux(LinuxAction::RemoveOldKernels { packages, .. }) => {
+                    if packages.is_empty() {
+                        return reject("limpeza de kernels sem nenhum pacote especificado");
+                    }
+                    if !packages.iter().all(|p| {
+                        crate::platform::linux::kernels::is_versioned_kernel_package(p.as_str())
+                    }) {
+                        return reject(
+                            "limpeza de kernels só aceita pacotes versionados de kernel",
+                        );
+                    }
+                }
+                PrivilegedAction::Linux(LinuxAction::RemoveDisabledSnaps { snaps })
+                    if snaps.is_empty() =>
+                {
+                    return reject("limpeza de snaps sem nenhuma revisão especificada");
+                }
                 _ => {}
             }
         }
@@ -902,6 +983,7 @@ impl ExecutionPlan {
                 && !matches!(
                     a.action,
                     PrivilegedAction::Common(CommonAction::DeleteBackup { .. })
+                        | PrivilegedAction::Linux(LinuxAction::PinPackages { .. })
                 )
         });
         if installs && commit_at.is_none() {
@@ -1401,5 +1483,69 @@ mod tests {
                 .is_err(),
             "CommitBackup sem ação prévia de captura não pode satisfazer a exigência de backup"
         );
+    }
+
+    #[test]
+    fn pin_packages_and_kernel_cleanup_validation_rules() {
+        let pkg = |s: &str| PackageName::from_str(s).unwrap();
+        // PinPackages isolado (sem CommitBackup) é aceito.
+        let pin = PrivilegedAction::Linux(LinuxAction::PinPackages {
+            manager: PackageManagerKind::Apt,
+            packages: vec![pkg("nvidia-driver-560")],
+            pin: true,
+        });
+        plan(vec![pin.clone()])
+            .validate(Platform::Linux, &host(), Timestamp::now())
+            .unwrap();
+
+        // PinPackages após CommitBackup (rollback + pin) também é aceito.
+        plan(vec![snapshot(), commit(), upgrade(), pin])
+            .validate(Platform::Linux, &host(), Timestamp::now())
+            .unwrap();
+
+        // RemoveOldKernels com pacote não-versionado (metapacote) deve ser rejeitado.
+        let bad_kernel = PrivilegedAction::Linux(LinuxAction::RemoveOldKernels {
+            manager: PackageManagerKind::Apt,
+            packages: vec![pkg("linux-image-generic")],
+        });
+        assert!(
+            plan(vec![snapshot(), commit(), bad_kernel])
+                .validate(Platform::Linux, &host(), Timestamp::now())
+                .is_err()
+        );
+
+        // RemoveOldKernels válido exige backup.
+        let good_kernel = PrivilegedAction::Linux(LinuxAction::RemoveOldKernels {
+            manager: PackageManagerKind::Apt,
+            packages: vec![pkg("linux-image-6.8.0-44-generic")],
+        });
+        assert!(
+            plan(vec![good_kernel.clone()])
+                .validate(Platform::Linux, &host(), Timestamp::now())
+                .is_err()
+        );
+        plan(vec![snapshot(), commit(), good_kernel])
+            .validate(Platform::Linux, &host(), Timestamp::now())
+            .unwrap();
+
+        // Autoremove e RemoveDisabledSnaps exigem backup e lista não-vazia.
+        let empty_snaps =
+            PrivilegedAction::Linux(LinuxAction::RemoveDisabledSnaps { snaps: Vec::new() });
+        assert!(
+            plan(vec![snapshot(), commit(), empty_snaps])
+                .validate(Platform::Linux, &host(), Timestamp::now())
+                .is_err()
+        );
+        let autoremove = PrivilegedAction::Linux(LinuxAction::AutoremovePackages {
+            manager: PackageManagerKind::Apt,
+        });
+        assert!(
+            plan(vec![autoremove.clone()])
+                .validate(Platform::Linux, &host(), Timestamp::now())
+                .is_err()
+        );
+        plan(vec![snapshot(), commit(), autoremove])
+            .validate(Platform::Linux, &host(), Timestamp::now())
+            .unwrap();
     }
 }

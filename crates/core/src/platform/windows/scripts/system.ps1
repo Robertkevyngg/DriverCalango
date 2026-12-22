@@ -73,3 +73,13 @@ $script:Data.rebootRequired = Invoke-Section 'RebootPending' {
     $wu      = Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired'
     [bool]($cbs -or $cbsProg -or $cbsPkg -or $wu)
 }
+$script:Data.freeDiskBytes = Invoke-Section 'FreeDiskSpace' {
+    $drive = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
+    $disk = Get-CimInstance -ClassName Win32_LogicalDisk -Filter ("DeviceID='{0}'" -f $drive.Replace("'", "")) -ErrorAction SilentlyContinue
+    if ($disk -and $null -ne $disk.FreeSpace) { [uint64]$disk.FreeSpace } else { $null }
+}
+$script:Data.bitlockerProtected = Invoke-Section 'BitLocker' {
+    $drive = if ($env:SystemDrive) { $env:SystemDrive } else { 'C:' }
+    $vol = Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftVolumeEncryption' -ClassName Win32_EncryptableVolume -Filter ("DriveLetter='{0}'" -f $drive.Replace("'", "")) -ErrorAction SilentlyContinue
+    if ($vol -and $null -ne $vol.ProtectionStatus) { [bool]($vol.ProtectionStatus -eq 1) } else { $null }
+}

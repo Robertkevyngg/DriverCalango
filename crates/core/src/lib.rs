@@ -48,6 +48,7 @@ pub mod model;
 pub mod paths;
 pub mod plan;
 pub mod platform;
+pub mod preflight;
 pub mod progress;
 pub mod schedule;
 pub mod validate;

@@ -20,8 +20,8 @@ use crate::error::{CoreError, Result};
 use crate::exec::{CommandKey, CommandOutput, CommandRunner, Tool, ToolLocator};
 use crate::integrity::{Evidence, Verified};
 use crate::model::{
-    Capabilities, DriverStorePackage, Inventory, Platform, ScanReport, ScanWarning, SourceKind,
-    SystemInfo, UpdateCandidate, UpdateTarget,
+    Capabilities, DriverStorePackage, InstalledKernel, Inventory, OrphanReport, Platform,
+    ScanReport, ScanWarning, SourceKind, SystemInfo, UpdateCandidate, UpdateTarget,
 };
 use crate::paths::SystemPaths;
 use crate::plan::{
@@ -232,6 +232,27 @@ pub trait PlatformBackend: Send + Sync + fmt::Debug {
         Err(CoreError::Unsupported(
             "limpeza do Driver Store só se aplica ao Windows".into(),
         ))
+    }
+
+    /// Linux: lista pacotes de kernel instalados, identificando atual, fallback e removíveis.
+    async fn list_old_kernels(
+        &self,
+        _report: &ScanReport,
+        _ctx: &OpContext,
+    ) -> Result<Vec<InstalledKernel>> {
+        Err(CoreError::Unsupported(
+            "limpeza de kernels antigos só se aplica ao Linux".into(),
+        ))
+    }
+
+    /// Linux: consulta dependências órfãs (`apt-get -s autoremove`) e revisões desabilitadas de Snaps.
+    async fn check_orphans(&self, _report: &ScanReport, _ctx: &OpContext) -> Result<OrphanReport> {
+        Ok(OrphanReport::default())
+    }
+
+    /// Linux: lista pacotes travados no gerenciador do SO (`apt-mark showhold` / `dnf versionlock` / `zypper locks`).
+    async fn list_os_holds(&self, _report: &ScanReport, _ctx: &OpContext) -> Result<Vec<String>> {
+        Ok(Vec::new())
     }
 }
 

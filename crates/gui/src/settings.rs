@@ -144,9 +144,8 @@ impl Settings {
         let Some(dir) = config_dir else {
             return;
         };
-        let shared = UserConfig {
-            ignored_updates: self.ignored_updates.clone(),
-        };
+        let mut shared = UserConfig::load(Some(dir));
+        shared.ignored_updates = self.ignored_updates.clone();
         if let Err(err) = shared.save(Some(dir)) {
             tracing::warn!(error = %err, "não foi possível sincronizar config.json");
         }

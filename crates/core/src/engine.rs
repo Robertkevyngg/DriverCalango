@@ -16,19 +16,21 @@ use crate::error::{CoreError, Result};
 use crate::exec::{CommandRunner, Elevator, ExecError, ExitMeaning, Privilege, Tool};
 use crate::integrity::Verified;
 use crate::model::{
-    DriverStorePackage, PackageManagerKind, Platform, RiskLevel, SCHEMA_VERSION, ScanReport,
-    ScanWarning, SourceKind, UpdateCandidate, UpdateKind, UpdateTarget,
+    DriverStorePackage, InstalledKernel, OrphanReport, PackageManagerKind, Platform, RiskLevel,
+    SCHEMA_VERSION, ScanReport, ScanWarning, SourceKind, UpdateCandidate, UpdateKind, UpdateTarget,
 };
 use crate::plan::{
     ActionResult, ActionStatus, CommonAction, ExecutionPlan, ExecutionReport, LinuxAction,
-    OnFailure, Phase, PlanId, PlanOutcome, PlannedAction, PrivilegedAction, Step, StepKind,
-    UserPlan, UserPlannedAction, WindowsAction,
+    OnFailure, Phase, PlanId, PlanOutcome, PlannedAction, PrivilegedAction, SnapRemoval, Step,
+    StepKind, UserPlan, UserPlannedAction, WindowsAction,
 };
 use crate::platform::{
     Availability, PlanAction, PlatformBackend, ProbeOutcome, ScanOptions, Simulation, TrustModel,
 };
 use crate::progress::{OpContext, ProgressEvent};
-use crate::validate::{BackupSlotName, DeviceInstanceId, KernelRelease, OemInf, RestorePointLabel};
+use crate::validate::{
+    BackupSlotName, DeviceInstanceId, KernelRelease, OemInf, PackageName, RestorePointLabel,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -588,7 +590,42 @@ impl Engine {
         report: &ScanReport,
         manifest: &Verified<BackupManifest>,
     ) -> Result<ExecutionPlan> {
-        let restore = self.backend.plan_rollback(report, manifest)?;
+        self.plan_rollback_selected(report, manifest, None, false)
+    }
+
+    /// Rollback seletivo de um backup **verificado**: se `selected_targets` for `Some(...)`,
+    /// restaura somente as entradas escolhidas; quando `pin_after` for `true` no Linux, trava
+    /// os pacotes restaurados no gerenciador do SO (`apt-mark hold` / `dnf versionlock` / `zypper addlock`)
+    /// no mesmo plano elevado.
+    pub fn plan_rollback_selected(
+        &self,
+        report: &ScanReport,
+        manifest: &Verified<BackupManifest>,
+        selected_targets: Option<&[UpdateTarget]>,
+        pin_after: bool,
+    ) -> Result<ExecutionPlan> {
+        let filtered_holder: Option<Verified<BackupManifest>> =
+            if let Some(wanted) = selected_targets {
+                if wanted.is_empty() {
+                    return Err(CoreError::Policy(
+                        "nenhum item selecionado para rollback".into(),
+                    ));
+                }
+                let mut filtered = manifest.get().clone();
+                filtered
+                    .entries
+                    .retain(|entry| entry.is_restorable() && wanted.contains(&entry.target));
+                if filtered.entries.is_empty() {
+                    return Err(CoreError::Policy(
+                        "nenhum dos itens escolhidos existe ou é restaurável neste backup".into(),
+                    ));
+                }
+                Some(Verified::new(filtered, manifest.evidence().clone()))
+            } else {
+                None
+            };
+        let effective = filtered_holder.as_ref().unwrap_or(manifest);
+        let mut restore = self.backend.plan_rollback(report, effective)?;
         if restore.is_empty() {
             return Err(CoreError::Policy(
                 "nada a restaurar: os itens já estão como no backup".into(),
@@ -599,7 +636,7 @@ impl Engine {
                 a,
                 PrivilegedAction::Linux(LinuxAction::FwupdDowngrade { .. })
             )
-        }) || manifest.get().entries.iter().any(|entry| {
+        }) || effective.get().entries.iter().any(|entry| {
             matches!(
                 entry.content,
                 crate::backup::BackupContent::ExportedDriver { .. }
@@ -611,8 +648,34 @@ impl Engine {
         if downgrades_firmware {
             self.check_firmware_power(report, "restauração/downgrade de firmware (UEFI/BIOS)")?;
         }
+        if pin_after && self.backend.platform() == Platform::Linux {
+            let mut pins_by_mgr: std::collections::BTreeMap<PackageManagerKind, Vec<PackageName>> =
+                std::collections::BTreeMap::new();
+            for action in &restore {
+                if let PrivilegedAction::Linux(LinuxAction::RestorePackages { manager, packages }) =
+                    action
+                    && *manager != PackageManagerKind::Pacman
+                {
+                    let list = pins_by_mgr.entry(*manager).or_default();
+                    for spec in packages {
+                        if !list.contains(&spec.name) {
+                            list.push(spec.name.clone());
+                        }
+                    }
+                }
+            }
+            for (manager, packages) in pins_by_mgr {
+                if !packages.is_empty() {
+                    restore.push(PrivilegedAction::Linux(LinuxAction::PinPackages {
+                        manager,
+                        packages,
+                        pin: true,
+                    }));
+                }
+            }
+        }
         let mut targets: Vec<UpdateTarget> = Vec::new();
-        for entry in &manifest.get().entries {
+        for entry in &effective.get().entries {
             if !targets.contains(&entry.target) {
                 targets.push(entry.target.clone());
             }
@@ -626,6 +689,224 @@ impl Engine {
             .chain(backup)
             .map(|a| (a, None))
             .chain(restore.into_iter().map(|a| (a, None)));
+        self.build_plan(report, id, actions)
+    }
+
+    /// Linux: trava (`pin = true`) ou destrava (`pin = false`) pacotes no gerenciador do SO.
+    pub fn plan_pin_packages(
+        &self,
+        report: &ScanReport,
+        packages: &[PackageName],
+        pin: bool,
+    ) -> Result<ExecutionPlan> {
+        if self.backend.platform() != Platform::Linux {
+            return Err(CoreError::Unsupported(
+                "travamento nativo de pacotes (hold/versionlock) só se aplica ao Linux".into(),
+            ));
+        }
+        let manager = report
+            .system
+            .distro
+            .as_ref()
+            .and_then(|d| d.package_manager)
+            .ok_or_else(|| {
+                CoreError::Policy("gerenciador de pacotes da distro não identificado".into())
+            })?;
+        if manager == PackageManagerKind::Pacman {
+            return Err(CoreError::Unsupported(
+                "no Arch/pacman o travamento nativo usa IgnorePkg em /etc/pacman.conf; use a trava do DriverCalango"
+                    .into(),
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let unique: Vec<PackageName> = packages
+            .iter()
+            .filter(|p| seen.insert((*p).clone()))
+            .cloned()
+            .collect();
+        if unique.is_empty() {
+            return Err(CoreError::Policy(
+                "nenhum pacote informado para travar/destravar".into(),
+            ));
+        }
+        let id = PlanId(Uuid::now_v7());
+        let action = PrivilegedAction::Linux(LinuxAction::PinPackages {
+            manager,
+            packages: unique,
+            pin,
+        });
+        self.build_plan(report, id, std::iter::once((action, None)))
+    }
+
+    /// Linux: lista pacotes travados no gerenciador do SO.
+    pub async fn list_os_holds(&self, report: &ScanReport, ctx: &OpContext) -> Result<Vec<String>> {
+        self.backend.list_os_holds(report, ctx).await
+    }
+
+    /// Linux: lista pacotes de kernel instalados, marcando em execução, fallback e removíveis.
+    pub async fn list_old_kernels(
+        &self,
+        report: &ScanReport,
+        ctx: &OpContext,
+    ) -> Result<Vec<InstalledKernel>> {
+        self.backend.list_old_kernels(report, ctx).await
+    }
+
+    /// Linux: monta um plano seguro de remoção de kernels antigos (sempre preserva o kernel em
+    /// execução e o fallback mais recente, e realiza backup obrigatório antes de remover).
+    pub fn plan_kernel_cleanup(
+        &self,
+        report: &ScanReport,
+        installed: &[InstalledKernel],
+        packages: &[PackageName],
+    ) -> Result<ExecutionPlan> {
+        if self.backend.platform() != Platform::Linux {
+            return Err(CoreError::Unsupported(
+                "limpeza de kernels antigos só se aplica ao Linux".into(),
+            ));
+        }
+        let manager = report
+            .system
+            .distro
+            .as_ref()
+            .and_then(|d| d.package_manager)
+            .ok_or_else(|| {
+                CoreError::Policy("gerenciador de pacotes da distro não identificado".into())
+            })?;
+        if manager == PackageManagerKind::Pacman {
+            return Err(CoreError::Unsupported(
+                "limpeza automática de kernels antigos não se aplica ao Arch/pacman".into(),
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let unique: Vec<PackageName> = packages
+            .iter()
+            .filter(|p| seen.insert((*p).clone()))
+            .cloned()
+            .collect();
+        if unique.is_empty() {
+            return Err(CoreError::Policy(
+                "nenhum pacote de kernel antigo selecionado para limpeza".into(),
+            ));
+        }
+        for pkg in &unique {
+            let Some(found) = installed.iter().find(|k| k.package == pkg.as_str()) else {
+                return Err(CoreError::Policy(format!(
+                    "pacote {pkg} não foi encontrado na lista de kernels instalados"
+                )));
+            };
+            if found.running {
+                return Err(CoreError::Policy(format!(
+                    "recusado: {pkg} é o kernel atualmente em execução"
+                )));
+            }
+            if found.fallback {
+                return Err(CoreError::Policy(format!(
+                    "recusado: {pkg} é o kernel de reserva (fallback) obrigatório"
+                )));
+            }
+            if !found.removable {
+                return Err(CoreError::Policy(format!(
+                    "recusado: {pkg} não está marcado como removível com segurança"
+                )));
+            }
+        }
+        let targets: Vec<UpdateTarget> = unique
+            .iter()
+            .map(|p| UpdateTarget::Package {
+                name: p.to_string(),
+            })
+            .collect();
+        let id = PlanId(Uuid::now_v7());
+        let slot = slot_name(Timestamp::now(), id)?;
+        let backup = self.backend.plan_backup(report, &targets, &slot)?;
+        let actions = self
+            .retention_action()
+            .into_iter()
+            .chain(backup)
+            .map(|a| (a, None))
+            .chain(std::iter::once((
+                PrivilegedAction::Linux(LinuxAction::RemoveOldKernels {
+                    manager,
+                    packages: unique,
+                }),
+                None,
+            )));
+        self.build_plan(report, id, actions)
+    }
+
+    /// Linux: consulta dependências órfãs (`apt-get -s autoremove`) e revisões desabilitadas de Snaps.
+    pub async fn check_orphans(
+        &self,
+        report: &ScanReport,
+        ctx: &OpContext,
+    ) -> Result<OrphanReport> {
+        self.backend.check_orphans(report, ctx).await
+    }
+
+    /// Linux: monta um plano de limpeza segura de órfãos (com backup obrigatório antes).
+    pub fn plan_orphan_cleanup(
+        &self,
+        report: &ScanReport,
+        autoremove: bool,
+        snaps: &[SnapRemoval],
+    ) -> Result<ExecutionPlan> {
+        if self.backend.platform() != Platform::Linux {
+            return Err(CoreError::Unsupported(
+                "limpeza de órfãos/Snaps desabilitados só se aplica ao Linux".into(),
+            ));
+        }
+        if !autoremove && snaps.is_empty() {
+            return Err(CoreError::Policy(
+                "nenhuma limpeza de órfãos selecionada".into(),
+            ));
+        }
+        let mut apply_actions: Vec<PrivilegedAction> = Vec::new();
+        let mut targets: Vec<UpdateTarget> = Vec::new();
+        if autoremove {
+            let manager = report
+                .system
+                .distro
+                .as_ref()
+                .and_then(|d| d.package_manager)
+                .ok_or_else(|| {
+                    CoreError::Policy("gerenciador de pacotes da distro não identificado".into())
+                })?;
+            if !matches!(manager, PackageManagerKind::Apt | PackageManagerKind::Dnf) {
+                return Err(CoreError::Unsupported(format!(
+                    "autoremove automático não é suportado para {manager}"
+                )));
+            }
+            apply_actions.push(PrivilegedAction::Linux(LinuxAction::AutoremovePackages {
+                manager,
+            }));
+        }
+        if !snaps.is_empty() {
+            let mut deduped = Vec::new();
+            for entry in snaps {
+                if !deduped.contains(entry) {
+                    deduped.push(entry.clone());
+                    let target = UpdateTarget::App {
+                        id: format!("snap:{}", entry.snap),
+                    };
+                    if !targets.contains(&target) {
+                        targets.push(target);
+                    }
+                }
+            }
+            apply_actions.push(PrivilegedAction::Linux(LinuxAction::RemoveDisabledSnaps {
+                snaps: deduped,
+            }));
+        }
+        let id = PlanId(Uuid::now_v7());
+        let slot = slot_name(Timestamp::now(), id)?;
+        let backup = self.backend.plan_backup(report, &targets, &slot)?;
+        let actions = self
+            .retention_action()
+            .into_iter()
+            .chain(backup)
+            .map(|a| (a, None))
+            .chain(apply_actions.into_iter().map(|a| (a, None)));
         self.build_plan(report, id, actions)
     }
 
@@ -1548,5 +1829,171 @@ mod tests {
         );
         let err = engine.plan_rollback(&report, &verified).unwrap_err();
         assert!(err.to_string().contains("bateria"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn selective_rollback_filters_entries_and_pins_when_requested() {
+        use crate::backup::{
+            BackupContent, BackupEntry, BackupId, BackupManifest, RestorePointStatus,
+        };
+        use crate::plan::PackageSpec;
+        use crate::validate::{BackupSlotName, PackageVersion};
+
+        let engine = Engine::new(
+            Arc::new(laptop_backend(
+                Arc::new(DryRunRunner::new(Arc::new(laptop_runner()))),
+                FixedToolLocator::all(),
+            )),
+            EngineConfig::default(),
+        );
+        let ctx = OpContext::detached();
+        let report = engine.scan(&ScanOptions::default(), &ctx).await.unwrap();
+        let manifest = BackupManifest {
+            schema_version: SCHEMA_VERSION,
+            id: BackupId(BackupSlotName::from_str("20261127T120000Z-02").unwrap()),
+            plan_id: PlanId(Uuid::nil()),
+            created_at: Timestamp::UNIX_EPOCH,
+            system: report.system.clone(),
+            restore_point: RestorePointStatus::NotApplicable,
+            entries: vec![
+                BackupEntry {
+                    target: UpdateTarget::Package {
+                        name: "linux-firmware".into(),
+                    },
+                    content: BackupContent::PackageVersions {
+                        manager: PackageManagerKind::Apt,
+                        packages: vec![PackageSpec {
+                            name: PackageName::from_str("linux-firmware").unwrap(),
+                            version: Some(PackageVersion::from_str("20240101-1").unwrap()),
+                        }],
+                    },
+                    files: Vec::new(),
+                },
+                BackupEntry {
+                    target: UpdateTarget::Package {
+                        name: "mesa-vulkan-drivers".into(),
+                    },
+                    content: BackupContent::PackageVersions {
+                        manager: PackageManagerKind::Apt,
+                        packages: vec![PackageSpec {
+                            name: PackageName::from_str("mesa-vulkan-drivers").unwrap(),
+                            version: Some(PackageVersion::from_str("23.0.0-1").unwrap()),
+                        }],
+                    },
+                    files: Vec::new(),
+                },
+            ],
+        };
+        let verified = Verified::new(
+            manifest,
+            crate::integrity::Evidence::BackupHashes { files: 0 },
+        );
+        let chosen = vec![UpdateTarget::Package {
+            name: "linux-firmware".into(),
+        }];
+        let plan = engine
+            .plan_rollback_selected(&report, &verified, Some(&chosen), true)
+            .unwrap();
+        let restored: Vec<&str> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match &a.action {
+                PrivilegedAction::Linux(LinuxAction::RestorePackages { packages, .. }) => {
+                    Some(packages.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())
+                }
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(restored, ["linux-firmware"]);
+        let pinned: Vec<&str> = plan
+            .actions
+            .iter()
+            .filter_map(|a| match &a.action {
+                PrivilegedAction::Linux(LinuxAction::PinPackages {
+                    packages,
+                    pin: true,
+                    ..
+                }) => Some(packages.iter().map(PackageName::as_str).collect::<Vec<_>>()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        assert_eq!(pinned, ["linux-firmware"]);
+    }
+
+    #[tokio::test]
+    async fn kernel_cleanup_refuses_running_and_fallback_and_backs_up_removable() {
+        let engine = Engine::new(
+            Arc::new(laptop_backend(
+                Arc::new(DryRunRunner::new(Arc::new(laptop_runner()))),
+                FixedToolLocator::all(),
+            )),
+            EngineConfig::default(),
+        );
+        let ctx = OpContext::detached();
+        let report = engine.scan(&ScanOptions::default(), &ctx).await.unwrap();
+        let installed = vec![
+            InstalledKernel {
+                package: "linux-image-6.8.0-48-generic".into(),
+                version: "6.8.0-48-generic".into(),
+                size_bytes: 15_000_000,
+                running: true,
+                fallback: false,
+                removable: false,
+            },
+            InstalledKernel {
+                package: "linux-image-6.8.0-47-generic".into(),
+                version: "6.8.0-47-generic".into(),
+                size_bytes: 15_000_000,
+                running: false,
+                fallback: true,
+                removable: false,
+            },
+            InstalledKernel {
+                package: "linux-image-6.8.0-44-generic".into(),
+                version: "6.8.0-44-generic".into(),
+                size_bytes: 14_000_000,
+                running: false,
+                fallback: false,
+                removable: true,
+            },
+        ];
+        // Recusa kernel atual.
+        assert!(
+            engine
+                .plan_kernel_cleanup(
+                    &report,
+                    &installed,
+                    &[PackageName::from_str("linux-image-6.8.0-48-generic").unwrap()],
+                )
+                .is_err()
+        );
+        // Recusa fallback.
+        assert!(
+            engine
+                .plan_kernel_cleanup(
+                    &report,
+                    &installed,
+                    &[PackageName::from_str("linux-image-6.8.0-47-generic").unwrap()],
+                )
+                .is_err()
+        );
+        // Aceita removível com backup obrigatório antes.
+        let plan = engine
+            .plan_kernel_cleanup(
+                &report,
+                &installed,
+                &[PackageName::from_str("linux-image-6.8.0-44-generic").unwrap()],
+            )
+            .unwrap();
+        assert!(plan.actions.iter().any(|a| matches!(
+            a.action,
+            PrivilegedAction::Common(CommonAction::CommitBackup { .. })
+        )));
+        assert!(plan.actions.iter().any(|a| matches!(
+            a.action,
+            PrivilegedAction::Linux(LinuxAction::RemoveOldKernels { .. })
+        )));
     }
 }

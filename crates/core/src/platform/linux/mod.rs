@@ -11,6 +11,7 @@ mod dkms;
 mod flatpak;
 pub mod fs;
 mod fwupd;
+pub(crate) mod kernels;
 mod lspci;
 mod modules;
 mod packages;
@@ -35,8 +36,9 @@ use crate::error::{CoreError, Result};
 use crate::exec::{CommandRunner, CommandSpec, ExecError, ExitMeaning, Tool, ToolLocator};
 use crate::integrity::Verified;
 use crate::model::{
-    Capabilities, DriverOrigin, FlatpakInstallation, InstalledApp, Inventory, KernelModule,
-    PackageManagerKind, Platform, ScanReport, ScanWarning, UpdateTarget,
+    Capabilities, DriverOrigin, FlatpakInstallation, InstalledApp, InstalledKernel, Inventory,
+    KernelModule, OrphanReport, PackageManagerKind, Platform, ScanReport, ScanWarning,
+    UpdateTarget,
 };
 use crate::paths::SystemPaths;
 use crate::plan::{
@@ -53,7 +55,7 @@ use crate::validate::{
     PACMAN_CACHE_DIR, PackageName, PacmanCacheFile, SnapName, SnapRevision,
 };
 
-const TOOLS: [Tool; 22] = [
+const TOOLS: [Tool; 25] = [
     Tool::Lspci,
     Tool::Lsusb,
     Tool::Modinfo,
@@ -76,6 +78,9 @@ const TOOLS: [Tool; 22] = [
     Tool::Brew,
     Tool::NotifySend,
     Tool::Systemctl,
+    Tool::Df,
+    Tool::Mokutil,
+    Tool::AptMark,
 ];
 
 pub(super) const LSUSB_KEY: &str = "linux.lsusb";
@@ -129,6 +134,30 @@ impl LinuxBackend {
 
     fn capabilities(&self) -> Capabilities {
         tool_statuses(&*self.locator, &TOOLS)
+    }
+
+    async fn enrich_system_capabilities(&self, capabilities: &mut Capabilities, ctx: &OpContext) {
+        if capabilities.has(Tool::Df) {
+            if let Ok(out) = self.runner.run(&kernels::df_spec("/"), ctx).await
+                && out.succeeded()
+            {
+                capabilities.free_disk_bytes =
+                    kernels::parse_df_available_bytes(&out.stdout_text());
+            }
+            if let Ok(out) = self.runner.run(&kernels::df_spec("/boot"), ctx).await
+                && out.succeeded()
+            {
+                capabilities.boot_free_bytes =
+                    kernels::parse_df_available_bytes(&out.stdout_text());
+            }
+        }
+        if capabilities.secure_boot == Some(true)
+            && capabilities.has(Tool::Mokutil)
+            && let Ok(out) = self.runner.run(&kernels::mokutil_spec(), ctx).await
+        {
+            capabilities.mok_enrolled =
+                kernels::parse_mok_enrolled(&out.stdout_text(), out.meaning);
+        }
     }
 
     /// Arch: arquivo exato de cada versão no cache local (`<nome>-<versão>-<arch>.pkg.tar.*`).
@@ -423,13 +452,15 @@ impl PlatformBackend for LinuxBackend {
         Platform::Linux
     }
 
-    async fn probe(&self, _ctx: &OpContext) -> Result<ProbeOutcome> {
+    async fn probe(&self, ctx: &OpContext) -> Result<ProbeOutcome> {
         let mut capabilities = self.capabilities();
         let (system, warnings) = system::read_system(&*self.fs, &capabilities);
         capabilities.secure_boot = system::detect_secure_boot(&*self.fs);
         capabilities.power = system::detect_power(&*self.fs);
         capabilities.reboot_required =
             system::detect_reboot_required(&*self.fs, system.kernel.as_deref());
+        self.enrich_system_capabilities(&mut capabilities, ctx)
+            .await;
         Ok(ProbeOutcome {
             system,
             capabilities,
@@ -444,6 +475,8 @@ impl PlatformBackend for LinuxBackend {
         capabilities.power = system::detect_power(&*self.fs);
         capabilities.reboot_required =
             system::detect_reboot_required(&*self.fs, system.kernel.as_deref());
+        self.enrich_system_capabilities(&mut capabilities, ctx)
+            .await;
         let mut inventory = Inventory::default();
 
         ctx.emit(ProgressEvent::ScanPhase { name: "PCI".into() });
@@ -1007,6 +1040,44 @@ impl PlatformBackend for LinuxBackend {
         ctx: &OpContext,
     ) -> Result<Option<Simulation>> {
         packages::simulate(&*self.runner, action, ctx).await
+    }
+
+    async fn list_old_kernels(
+        &self,
+        report: &ScanReport,
+        ctx: &OpContext,
+    ) -> Result<Vec<InstalledKernel>> {
+        let manager = report
+            .system
+            .distro
+            .as_ref()
+            .and_then(|d| d.package_manager);
+        kernels::list_installed_kernels(
+            &*self.runner,
+            &report.capabilities,
+            manager,
+            report.system.kernel.as_deref(),
+            ctx,
+        )
+        .await
+    }
+
+    async fn check_orphans(&self, report: &ScanReport, ctx: &OpContext) -> Result<OrphanReport> {
+        let manager = report
+            .system
+            .distro
+            .as_ref()
+            .and_then(|d| d.package_manager);
+        kernels::check_orphans(&*self.runner, &report.capabilities, manager, ctx).await
+    }
+
+    async fn list_os_holds(&self, report: &ScanReport, ctx: &OpContext) -> Result<Vec<String>> {
+        let manager = report
+            .system
+            .distro
+            .as_ref()
+            .and_then(|d| d.package_manager);
+        kernels::list_os_holds(&*self.runner, &report.capabilities, manager, ctx).await
     }
 }
 
