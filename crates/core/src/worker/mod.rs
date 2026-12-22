@@ -42,8 +42,9 @@ use protocol::{EVENTS_FILE, MAX_PLAN_BYTES, REPORT_FILE, exit};
 /// De onde vem o plano.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkerInput {
-    /// Linux: stdin; eventos e relatório no stdout.
-    Stdin,
+    /// Linux: stdin; eventos e relatório no stdout. `cancel_file` opcional permite cancelamento
+    /// cooperativo fora de TTY (ex.: botão Cancelar na GUI sob `pkexec`).
+    Stdin { cancel_file: Option<PathBuf> },
     /// Windows: arquivo do plano (pasta do usuário), id da execução (que nomeia `runs\<id>\`)
     /// e SHA-256 esperado do JSON (impede troca do arquivo enquanto o UAC aguarda aprovação).
     PlanFile {
@@ -58,7 +59,10 @@ impl WorkerInput {
     pub fn parse(args: &[OsString]) -> std::result::Result<Self, String> {
         let args: Vec<&str> = args.iter().map(|a| a.to_str().unwrap_or("")).collect();
         match args.as_slice() {
-            ["--stdin"] => Ok(Self::Stdin),
+            ["--stdin"] => Ok(Self::Stdin { cancel_file: None }),
+            ["--stdin", "--cancel-file", cancel] if !cancel.is_empty() => Ok(Self::Stdin {
+                cancel_file: Some(PathBuf::from(cancel)),
+            }),
             ["--plan-file", path, "--run-id", id, "--plan-sha256", digest] => Ok(Self::PlanFile {
                 path: PathBuf::from(path),
                 run_id: Uuid::parse_str(id).map_err(|_| "--run-id inválido".to_owned())?,
@@ -67,7 +71,7 @@ impl WorkerInput {
                     .map_err(|_| "--plan-sha256 inválido".to_owned())?,
             }),
             _ => Err(
-                "uso: __worker --stdin | __worker --plan-file <arquivo> --run-id <uuid> --plan-sha256 <hex>"
+                "uso: __worker --stdin [--cancel-file <arquivo>] | __worker --plan-file <arquivo> --run-id <uuid> --plan-sha256 <hex>"
                     .into(),
             ),
         }
@@ -76,7 +80,15 @@ impl WorkerInput {
     /// Argumentos para iniciar o worker com esta entrada.
     pub fn to_args(&self) -> Vec<String> {
         match self {
-            Self::Stdin => vec![WORKER_ARG.into(), "--stdin".into()],
+            Self::Stdin { cancel_file: None } => vec![WORKER_ARG.into(), "--stdin".into()],
+            Self::Stdin {
+                cancel_file: Some(path),
+            } => vec![
+                WORKER_ARG.into(),
+                "--stdin".into(),
+                "--cancel-file".into(),
+                path.to_string_lossy().into_owned(),
+            ],
             Self::PlanFile {
                 path,
                 run_id,
@@ -93,11 +105,11 @@ impl WorkerInput {
         }
     }
 
-    /// Arquivo cuja existência pede cancelamento (Windows: o usuário não escreve na pasta
-    /// protegida, então o sinal fica ao lado do plano).
+    /// Arquivo cuja existência pede cancelamento (o usuário não escreve na pasta protegida,
+    /// então o sinal fica em um arquivo na pasta do usuário inspecionado só via `symlink_metadata`).
     pub fn cancel_marker(&self) -> Option<PathBuf> {
         match self {
-            Self::Stdin => None,
+            Self::Stdin { cancel_file } => cancel_file.clone(),
             Self::PlanFile { path, .. } => Some(path.with_extension("cancel")),
         }
     }
@@ -120,7 +132,7 @@ struct ChannelState {
 impl Channel {
     fn new(input: &WorkerInput, paths: &SystemPaths) -> Self {
         let run_dir = match input {
-            WorkerInput::Stdin => None,
+            WorkerInput::Stdin { .. } => None,
             WorkerInput::PlanFile { run_id, .. } => Some(PathBuf::from(
                 paths.join(&paths.runs, &[&run_id.to_string()]),
             )),
@@ -251,18 +263,23 @@ struct RunLock {
     _file: std::fs::File,
 }
 
+enum RunLockError {
+    Busy(CoreError),
+    Other(CoreError),
+}
+
 impl RunLock {
-    fn acquire(root: &str) -> Result<Self> {
+    fn acquire(root: &str) -> std::result::Result<Self, RunLockError> {
         let root_path = PathBuf::from(root);
-        fsutil::ensure_no_links(&root_path)?;
-        fsutil::create_dir_checked(&root_path, false)?;
+        fsutil::ensure_no_links(&root_path).map_err(RunLockError::Other)?;
+        fsutil::create_dir_checked(&root_path, false).map_err(RunLockError::Other)?;
         let path = root_path.join("worker.lock");
         if let Ok(meta) = std::fs::symlink_metadata(&path)
             && fsutil::is_link(&meta)
         {
-            return Err(CoreError::Policy(
+            return Err(RunLockError::Other(CoreError::Policy(
                 "worker.lock é um link simbólico; recusado".into(),
-            ));
+            )));
         }
         let mut opts = std::fs::OpenOptions::new();
         opts.read(true).write(true).create(true);
@@ -277,12 +294,18 @@ impl RunLock {
             const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
             opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
-        let mut file = opts.open(&path).map_err(fsutil::io_error(&path))?;
-        let meta = file.metadata().map_err(fsutil::io_error(&path))?;
+        let mut file = opts
+            .open(&path)
+            .map_err(fsutil::io_error(&path))
+            .map_err(RunLockError::Other)?;
+        let meta = file
+            .metadata()
+            .map_err(fsutil::io_error(&path))
+            .map_err(RunLockError::Other)?;
         if fsutil::is_link(&meta) {
-            return Err(CoreError::Policy(
+            return Err(RunLockError::Other(CoreError::Policy(
                 "worker.lock é um link simbólico ou junção; recusado".into(),
-            ));
+            )));
         }
         match file.try_lock() {
             Ok(()) => {
@@ -290,17 +313,19 @@ impl RunLock {
                 let _ = writeln!(file, "{}", std::process::id());
                 Ok(Self { _file: file })
             }
-            Err(std::fs::TryLockError::WouldBlock) => Err(CoreError::Policy(
+            Err(std::fs::TryLockError::WouldBlock) => Err(RunLockError::Busy(CoreError::Policy(
                 "outro plano do DriverCalango está em execução".into(),
-            )),
-            Err(std::fs::TryLockError::Error(err)) => Err(fsutil::io_error(&path)(err)),
+            ))),
+            Err(std::fs::TryLockError::Error(err)) => {
+                Err(RunLockError::Other(fsutil::io_error(&path)(err)))
+            }
         }
     }
 }
 
 fn read_plan(input: &WorkerInput) -> Result<Vec<u8>> {
     match input {
-        WorkerInput::Stdin => {
+        WorkerInput::Stdin { .. } => {
             let mut data = Vec::new();
             std::io::stdin()
                 .lock()
@@ -418,7 +443,7 @@ async fn run(input: WorkerInput) -> ExitCode {
     let ctx = OpContext::new(token, Arc::clone(&channel) as Arc<dyn ProgressSink>);
     let fallback_id = match &input {
         WorkerInput::PlanFile { run_id, .. } => PlanId(*run_id),
-        WorkerInput::Stdin => PlanId(Uuid::nil()),
+        WorkerInput::Stdin { .. } => PlanId(Uuid::nil()),
     };
 
     let bytes = match read_plan(&input) {
@@ -476,13 +501,17 @@ async fn run(input: WorkerInput) -> ExitCode {
     };
     let _lock = match RunLock::acquire(&paths.root) {
         Ok(lock) => lock,
-        Err(err) => {
+        Err(lock_err) => {
+            let (code, err) = match lock_err {
+                RunLockError::Busy(e) => (exit::BUSY, e),
+                RunLockError::Other(e) => (exit::SECURE_STORE, e),
+            };
             eprintln!("não foi possível obter exclusividade de execução: {err}");
             if channel.run_dir.is_none() {
                 let _ = channel.finish(&rejected(fallback_id, err.to_string()));
                 return ExitCode::SUCCESS;
             }
-            return ExitCode::from(exit::SECURE_STORE);
+            return ExitCode::from(code);
         }
     };
     if let Err(err) = executor.bootstrap(&ctx).await {
@@ -579,8 +608,16 @@ mod tests {
         assert_eq!(WorkerInput::parse(&args).unwrap(), input);
         assert_eq!(
             WorkerInput::parse(&[OsString::from("--stdin")]).unwrap(),
-            WorkerInput::Stdin
+            WorkerInput::Stdin { cancel_file: None }
         );
+        let with_cancel = WorkerInput::Stdin {
+            cancel_file: Some(PathBuf::from("/tmp/calango-cancel")),
+        };
+        let cancel_args: Vec<OsString> = with_cancel.to_args()[1..]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert_eq!(WorkerInput::parse(&cancel_args).unwrap(), with_cancel);
         assert!(WorkerInput::parse(&[OsString::from("--plan-file")]).is_err());
     }
 

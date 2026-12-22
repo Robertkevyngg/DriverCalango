@@ -94,6 +94,31 @@ fn prune_stale_run_dirs(runs_dir: &std::path::Path) {
             let _ = fsutil::remove_tree(&path);
         }
     }
+    // Limpa arquivos temporários órfãos em `runs/tmp` com mais de 24 h.
+    let tmp_dir = runs_dir.join("tmp");
+    if let Ok(meta) = std::fs::symlink_metadata(&tmp_dir)
+        && !fsutil::is_link(&meta)
+        && meta.is_dir()
+        && let Ok(tmp_entries) = std::fs::read_dir(&tmp_dir)
+    {
+        const TMP_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+        for entry in tmp_entries.flatten() {
+            let path = entry.path();
+            if let Ok(m) = std::fs::symlink_metadata(&path)
+                && !fsutil::is_link(&m)
+                && m.modified()
+                    .ok()
+                    .and_then(|t| now.duration_since(t).ok())
+                    .is_some_and(|age| age > TMP_MAX_AGE)
+            {
+                if m.is_dir() {
+                    let _ = fsutil::remove_tree(&path);
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
 }
 
 /// Últimas linhas da saída de um comando, para o progresso.
@@ -331,9 +356,12 @@ impl Executor<'_> {
     ) -> Result<StepEffect> {
         match &step.kind {
             StepKind::Run(spec) => {
-                let output = self.runner.run(spec, ctx).await?;
-                // Comandos mutantes já fazem streaming linha a linha em `ProcessRunner`.
-                if spec.effect != Effect::Mutating {
+                let step_ctx = ctx.with_action_id(action_id);
+                let output = self.runner.run(spec, &step_ctx).await?;
+                // Comandos mutantes já fazem streaming linha a linha em `ProcessRunner`, mas em
+                // caso de falha sempre emitimos as linhas finais (útil quando a saída passou do
+                // teto de streaming ao vivo).
+                if spec.effect != Effect::Mutating || output.meaning == ExitMeaning::Failure {
                     emit_output(ctx, action_id, &output);
                 }
                 let effect = match output.meaning {

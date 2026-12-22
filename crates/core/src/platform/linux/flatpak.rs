@@ -20,7 +20,7 @@ use crate::model::{
 use crate::plan::{LinuxAction, PrivilegedAction, UserAction};
 use crate::platform::{Availability, PlannedInstall, SourceOutcome, TrustModel, UpdateSource};
 use crate::progress::OpContext;
-use crate::validate::{FlatpakCommit, FlatpakRef};
+use crate::validate::{FlatpakCommit, FlatpakRef, FlatpakRemote};
 
 pub(super) const LIST_KEY: &str = "flatpak.list";
 pub(super) const UPDATES_KEY: &str = "flatpak.remote-ls-updates";
@@ -38,7 +38,11 @@ pub(super) fn list_spec(installation: FlatpakInstallation) -> CommandSpec {
         Tool::Flatpak,
         "Listar Flatpaks instalados (flatpak list)",
     )
-    .args(["list", flag(installation), "--columns=ref,version,active:f"])
+    .args([
+        "list",
+        flag(installation),
+        "--columns=ref,version,active:f,origin",
+    ])
     .env("FLATPAK_FANCY_OUTPUT", "0")
     .c_locale()
 }
@@ -65,9 +69,10 @@ pub(super) struct FlatpakRow {
     pub flatpak_ref: String,
     pub version: Option<String>,
     pub commit: Option<String>,
+    pub remote: Option<String>,
 }
 
-/// Linhas `ref\tversão\tcommit`; ignora um eventual cabeçalho e refs inválidas.
+/// Linhas `ref\tversão\tcommit[\torigem]`; ignora um eventual cabeçalho e refs inválidas.
 pub(super) fn parse_rows(text: &str) -> Vec<FlatpakRow> {
     text.lines()
         .filter_map(|line| {
@@ -79,10 +84,15 @@ pub(super) fn parse_rows(text: &str) -> Vec<FlatpakRow> {
                 .next()
                 .filter(|c| FlatpakCommit::from_str(c).is_ok())
                 .map(str::to_owned);
+            let remote = fields
+                .next()
+                .filter(|r| FlatpakRemote::from_str(r).is_ok())
+                .map(str::to_owned);
             Some(FlatpakRow {
                 flatpak_ref,
                 version,
                 commit,
+                remote,
             })
         })
         .collect()
@@ -263,13 +273,23 @@ pub(super) fn update_spec(
 pub(super) fn install_spec(
     installation: FlatpakInstallation,
     flatpak_ref: &FlatpakRef,
+    remote: Option<&FlatpakRemote>,
     purpose: String,
 ) -> CommandSpec {
-    CommandSpec::privileged("flatpak.install", Tool::Flatpak, purpose)
-        .args(["install", flag(installation), "--noninteractive", "-y"])
-        .arg(flatpak_ref.as_str())
+    let mut spec = CommandSpec::privileged("flatpak.install", Tool::Flatpak, purpose)
+        .args([
+            "install",
+            flag(installation),
+            "--noninteractive",
+            "-y",
+            "--or-update",
+        ])
         .env("FLATPAK_FANCY_OUTPUT", "0")
-        .c_locale()
+        .c_locale();
+    if let Some(remote) = remote {
+        spec = spec.arg(remote.as_str());
+    }
+    spec.arg(flatpak_ref.as_str())
 }
 
 #[cfg(test)]

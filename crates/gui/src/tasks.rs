@@ -418,13 +418,16 @@ pub async fn find_updates_restore_kit(
 /// Linux: monta um plano para reinstalar pacotes da distro, Snaps e Flatpaks ausentes de um
 /// Kit de Formatação verificado por SHA-256 (com backup prévio obrigatório).
 pub async fn plan_restore_kit_linux(services: Services, kit: VerifiedKit, ctx: OpContext) -> Msg {
+    let lang = services.settings.language.resolve();
     let result = async {
         let engine = services.engine()?;
         let report = engine.scan(&ScanOptions::default(), &ctx).await?;
         let backup_id = kit.manifest.id.clone();
-        let plan = engine.plan_restore_kit_linux(&report, &kit)?;
+        let Some(plan) = engine.plan_restore_kit_linux(&report, &kit)? else {
+            return anyhow::Ok(None);
+        };
         let preview = engine.preview(&plan, &ctx).await?;
-        anyhow::Ok(Planned {
+        anyhow::Ok(Some(Planned {
             kind: PlanKind::RestoreKitLinux(backup_id),
             plan: UpdatePlan {
                 elevated: Some(plan),
@@ -435,10 +438,19 @@ pub async fn plan_restore_kit_linux(services: Services, kit: VerifiedKit, ctx: O
                 user: None,
             },
             report,
-        })
+        }))
     }
     .await;
-    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
+    match result {
+        Ok(Some(planned)) => Msg::Planned(Ok(Box::new(planned))),
+        Ok(None) => Msg::Info(Ok(crate::i18n::tr(
+            lang,
+            "Todos os pacotes, Snaps e Flatpaks registrados no kit já estão instalados neste sistema.",
+            "All packages, Snaps, and Flatpaks recorded in the kit are already installed on this system.",
+        )
+        .into())),
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
 }
 
 pub async fn plan_dkms_repair(services: Services, report: ScanReport, ctx: OpContext) -> Msg {

@@ -108,6 +108,21 @@ pub(super) fn bootstrap(paths: &SystemPaths) -> Result<Vec<Step>> {
             "/Q",
         ]),
     ));
+    let worker_tmp = paths.join(&paths.runs, &["tmp"]);
+    steps.push(create_dir_step(&worker_tmp, true)?);
+    steps.push(Step::run(
+        icacls("Pasta temporária do worker: só Administradores e SYSTEM acessam").args([
+            worker_tmp.as_str(),
+            "/inheritance:r",
+            "/grant:r",
+            &format!("{ADMINISTRATORS}:(OI)(CI)F"),
+            &format!("{SYSTEM}:(OI)(CI)F"),
+            "/T",
+            "/L",
+            "/C",
+            "/Q",
+        ]),
+    ));
     Ok(steps)
 }
 

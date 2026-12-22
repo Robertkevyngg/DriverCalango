@@ -599,6 +599,14 @@ impl Engine {
                 a,
                 PrivilegedAction::Linux(LinuxAction::FwupdDowngrade { .. })
             )
+        }) || manifest.get().entries.iter().any(|entry| {
+            matches!(
+                entry.content,
+                crate::backup::BackupContent::ExportedDriver { .. }
+            ) && matches!(&entry.target, UpdateTarget::Device(id) if report
+                    .inventory
+                    .device(id)
+                    .is_some_and(|d| d.class == crate::model::DeviceClass::Firmware))
         });
         if downgrades_firmware {
             self.check_firmware_power(report, "restauração/downgrade de firmware (UEFI/BIOS)")?;
@@ -624,16 +632,17 @@ impl Engine {
     /// Linux: monta um plano elevado para reinstalar pacotes da distro, Snaps e Flatpaks de
     /// sistema registrados num Kit de Formatação **verificado** (`manifest.json`) que ainda
     /// não estejam instalados nesta máquina (com backup obrigatório do estado atual antes).
+    /// Retorna `Ok(None)` quando todos os itens compatíveis do kit já estão instalados.
     pub fn plan_restore_kit_linux(
         &self,
         report: &ScanReport,
         kit: &crate::backup::VerifiedKit,
-    ) -> Result<ExecutionPlan> {
+    ) -> Result<Option<ExecutionPlan>> {
         use std::collections::BTreeSet;
 
         use crate::backup::BackupContent;
         use crate::plan::PackageSpec;
-        use crate::validate::{FlatpakRef, PackageName, SnapName};
+        use crate::validate::{FlatpakRef, FlatpakRemote, PackageName, SnapName};
 
         if self.backend.platform() != Platform::Linux {
             return Err(CoreError::Unsupported(
@@ -671,7 +680,7 @@ impl Engine {
         let mut seen_pkgs: BTreeSet<PackageName> = BTreeSet::new();
         let mut missing_snaps: Vec<SnapName> = Vec::new();
         let mut seen_snaps: BTreeSet<SnapName> = BTreeSet::new();
-        let mut missing_flatpaks: Vec<FlatpakRef> = Vec::new();
+        let mut missing_flatpaks: Vec<(FlatpakRef, Option<FlatpakRemote>)> = Vec::new();
         let mut seen_flatpaks: BTreeSet<FlatpakRef> = BTreeSet::new();
         let mut targets: Vec<UpdateTarget> = Vec::new();
 
@@ -707,13 +716,16 @@ impl Engine {
                         id: format!("snap:{snap}"),
                     });
                 }
-                BackupContent::FlatpakCommit { flatpak_ref, .. }
-                    if report.capabilities.has(Tool::Flatpak)
-                        && !installed_apps
-                            .contains(format!("flatpak:system:{flatpak_ref}").as_str())
-                        && seen_flatpaks.insert(flatpak_ref.clone()) =>
+                BackupContent::FlatpakCommit {
+                    flatpak_ref,
+                    remote,
+                    ..
+                } if report.capabilities.has(Tool::Flatpak)
+                    && !installed_apps
+                        .contains(format!("flatpak:system:{flatpak_ref}").as_str())
+                    && seen_flatpaks.insert(flatpak_ref.clone()) =>
                 {
-                    missing_flatpaks.push(flatpak_ref.clone());
+                    missing_flatpaks.push((flatpak_ref.clone(), remote.clone()));
                     targets.push(UpdateTarget::App {
                         id: format!("flatpak:system:{flatpak_ref}"),
                     });
@@ -731,21 +743,20 @@ impl Engine {
                 packages: missing_pkgs,
             }));
         }
-        if !missing_snaps.is_empty() {
+        // Um SnapInstall por snap isola eventuais falhas (ex.: snap que exige --classic).
+        for snap in missing_snaps {
             install_actions.push(PrivilegedAction::Linux(LinuxAction::SnapInstall {
-                snaps: missing_snaps,
+                snaps: vec![snap],
             }));
         }
-        for flatpak_ref in missing_flatpaks {
+        for (flatpak_ref, remote) in missing_flatpaks {
             install_actions.push(PrivilegedAction::Linux(LinuxAction::FlatpakInstall {
                 flatpak_ref,
+                remote,
             }));
         }
         if install_actions.is_empty() {
-            return Err(CoreError::Policy(
-                "todos os pacotes, snaps e Flatpaks compatíveis deste kit já estão instalados nesta máquina"
-                    .into(),
-            ));
+            return Ok(None);
         }
 
         let id = PlanId(Uuid::now_v7());
@@ -757,7 +768,7 @@ impl Engine {
             .chain(backup)
             .map(|a| (a, None))
             .chain(install_actions.into_iter().map(|a| (a, None)));
-        self.build_plan(report, id, actions)
+        self.build_plan(report, id, actions).map(Some)
     }
 
     /// Linux: módulos DKMS que não estão compilados/instalados para o kernel atual.
@@ -859,10 +870,17 @@ impl Engine {
     pub async fn preview(&self, plan: &ExecutionPlan, ctx: &OpContext) -> Result<PlanPreview> {
         let mut actions = Vec::with_capacity(plan.actions.len());
         for planned in &plan.actions {
+            if ctx.cancel.is_cancelled() {
+                return Err(CoreError::Cancelled);
+            }
             let steps = self.backend.compile(&planned.action)?;
             let (simulation, simulation_error) =
                 match self.backend.simulate(&planned.action, ctx).await {
                     Ok(simulation) => (simulation, None),
+                    Err(CoreError::Cancelled)
+                    | Err(CoreError::Exec(crate::exec::ExecError::Cancelled)) => {
+                        return Err(CoreError::Cancelled);
+                    }
                     Err(err) => (None, Some(err.to_string())),
                 };
             actions.push(ActionPreview {
@@ -1443,6 +1461,9 @@ mod tests {
                             flatpak_ref: FlatpakRef::from_str("app/org.videolan.VLC/x86_64/stable")
                                 .unwrap(),
                             commit: FlatpakCommit::from_str(&"a".repeat(64)).unwrap(),
+                            remote: Some(
+                                crate::validate::FlatpakRemote::from_str("flathub").unwrap(),
+                            ),
                         },
                         files: Vec::new(),
                     },
@@ -1453,7 +1474,10 @@ mod tests {
             total_bytes: 0,
             exported_drivers: 0,
         };
-        let plan = engine.plan_restore_kit_linux(&report, &kit).unwrap();
+        let plan = engine
+            .plan_restore_kit_linux(&report, &kit)
+            .unwrap()
+            .expect("deve planejar restauração dos itens ausentes");
         assert!(plan.actions.iter().any(|a| matches!(
             a.action,
             PrivilegedAction::Common(CommonAction::CommitBackup { .. })
@@ -1468,7 +1492,10 @@ mod tests {
         )));
         assert!(plan.actions.iter().any(|a| matches!(
             a.action,
-            PrivilegedAction::Linux(LinuxAction::FlatpakInstall { .. })
+            PrivilegedAction::Linux(LinuxAction::FlatpakInstall {
+                remote: Some(_),
+                ..
+            })
         )));
     }
 

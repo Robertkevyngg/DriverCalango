@@ -173,6 +173,8 @@ pub enum BackupContent {
     FlatpakCommit {
         flatpak_ref: FlatpakRef,
         commit: FlatpakCommit,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<crate::validate::FlatpakRemote>,
     },
     /// Versão instalada de um pacote Chocolatey (Windows).
     ChocoPackage {
@@ -190,13 +192,28 @@ pub struct BackupFile {
     pub size: u64,
 }
 
-/// Caminho relativo "normal": sem raiz, sem prefixo de unidade, sem `.`/`..`, sem `:`/`\`.
+/// Caminho relativo "normal": sem raiz, sem prefixo de unidade, sem `.`/`..`, sem `:`.
+/// Aceita separadores `/` e `\` (necessário para manifestos criados no Windows e `CatalogFile=sub\a.cat`).
 pub(crate) fn is_safe_relative(path: &Path) -> bool {
     let raw = path.to_string_lossy();
-    !path.as_os_str().is_empty()
-        && !raw.contains('\0')
-        && !raw.contains(':')
-        && !raw.contains('\\')
+    if path.as_os_str().is_empty()
+        || raw.contains('\0')
+        || raw.contains(':')
+        || raw.starts_with('/')
+        || raw.starts_with('\\')
+        || raw.ends_with('/')
+        || raw.ends_with('\\')
+    {
+        return false;
+    }
+    let mut has_segment = false;
+    for seg in raw.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return false;
+        }
+        has_segment = true;
+    }
+    has_segment
         && path
             .components()
             .all(|component| matches!(component, Component::Normal(_)))
@@ -309,4 +326,41 @@ pub trait BackupStore: Send + Sync + fmt::Debug {
 
     /// Remove backups antigos; nunca o mais recente de cada alvo.
     fn prune(&self, policy: &RetentionPolicy) -> Result<Vec<BackupId>>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_relative;
+    use std::path::Path;
+
+    #[test]
+    fn safe_relative_accepts_posix_and_windows_segments_and_rejects_traversal() {
+        assert!(is_safe_relative(Path::new("drivers/oem42.inf/net.inf")));
+        assert!(is_safe_relative(Path::new(r"drivers\oem42.inf\net.inf")));
+        assert!(is_safe_relative(Path::new("sub/a.cat")));
+        assert!(is_safe_relative(Path::new(r"sub\a.cat")));
+
+        for bad in [
+            "",
+            "/",
+            r"\",
+            "/etc/passwd",
+            r"\Windows\System32",
+            r"C:\drivers\net.inf",
+            "drivers/../secret",
+            r"drivers\..\secret",
+            ".",
+            "./net.inf",
+            "drivers//net.inf",
+            r"drivers\\net.inf",
+            "drivers/net.inf/",
+            r"drivers\net.inf\",
+            "bad:stream.inf",
+        ] {
+            assert!(
+                !is_safe_relative(Path::new(bad)),
+                "esperava rejeitar caminho inseguro: {bad:?}"
+            );
+        }
+    }
 }

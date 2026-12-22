@@ -30,6 +30,40 @@ impl OpContext {
     pub fn emit(&self, event: ProgressEvent) {
         self.progress.emit(event);
     }
+
+    /// Retorna um contexto que anexa `action_id` a eventos [`ProgressEvent::Output`]
+    /// sem `action_id` (preservando o contexto da ação durante streaming ao vivo).
+    pub fn with_action_id(&self, action_id: Option<u32>) -> Self {
+        match action_id {
+            Some(id) => Self {
+                cancel: self.cancel.clone(),
+                progress: Arc::new(ScopedActionProgress {
+                    inner: Arc::clone(&self.progress),
+                    action_id: id,
+                }),
+            },
+            None => self.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ScopedActionProgress {
+    inner: Arc<dyn ProgressSink>,
+    action_id: u32,
+}
+
+impl ProgressSink for ScopedActionProgress {
+    fn emit(&self, mut event: ProgressEvent) {
+        if let ProgressEvent::Output {
+            action_id: slot @ None,
+            ..
+        } = &mut event
+        {
+            *slot = Some(self.action_id);
+        }
+        self.inner.emit(event);
+    }
 }
 
 /// Destino dos eventos. **Não pode bloquear**: a GUI usa um canal sem limite + `request_repaint`;

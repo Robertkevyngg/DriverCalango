@@ -237,8 +237,10 @@ fn extract_subsystem_vendor(hardware_ids: &[String]) -> Option<u16> {
         // Linux modalias: `sv0000XXXX` (8 dígitos hex, os 4 últimos são o vendor ID).
         if let Some(pos) = raw.find("sv") {
             let after = &raw[pos + 2..];
-            if after.len() >= 8
-                && after[..8].chars().all(|c| c.is_ascii_hexdigit())
+            if after
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit))
                 && let Some(id) = parse_hex_u16(&after[4..8])
                 && id != 0
                 && id != 0xffff
@@ -250,8 +252,10 @@ fn extract_subsystem_vendor(hardware_ids: &[String]) -> Option<u16> {
         let upper = raw.to_ascii_uppercase();
         if let Some(pos) = upper.find("SUBSYS_") {
             let after = &upper[pos + 7..];
-            if after.len() >= 8
-                && after[..8].chars().all(|c| c.is_ascii_hexdigit())
+            if after
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|b| b.iter().all(u8::is_ascii_hexdigit))
                 && let Some(id) = parse_hex_u16(&after[4..8])
                 && id != 0
                 && id != 0xffff
@@ -557,5 +561,15 @@ mod tests {
         assert!(!win.likely_optional);
         assert_eq!(win.vendor_name.as_deref(), Some("NVIDIA"));
         assert_eq!(win.oem_name.as_deref(), Some("Acer"));
+    }
+
+    #[test]
+    fn non_ascii_hardware_ids_never_panic_on_subsystem_extraction() {
+        let ids = vec![
+            "pci:v00008086d0000464Fsvéééé".to_owned(),
+            "PCI\\VEN_8086&DEV_464F&SUBSYS_éééééééé".to_owned(),
+            "pci:v00008086sv00001025sd0000170F".to_owned(),
+        ];
+        assert_eq!(extract_subsystem_vendor(&ids), Some(0x1025));
     }
 }

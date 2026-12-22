@@ -49,11 +49,11 @@ use crate::platform::{
 };
 use crate::progress::{OpContext, ProgressEvent};
 use crate::validate::{
-    BackupSlotName, FirmwareVersion, FlatpakCommit, FlatpakRef, FwupdDeviceId, PACMAN_CACHE_DIR,
-    PackageName, PacmanCacheFile, SnapName, SnapRevision,
+    BackupSlotName, FirmwareVersion, FlatpakCommit, FlatpakRef, FlatpakRemote, FwupdDeviceId,
+    PACMAN_CACHE_DIR, PackageName, PacmanCacheFile, SnapName, SnapRevision,
 };
 
-const TOOLS: [Tool; 20] = [
+const TOOLS: [Tool; 22] = [
     Tool::Lspci,
     Tool::Lsusb,
     Tool::Modinfo,
@@ -65,6 +65,8 @@ const TOOLS: [Tool; 20] = [
     Tool::Rpm,
     Tool::Pacman,
     Tool::Checkupdates,
+    Tool::RpmOstree,
+    Tool::TransactionalUpdate,
     Tool::UbuntuDrivers,
     Tool::Dkms,
     Tool::Pkexec,
@@ -728,6 +730,7 @@ impl PlatformBackend for LinuxBackend {
                 BackupContent::FlatpakCommit {
                     flatpak_ref,
                     commit,
+                    ..
                 } => {
                     if current_app(&format!("flatpak:system:{flatpak_ref}"))
                         != Some(commit.as_str())
@@ -911,6 +914,10 @@ impl PlatformBackend for LinuxBackend {
                     continue;
                 };
                 if flatpaks.contains(&flatpak_ref) {
+                    let remote = row
+                        .remote
+                        .as_deref()
+                        .and_then(|r| FlatpakRemote::from_str(r).ok());
                     draft.entries.push(BackupEntry {
                         target: UpdateTarget::App {
                             id: format!("flatpak:system:{flatpak_ref}"),
@@ -918,6 +925,7 @@ impl PlatformBackend for LinuxBackend {
                         content: BackupContent::FlatpakCommit {
                             flatpak_ref,
                             commit,
+                            remote,
                         },
                         files: Vec::new(),
                     });

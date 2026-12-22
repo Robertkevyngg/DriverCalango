@@ -1398,14 +1398,15 @@ impl Session {
                     ..EngineBuildOpts::default()
                 })?;
                 let report = self.scan_for_plan(&engine).await?;
-                match engine.plan_restore_kit_linux(&report, &kit) {
-                    Ok(plan) => {
+                match engine.plan_restore_kit_linux(&report, &kit)? {
+                    Some(plan) => {
                         let preview = engine.preview(&plan, &self.ctx).await?;
                         return self
                             .run_elevated(&engine, &report, &preview, &args.apply)
                             .await;
                     }
-                    Err(calango_core::CoreError::Policy(msg)) => {
+                    None => {
+                        let msg = "Todos os pacotes, Snaps e Flatpaks registrados no kit já estão instalados neste sistema.";
                         if self.json {
                             Self::print_json(&json!({
                                 "verified": true,
@@ -1418,7 +1419,6 @@ impl Session {
                         }
                         return Ok(Outcome::Success);
                     }
-                    Err(err) => return Err(err.into()),
                 }
             }
             if self.json {

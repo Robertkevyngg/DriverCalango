@@ -263,6 +263,13 @@ validated_string!(
 );
 
 validated_string!(
+    /// Nome de repositório remoto do Flatpak (ex.: `flathub`, `fedora`).
+    FlatpakRemote,
+    "remoto do Flatpak",
+    |s| check_token(s, 64, |c| c.is_ascii_alphanumeric() || "-_.".contains(c))
+);
+
+validated_string!(
     /// Commit OSTree (SHA-256 em hexadecimal minúsculo, 64 caracteres).
     FlatpakCommit,
     "commit do Flatpak",

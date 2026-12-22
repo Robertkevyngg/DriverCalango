@@ -16,15 +16,13 @@ $script:Data.packages = Invoke-Section 'DriverStore' {
     if (Get-Command Get-PnpDevice -ErrorAction SilentlyContinue) {
         $allPnp = @(Get-PnpDevice -ErrorAction SilentlyContinue)
         $presentMap = @{}
-        $ids = New-Object System.Collections.Generic.List[string]
         foreach ($dev in $allPnp) {
             if ($dev.InstanceId) {
                 $presentMap[$dev.InstanceId] = [bool]$dev.Present
-                $ids.Add($dev.InstanceId)
             }
         }
-        if ($ids.Count -gt 0) {
-            $props = @($ids | Get-PnpDeviceProperty -KeyName @('DEVPKEY_Device_DriverInfPath', 'DEVPKEY_Device_DriverExtendedInfs') -ErrorAction SilentlyContinue)
+        if ($allPnp.Count -gt 0) {
+            $props = @($allPnp | Get-PnpDeviceProperty -KeyName @('DEVPKEY_Device_DriverInfPath', 'DEVPKEY_Device_DriverExtendedInfs') -ErrorAction SilentlyContinue)
             foreach ($prop in $props) {
                 if (-not $prop -or -not $prop.Data -or -not $prop.InstanceId) { continue }
                 $present = [bool]$presentMap[$prop.InstanceId]

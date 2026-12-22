@@ -440,7 +440,10 @@ impl PlatformBackend for WindowsBackend {
             WindowsAction::SnapshotChoco { packages, .. } => {
                 if let Some(output) = StepOutput::find(outputs, choco::LIST_KEY) {
                     for (name, version) in choco::parse_list(&output.stdout_text()) {
-                        if packages.contains(&name) {
+                        if packages
+                            .iter()
+                            .any(|p| p.as_str().eq_ignore_ascii_case(name.as_str()))
+                        {
                             draft.entries.push(BackupEntry {
                                 target: UpdateTarget::App {
                                     id: format!("choco:{name}"),

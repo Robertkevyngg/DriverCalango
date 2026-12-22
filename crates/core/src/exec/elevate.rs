@@ -76,6 +76,7 @@ pub fn native_elevator(
                 launcher,
                 exe,
                 prefix_args,
+                plan_dir: Some(options.plan_dir),
             }))
         }
         None => Err(CoreError::Unsupported(std::env::consts::OS.into())),
@@ -89,6 +90,7 @@ fn worker_exit_error(code: Option<i32>) -> CoreError {
         Some(exit::SECURE_STORE) => {
             "a pasta protegida não pôde ser preparada (detalhes na auditoria do sistema)"
         }
+        Some(exit::BUSY) => "outro plano do DriverCalango já está em execução",
         Some(exit::NO_INPUT) => "o worker não conseguiu ler o plano",
         Some(exit::USAGE) => "argumentos inválidos para o worker",
         _ => "o worker terminou sem relatório",
@@ -129,13 +131,15 @@ fn resolve_unix_worker_exe(exe: PathBuf) -> Result<(PathBuf, Vec<String>)> {
     Ok((exe, Vec::new()))
 }
 
-/// Linux: `[pkexec|sudo --] <exe> [prefix_args…] __worker --stdin`, plano pelo stdin, JSON Lines no stdout.
+/// Linux: `[pkexec|sudo --] <exe> [prefix_args…] __worker --stdin [--cancel-file <arq>]`,
+/// plano pelo stdin, JSON Lines no stdout.
 #[derive(Debug)]
 pub struct UnixElevator {
     method: ElevationMethod,
     launcher: Option<PathBuf>,
     exe: PathBuf,
     prefix_args: Vec<String>,
+    plan_dir: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -149,6 +153,17 @@ impl Elevator for UnixElevator {
             context: "plano".into(),
             source,
         })?;
+        let cancel_file = self
+            .plan_dir
+            .as_ref()
+            .filter(|dir| fsutil::ensure_user_dir_nolink(dir).is_ok())
+            .map(|dir| dir.join(format!("{}.cancel", plan.id)));
+        if let Some(marker) = &cancel_file {
+            let _ = std::fs::remove_file(marker);
+        }
+        let worker_input = WorkerInput::Stdin {
+            cancel_file: cancel_file.clone(),
+        };
         let mut command = match (&self.method, &self.launcher) {
             (ElevationMethod::AlreadyElevated, _) => tokio::process::Command::new(&self.exe),
             (ElevationMethod::Pkexec, Some(pkexec)) => {
@@ -169,7 +184,7 @@ impl Elevator for UnixElevator {
         };
         command
             .args(&self.prefix_args)
-            .args(WorkerInput::Stdin.to_args())
+            .args(worker_input.to_args())
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::inherit())
@@ -179,9 +194,21 @@ impl Elevator for UnixElevator {
             // Se o pkexec/sudo encerrar antes de ler o stdin (ex.: agente polkit ausente,
             // senha negada ou plano > 64 KiB), `BrokenPipe` é esperado: precisamos chamar
             // `child.wait()` para mapear o código 126/127/1 em `ElevationDenied`.
-            if let Err(err) = stdin.write_all(&json).await
+            let write_res = tokio::select! {
+                res = stdin.write_all(&json) => Some(res),
+                () = ctx.cancel.cancelled() => {
+                    if let Some(marker) = &cancel_file {
+                        let _ = fsutil::create_file_nofollow(marker);
+                    }
+                    None
+                }
+            };
+            if let Some(Err(err)) = write_res
                 && err.kind() != std::io::ErrorKind::BrokenPipe
             {
+                if let Some(marker) = &cancel_file {
+                    let _ = std::fs::remove_file(marker);
+                }
                 let _ = child.wait().await;
                 return Err(fsutil::io_error(Path::new("<stdin do worker>"))(err));
             }
@@ -190,17 +217,30 @@ impl Elevator for UnixElevator {
         let mut report = None;
         if let Some(stdout) = child.stdout.take() {
             let mut lines = BufReader::new(stdout).lines();
-            // O cancelamento (Ctrl+C) chega ao worker pelo grupo de processos: aqui só se
-            // espera o relatório — interromper a leitura deixaria o worker sem destino.
-            while let Ok(Some(line)) = lines.next_line().await {
-                match serde_json::from_str::<WorkerMessage>(&line) {
-                    Ok(WorkerMessage::Event { event }) => ctx.emit(event),
-                    Ok(WorkerMessage::Report { report: r }) => report = Some(r),
-                    Err(_) => tracing::debug!(%line, "linha ignorada do worker"),
+            let mut cancel_sent = false;
+            loop {
+                tokio::select! {
+                    line = lines.next_line() => {
+                        let Ok(Some(line)) = line else { break; };
+                        match serde_json::from_str::<WorkerMessage>(&line) {
+                            Ok(WorkerMessage::Event { event }) => ctx.emit(event),
+                            Ok(WorkerMessage::Report { report: r }) => report = Some(r),
+                            Err(_) => tracing::debug!(%line, "linha ignorada do worker"),
+                        }
+                    }
+                    () = ctx.cancel.cancelled(), if !cancel_sent => {
+                        cancel_sent = true;
+                        if let Some(marker) = &cancel_file {
+                            let _ = fsutil::create_file_nofollow(marker);
+                        }
+                    }
                 }
             }
         }
         let status = child.wait().await.map_err(fsutil::io_error(&self.exe))?;
+        if let Some(marker) = &cancel_file {
+            let _ = std::fs::remove_file(marker);
+        }
         if let Some(report) = report {
             return Ok(report);
         }
@@ -421,6 +461,7 @@ mod tests {
             launcher: None,
             exe: script.clone(),
             prefix_args: Vec::new(),
+            plan_dir: None,
         };
         let progress = Arc::new(crate::testing::RecordingProgress::default());
         let ctx = OpContext::new(Default::default(), progress.clone());
@@ -436,6 +477,7 @@ mod tests {
             launcher: None,
             exe: script_fail,
             prefix_args: Vec::new(),
+            plan_dir: None,
         };
         let err = elevator_fail.run_worker(&plan, &ctx).await.unwrap_err();
         assert!(err.to_string().contains("privilégios"), "{err}");
@@ -449,6 +491,7 @@ mod tests {
             launcher: Some(fake_pkexec),
             exe: script,
             prefix_args: Vec::new(),
+            plan_dir: None,
         };
         let err_denied = denied.run_worker(&plan, &ctx).await.unwrap_err();
         assert!(

@@ -30,8 +30,9 @@ use crate::model::{
 };
 use crate::validate::{
     BackupSlotName, BrewName, DeviceInstanceId, FirmwareVersion, FlatpakCommit, FlatpakRef,
-    FwupdDeviceId, KernelRelease, OemInf, PackageName, PackageVersion, PacmanCacheFile,
-    RestorePointLabel, SafePath, Sha256Digest, SnapName, SnapRevision, UbuntuDriverName, WingetId,
+    FlatpakRemote, FwupdDeviceId, KernelRelease, OemInf, PackageName, PackageVersion,
+    PacmanCacheFile, RestorePointLabel, SafePath, Sha256Digest, SnapName, SnapRevision,
+    UbuntuDriverName, WingetId,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -243,9 +244,13 @@ pub enum LinuxAction {
         flatpak_ref: FlatpakRef,
         commit: Option<FlatpakCommit>,
     },
-    /// `flatpak install --system --noninteractive -y <ref>`: restaura Flatpak de sistema a partir
-    /// de um Kit de Formatação verificado.
-    FlatpakInstall { flatpak_ref: FlatpakRef },
+    /// `flatpak install --system --noninteractive -y --or-update [remote] <ref>`: restaura Flatpak
+    /// de sistema a partir de um Kit de Formatação verificado.
+    FlatpakInstall {
+        flatpak_ref: FlatpakRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remote: Option<FlatpakRemote>,
+    },
     /// Igual, voltando ao commit registrado no backup (o repositório precisa ainda tê-lo).
     FlatpakRollback {
         flatpak_ref: FlatpakRef,
@@ -609,9 +614,15 @@ impl PrivilegedAction {
                     ),
                     None => format!("Atualizar o Flatpak {flatpak_ref}"),
                 },
-                LinuxAction::FlatpakInstall { flatpak_ref } => {
-                    format!("Instalar o Flatpak {flatpak_ref} do kit")
-                }
+                LinuxAction::FlatpakInstall {
+                    flatpak_ref,
+                    remote,
+                } => match remote {
+                    Some(remote) => {
+                        format!("Instalar o Flatpak {flatpak_ref} ({remote}) do kit")
+                    }
+                    None => format!("Instalar o Flatpak {flatpak_ref} do kit"),
+                },
                 LinuxAction::FlatpakRollback {
                     flatpak_ref,
                     commit,
@@ -764,6 +775,7 @@ impl ExecutionPlan {
 
         let mut previous = Phase::Prepare;
         let mut commit_at = None;
+        let mut has_backup_content = false;
         let mut slot: Option<&BackupSlotName> = None;
         let mut verified_packages: Vec<(&SafePath, Sha256Digest)> = Vec::new();
         for (index, planned) in self.actions.iter().enumerate() {
@@ -810,7 +822,23 @@ impl ExecutionPlan {
             }
 
             match (&planned.action, commit_at) {
+                (
+                    PrivilegedAction::Linux(LinuxAction::SnapshotState { .. })
+                    | PrivilegedAction::Windows(
+                        WindowsAction::CreateRestorePoint { .. }
+                        | WindowsAction::ExportDriver { .. }
+                        | WindowsAction::SnapshotChoco { .. },
+                    ),
+                    None,
+                ) => {
+                    has_backup_content = true;
+                }
                 (PrivilegedAction::Common(CommonAction::CommitBackup { .. }), None) => {
+                    if !has_backup_content {
+                        return reject(
+                            "CommitBackup sem nenhuma ação prévia de snapshot/backup/ponto de restauração",
+                        );
+                    }
                     commit_at = Some(index);
                 }
                 (PrivilegedAction::Common(CommonAction::CommitBackup { .. }), Some(_)) => {
@@ -1340,6 +1368,38 @@ mod tests {
             ])
             .validate(Platform::Linux, &host(), Timestamp::now())
             .is_err()
+        );
+    }
+
+    #[test]
+    fn empty_commit_backup_without_prior_backup_content_is_rejected() {
+        let now = Timestamp::now();
+        let plan = ExecutionPlan {
+            schema_version: SCHEMA_VERSION,
+            id: PlanId(Uuid::now_v7()),
+            created_at: now,
+            expires_at: now.checked_add(ExecutionPlan::DEFAULT_TTL).unwrap(),
+            platform: Platform::Linux,
+            host: host(),
+            actions: vec![
+                PlannedAction {
+                    id: 0,
+                    target: None,
+                    action: commit(),
+                    on_failure: OnFailure::AbortPlan,
+                },
+                PlannedAction {
+                    id: 1,
+                    target: None,
+                    action: upgrade(),
+                    on_failure: OnFailure::SkipTarget,
+                },
+            ],
+        };
+        assert!(
+            plan.validate(Platform::Linux, &host(), Timestamp::now())
+                .is_err(),
+            "CommitBackup sem ação prévia de captura não pode satisfazer a exigência de backup"
         );
     }
 }

@@ -47,13 +47,34 @@ const MAX_ARCHIVE_FILES: usize = 4_000;
 const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const EXTRACTED_DIR: &str = ".calango-extracted";
 
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| !fsutil::is_link(&m) && m.is_dir())
+}
+
+/// Remove prefixo verbatim de unidade Windows (`\\?\C:\...` → `C:\...`), mantendo `\\?\UNC\...`
+/// intocado para que `SafePath` continue recusando caminhos de rede UNC.
+fn strip_windows_verbatim_drive(path: PathBuf) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return PathBuf::from(rest);
+        }
+    }
+    path
+}
+
 /// Extrai um arquivo `.zip` de driver (ex.: baixado da Intel/OEM/Microsoft) com proteção
 /// contra path traversal (zip-slip), links simbólicos e bombas de descompressão.
 fn extract_zip_safely(zip_path: &Path, cache_root: &Path) -> Result<PathBuf> {
     let (digest, _) = fsutil::sha256_file(zip_path)?;
     let hex = digest.to_string();
     let dest = cache_root.join(&hex[..16]);
-    if dest.is_dir() {
+    if is_real_dir(&dest) {
         return Ok(dest);
     }
     let file = fsutil::open_nofollow(zip_path)?;
@@ -72,54 +93,59 @@ fn extract_zip_safely(zip_path: &Path, cache_root: &Path) -> Result<PathBuf> {
     let staging = unique_staging_dir(cache_root, "zip", &hex[..16]);
     let _ = fsutil::remove_tree(&staging);
     fs::create_dir_all(&staging).map_err(fsutil::io_error(&staging))?;
-    let mut total_bytes: u64 = 0;
-    for i in 0..archive.len() {
-        let mut entry = archive
-            .by_index(i)
-            .map_err(|e| CoreError::Policy(format!("erro lendo ZIP: {e}")))?;
-        if entry.is_symlink() {
-            continue;
-        }
-        let Some(rel) = entry.enclosed_name() else {
-            let _ = fsutil::remove_tree(&staging);
-            return Err(CoreError::Policy(format!(
-                "caminho inválido dentro de {}",
-                zip_path.display()
-            )));
-        };
-        let target = staging.join(rel);
-        if entry.is_dir() {
-            fs::create_dir_all(&target).map_err(fsutil::io_error(&target))?;
-            continue;
-        }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(fsutil::io_error(parent))?;
-        }
-        let mut out = fs::File::create(&target).map_err(fsutil::io_error(&target))?;
-        let mut buf = [0_u8; 32 * 1024];
-        loop {
-            let n = entry.read(&mut buf).map_err(fsutil::io_error(zip_path))?;
-            if n == 0 {
-                break;
+    let extract_res: Result<()> = (|| {
+        let mut total_bytes: u64 = 0;
+        for i in 0..archive.len() {
+            let mut entry = archive
+                .by_index(i)
+                .map_err(|e| CoreError::Policy(format!("erro lendo ZIP: {e}")))?;
+            if entry.is_symlink() {
+                continue;
             }
-            total_bytes = total_bytes.saturating_add(n as u64);
-            if total_bytes > MAX_ARCHIVE_BYTES {
-                let _ = fsutil::remove_tree(&staging);
+            let Some(rel) = entry.enclosed_name() else {
                 return Err(CoreError::Policy(format!(
-                    "{} excede o limite de {} MiB descompactados",
-                    zip_path.display(),
-                    MAX_ARCHIVE_BYTES / (1024 * 1024)
+                    "caminho inválido dentro de {}",
+                    zip_path.display()
                 )));
+            };
+            let target = staging.join(rel);
+            if entry.is_dir() {
+                fs::create_dir_all(&target).map_err(fsutil::io_error(&target))?;
+                continue;
             }
-            use std::io::Write as _;
-            out.write_all(&buf[..n])
-                .map_err(fsutil::io_error(&target))?;
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(fsutil::io_error(parent))?;
+            }
+            let mut out = fs::File::create(&target).map_err(fsutil::io_error(&target))?;
+            let mut buf = [0_u8; 32 * 1024];
+            loop {
+                let n = entry.read(&mut buf).map_err(fsutil::io_error(zip_path))?;
+                if n == 0 {
+                    break;
+                }
+                total_bytes = total_bytes.saturating_add(n as u64);
+                if total_bytes > MAX_ARCHIVE_BYTES {
+                    return Err(CoreError::Policy(format!(
+                        "{} excede o limite de {} MiB descompactados",
+                        zip_path.display(),
+                        MAX_ARCHIVE_BYTES / (1024 * 1024)
+                    )));
+                }
+                use std::io::Write as _;
+                out.write_all(&buf[..n])
+                    .map_err(fsutil::io_error(&target))?;
+            }
         }
+        Ok(())
+    })();
+    if let Err(err) = extract_res {
+        let _ = fsutil::remove_tree(&staging);
+        return Err(err);
     }
     if let Err(err) = fs::rename(&staging, &dest) {
         let _ = fsutil::remove_tree(&staging);
         // Outra varredura paralela pode ter extraído exatamente o mesmo hash primeiro.
-        if dest.is_dir() {
+        if is_real_dir(&dest) {
             return Ok(dest);
         }
         return Err(fsutil::io_error(&dest)(err));
@@ -205,7 +231,7 @@ async fn extract_cabs(
         };
         let hex = digest.to_string();
         let dest = cache_root.join(&hex[..16]);
-        if dest.is_dir() {
+        if is_real_dir(&dest) {
             extracted_dirs.push(dest);
             continue;
         }
@@ -227,7 +253,7 @@ async fn extract_cabs(
                 if let Err(err) = validate_extracted_dir(&staging).and_then(|()| {
                     match fs::rename(&staging, &dest) {
                         Ok(()) => Ok(()),
-                        Err(_) if dest.is_dir() => Ok(()),
+                        Err(_) if is_real_dir(&dest) => Ok(()),
                         Err(err) => Err(fsutil::io_error(&dest)(err)),
                     }
                 }) {
@@ -263,6 +289,7 @@ async fn extract_cabs(
 pub(super) struct LocalPackage {
     pub path: PathBuf,
     pub sha256: Sha256Digest,
+    pub class: Option<String>,
     pub provider: Option<String>,
     pub version: Option<String>,
     pub date: Option<jiff::civil::Date>,
@@ -287,6 +314,13 @@ pub(super) fn read_folder(
     let mut seen = 0;
     while let Some((dir, depth)) = pending.pop() {
         if !visited.insert(dir.clone()) {
+            continue;
+        }
+        if !is_real_dir(&dir) {
+            problems.push(format!(
+                "{}: ignorado (não é uma pasta regular ou é link simbólico)",
+                dir.display()
+            ));
             continue;
         }
         let entries = match fs::read_dir(&dir) {
@@ -361,6 +395,7 @@ pub(super) fn read_folder(
             let driver_ver = parsed.driver_ver();
             packages.push(LocalPackage {
                 sha256: Sha256Digest::of(&data),
+                class: parsed.class(),
                 provider: parsed.provider(),
                 version: driver_ver.as_ref().and_then(|d| d.version.clone()),
                 date: driver_ver.and_then(|d| d.date),
@@ -457,17 +492,34 @@ pub(super) fn candidates(
             .provider
             .clone()
             .unwrap_or_else(|| "fabricante".into());
+        let is_firmware = package
+            .class
+            .as_deref()
+            .is_some_and(|c| c.eq_ignore_ascii_case("firmware"))
+            || device.class == crate::model::DeviceClass::Firmware;
         out.push(UpdateCandidate {
             id: format!("inf:{}@{}", &hex[..16], device.id.0),
-            kind: UpdateKind::Driver,
+            kind: if is_firmware {
+                UpdateKind::Firmware
+            } else {
+                UpdateKind::Driver
+            },
             target: UpdateTarget::Device(device.id.clone()),
             title: format!("{} ({provider}, pasta local)", model.description),
             current_version: device.driver.as_ref().and_then(|d| d.version.clone()),
             available_version: package.version.clone(),
             release_date: package.date,
             download_size: None,
-            reboot: RebootRequirement::Possible,
-            risk: RiskLevel::Medium,
+            reboot: if is_firmware {
+                RebootRequirement::Required
+            } else {
+                RebootRequirement::Possible
+            },
+            risk: if is_firmware {
+                RiskLevel::High
+            } else {
+                RiskLevel::Medium
+            },
             urgency: None,
             description: Some(format!("{}", package.path.display())),
             locator: SourceLocator::LocalInfRepository {
@@ -508,11 +560,13 @@ impl UpdateSource for LocalInfSource {
 
     async fn find_updates(&self, report: &ScanReport, ctx: &OpContext) -> Result<SourceOutcome> {
         let folder = if self.folder.is_absolute() {
-            self.folder.clone()
+            strip_windows_verbatim_drive(self.folder.clone())
         } else {
-            fs::canonicalize(&self.folder)
-                .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(&self.folder)))
-                .unwrap_or_else(|_| self.folder.clone())
+            strip_windows_verbatim_drive(
+                fs::canonicalize(&self.folder)
+                    .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(&self.folder)))
+                    .unwrap_or_else(|_| self.folder.clone()),
+            )
         };
         let (cab_dirs, mut warnings) = extract_cabs(
             &folder,
@@ -679,5 +733,34 @@ CatalogFile=net.cat\nDriverVer=05/14/2024,23.60.0.10\n\
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(packages.len(), 1);
         assert_eq!(packages[0].version.as_deref(), Some("23.60.0.10"));
+    }
+
+    #[test]
+    fn firmware_class_inf_is_classified_as_high_risk_firmware_and_verbatim_prefix_stripped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fw_inf = INF.replace("Class=Net", "Class=Firmware");
+        fs::write(tmp.path().join("fw.inf"), fw_inf).unwrap();
+        let (packages, problems) = read_folder(tmp.path(), InfArch::Amd64, &[]).unwrap();
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(packages.len(), 1);
+        assert_eq!(packages[0].class.as_deref(), Some("Firmware"));
+
+        let mut report = crate::platform::windows::tests::empty_report();
+        report.inventory.devices = vec![device(Some("22.0.0.1"))];
+        let found = candidates(&report, &packages, false);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, UpdateKind::Firmware);
+        assert_eq!(found[0].risk, RiskLevel::High);
+        assert_eq!(found[0].reboot, RebootRequirement::Required);
+
+        assert_eq!(
+            strip_windows_verbatim_drive(PathBuf::from(r"\\?\C:\Drivers\Intel")),
+            PathBuf::from(r"C:\Drivers\Intel")
+        );
+        // UNC verbatim paths stay untouched (and remain rejected by SafePath).
+        assert_eq!(
+            strip_windows_verbatim_drive(PathBuf::from(r"\\?\UNC\server\share\drv")),
+            PathBuf::from(r"\\?\UNC\server\share\drv")
+        );
     }
 }

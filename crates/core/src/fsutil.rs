@@ -45,7 +45,7 @@ pub fn open_nofollow(path: &Path) -> Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     #[cfg(windows)]
     {
@@ -64,6 +64,12 @@ pub fn open_nofollow(path: &Path) -> Result<File> {
     let meta = file.metadata().map_err(io_error(path))?;
     if is_link(&meta) {
         return Err(refuse_link(path));
+    }
+    if !meta.is_file() {
+        return Err(CoreError::Policy(format!(
+            "{} não é um arquivo regular",
+            path.display()
+        )));
     }
     Ok(file)
 }
@@ -315,16 +321,25 @@ pub fn hashed_files(dir: &Path, base: &Path) -> Result<Vec<BackupFile>> {
                 pending.push(path);
             } else if meta.is_file() {
                 let (sha256, size) = sha256_file(&path)?;
-                let relative = path
+                let stripped = path
                     .strip_prefix(base)
-                    .map_err(|_| CoreError::Policy(format!("{} fora do backup", path.display())))?
-                    .components()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                    .collect::<Vec<_>>()
-                    // Sempre `/`: o manifesto é o mesmo em qualquer SO (e `\` é recusado na
-                    // validação de caminhos).
-                    .join("/")
-                    .into();
+                    .map_err(|_| CoreError::Policy(format!("{} fora do backup", path.display())))?;
+                // Sempre `/`: o manifesto é o mesmo em qualquer SO e só aceita componentes normais.
+                let mut segments = Vec::new();
+                for comp in stripped.components() {
+                    match comp {
+                        std::path::Component::Normal(seg) => {
+                            segments.push(seg.to_string_lossy().into_owned());
+                        }
+                        _ => {
+                            return Err(CoreError::Policy(format!(
+                                "caminho inválido no backup: {}",
+                                stripped.display()
+                            )));
+                        }
+                    }
+                }
+                let relative = PathBuf::from(segments.join("/"));
                 files.push(BackupFile {
                     path: relative,
                     sha256,

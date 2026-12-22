@@ -30,5 +30,6 @@ pub mod exit {
     pub const NO_INPUT: u8 = 66;
     pub const NOT_ELEVATED: u8 = 77;
     pub const SECURE_STORE: u8 = 73;
+    pub const BUSY: u8 = 75;
     pub const INTERNAL: u8 = 70;
 }

@@ -41,12 +41,16 @@ $script:Data.hardwareVendor = Invoke-Section 'Win32_ComputerSystem' {
 $script:Data.power = Invoke-Section 'Win32_Battery' {
     $bats = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue)
     if ($bats.Count -eq 0) { return $null }
-    $onAc = $false
+    $anyDischarging = $false
+    $acOrCharging = $false
+    $anyFull = $false
     $pctSum = 0
     $pctCount = 0
     foreach ($b in $bats) {
-        # BatteryStatus: 2 = AC conectado, 3 = totalmente carregada na tomada, 6/7/8/9 = carregando.
-        if ($b.BatteryStatus -in 2, 3, 6, 7, 8, 9) { $onAc = $true }
+        # BatteryStatus: 1/4/5/11 = descarregando; 2 = AC; 3 = 100% cheia; 6/7/8/9 = carregando.
+        if ($b.BatteryStatus -in 1, 4, 5, 11) { $anyDischarging = $true }
+        if ($b.BatteryStatus -in 2, 6, 7, 8, 9) { $acOrCharging = $true }
+        if ($b.BatteryStatus -eq 3) { $anyFull = $true }
         if ($null -ne $b.EstimatedChargeRemaining) {
             $v = [int]$b.EstimatedChargeRemaining
             if ($v -ge 0 -and $v -le 100) {
@@ -55,6 +59,7 @@ $script:Data.power = Invoke-Section 'Win32_Battery' {
             }
         }
     }
+    $onAc = $acOrCharging -or ($anyFull -and (-not $anyDischarging))
     $pct = if ($pctCount -gt 0) { [int][Math]::Round($pctSum / $pctCount) } else { $null }
     [ordered]@{
         onAc           = $onAc

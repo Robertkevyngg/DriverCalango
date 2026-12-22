@@ -47,7 +47,7 @@ expression: rendered
           "LANGUAGE": "",
           "LC_ALL": "C"
         },
-        "run": "flatpak list --system --columns=ref,version,active:f"
+        "run": "flatpak list --system --columns=ref,version,active:f,origin"
       },
       {
         "kind": "record",

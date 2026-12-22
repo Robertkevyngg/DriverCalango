@@ -67,7 +67,7 @@ pub(crate) fn laptop_runner() -> FakeRunner {
         .on(snap::REFRESH_LIST_KEY, FakeResponse::ok(SNAP_REFRESH))
         .on_args(
             flatpak::LIST_KEY,
-            &["list", "--system", "--columns=ref,version,active:f"],
+            &["list", "--system", "--columns=ref,version,active:f,origin"],
             FakeResponse::ok(FLATPAK_LIST),
         )
         .on(flatpak::LIST_KEY, FakeResponse::ok(""))
@@ -400,4 +400,10 @@ async fn apt_simulation_is_offered_in_dry_run() {
         call.args
             .contains(&"linux-firmware=20240318.git3b128b60-0ubuntu2.5".to_owned())
     );
+}
+
+#[test]
+fn linux_tools_probe_includes_immutable_system_tools() {
+    assert!(TOOLS.contains(&Tool::RpmOstree));
+    assert!(TOOLS.contains(&Tool::TransactionalUpdate));
 }

@@ -83,6 +83,11 @@ $script:Data.signature = Invoke-Section 'Get-AuthenticodeSignature' {
         try {
             $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
             $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+            # Drivers WHQL antigos permanecem validos indefinidamente via countersignature
+            # timestamp (ja conferida por WinVerifyTrust em $sig.Status -eq 'Valid').
+            if ($sig.Status -eq 'Valid' -and $null -ne $sig.TimeStamperCertificate) {
+                $chain.ChainPolicy.VerificationFlags = [System.Security.Cryptography.X509Certificates.X509VerificationFlags]::IgnoreNotTimeValid
+            }
             if ($chain.Build($cert) -and $chain.ChainElements.Count -gt 0) {
                 $rootSubject = ConvertTo-Text $chain.ChainElements[$chain.ChainElements.Count - 1].Certificate.Subject
             } else {

@@ -198,9 +198,13 @@ pub(super) fn compile(action: &LinuxAction) -> Result<Vec<Step>> {
             commit.as_ref(),
             format!("Atualizar o Flatpak {flatpak_ref}"),
         ))],
-        LinuxAction::FlatpakInstall { flatpak_ref } => vec![Step::run(flatpak::install_spec(
+        LinuxAction::FlatpakInstall {
+            flatpak_ref,
+            remote,
+        } => vec![Step::run(flatpak::install_spec(
             FlatpakInstallation::System,
             flatpak_ref,
+            remote.as_ref(),
             format!("Instalar o Flatpak {flatpak_ref} do kit"),
         ))],
         LinuxAction::FlatpakRollback {
@@ -291,12 +295,13 @@ fn snapshot_spec(manager: PackageManagerKind, names: &[PackageName]) -> CommandS
             Tool::Rpm,
             "Registrar versões instaladas (rpm)",
         )
+        // `rpm -qa` sempre sai com 0 (diferente de `rpm -q <pkgs>`, que retorna a contagem de
+        // pacotes ausentes e abortava quando >= 2 pacotes ainda não estavam instalados).
         .args([
-            "-q",
+            "-qa",
             "--qf",
             r"%{NAME}\t%{EPOCHNUM}:%{VERSION}-%{RELEASE}\t%{ARCH}\tinstalled\n",
-        ])
-        .args(names),
+        ]),
         PackageManagerKind::Pacman => CommandSpec::read_only(
             "pkg.snapshot",
             Tool::Pacman,

@@ -90,29 +90,52 @@ impl CommandRunner for ProcessRunner {
             }
             #[cfg(windows)]
             {
-                let sys_root = std::env::var_os("SystemRoot")
-                    .or_else(|| std::env::var_os("WINDIR"))
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| std::ffi::OsString::from(r"C:\Windows"));
-                let prog_data = std::env::var_os("ProgramData")
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| std::ffi::OsString::from(r"C:\ProgramData"));
+                use crate::paths::SystemPaths;
+                let sys_root = SystemPaths::trusted_windows_dir(
+                    std::env::var("SystemRoot")
+                        .ok()
+                        .or_else(|| std::env::var("WINDIR").ok()),
+                    r"C:\Windows",
+                );
+                let prog_data = SystemPaths::trusted_windows_dir(
+                    std::env::var("ProgramData").ok(),
+                    r"C:\ProgramData",
+                );
                 let sys32 = std::path::PathBuf::from(&sys_root).join("System32");
+                let wbem = sys32.join("Wbem");
+                let ps_dir = sys32.join("WindowsPowerShell").join("v1.0");
                 let mut safe_path = std::ffi::OsString::new();
-                safe_path.push(&sys32);
-                safe_path.push(";");
-                safe_path.push(&sys_root);
+                for (idx, part) in [
+                    sys32.as_os_str(),
+                    std::ffi::OsStr::new(&sys_root),
+                    wbem.as_os_str(),
+                    ps_dir.as_os_str(),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    if idx > 0 {
+                        safe_path.push(";");
+                    }
+                    safe_path.push(part);
+                }
                 command.env("PATH", safe_path);
-                // Isola TEMP/TMP em pasta só-admin sob ProgramData (evita corrida com
-                // %USERPROFILE%\AppData\Local\Temp editável pelo usuário sem privilégios)
-                // e fixa ChocolateyInstall sob ProgramData (não herda HKCU\Environment).
+                // Isola TEMP/TMP: usa `runs\tmp` (criada e restrita a Administradores/SYSTEM
+                // no bootstrap) quando já existe sem link; antes do bootstrap (ex.: `probe()`),
+                // usa `%SystemRoot%\Temp` sem criar pastas sob ProgramData antes do `EnsureNoLinks`.
                 let worker_tmp = std::path::PathBuf::from(&prog_data)
                     .join("DriverCalango")
                     .join("runs")
                     .join("tmp");
-                let _ = crate::fsutil::create_dir_checked(&worker_tmp, true);
-                command.env("TEMP", &worker_tmp);
-                command.env("TMP", &worker_tmp);
+                let safe_tmp = if std::fs::symlink_metadata(&worker_tmp)
+                    .is_ok_and(|m| !crate::fsutil::is_link(&m) && m.is_dir())
+                {
+                    worker_tmp
+                } else {
+                    std::path::PathBuf::from(&sys_root).join("Temp")
+                };
+                command.env("TEMP", &safe_tmp);
+                command.env("TMP", &safe_tmp);
                 command.env(
                     "ChocolateyInstall",
                     std::path::PathBuf::from(&prog_data).join("chocolatey"),
@@ -120,13 +143,32 @@ impl CommandRunner for ProcessRunner {
                 command.env("SystemRoot", &sys_root);
                 command.env("WINDIR", &sys_root);
                 command.env("ProgramData", &prog_data);
-                for key in [
-                    "SystemDrive",
-                    "COMSPEC",
-                    "PATHEXT",
-                    "PROCESSOR_ARCHITECTURE",
-                    "OS",
+                command.env("ALLUSERSPROFILE", &prog_data);
+                command.env("COMSPEC", sys32.join("cmd.exe"));
+                // Preserva pastas padrão do Windows (validando formato de drive local) para
+                // que instaladores de pacotes/Chocolatey não quebrem com `%ProgramFiles%` vazio.
+                for (key, fallback) in [
+                    ("ProgramFiles", r"C:\Program Files"),
+                    ("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+                    ("CommonProgramFiles", r"C:\Program Files\Common Files"),
+                    (
+                        "CommonProgramFiles(x86)",
+                        r"C:\Program Files (x86)\Common Files",
+                    ),
+                    ("PUBLIC", r"C:\Users\Public"),
                 ] {
+                    let val = SystemPaths::trusted_windows_dir(std::env::var(key).ok(), fallback);
+                    command.env(key, val);
+                }
+                for key in ["USERPROFILE", "APPDATA", "LOCALAPPDATA"] {
+                    if let Ok(raw) = std::env::var(key) {
+                        let validated = SystemPaths::trusted_windows_dir(Some(raw), "");
+                        if !validated.is_empty() {
+                            command.env(key, validated);
+                        }
+                    }
+                }
+                for key in ["SystemDrive", "PATHEXT", "PROCESSOR_ARCHITECTURE", "OS"] {
                     if let Some(val) = std::env::var_os(key) {
                         command.env(key, val);
                     }
@@ -258,7 +300,15 @@ async fn read_capped<R: AsyncRead + Unpin>(
                 emit_live_line(&ctx, stream_kind, &raw, &mut emitted, MAX_LIVE_LINES);
             }
             if pending.len() > 8192 {
-                pending.clear();
+                // Preserva o trecho mais recente após o último `\r` (barras de progresso de
+                // fwupdmgr/dnf/flatpak/winget que não emitem `\n` durante o download).
+                if let Some(last_cr) = pending.iter().rposition(|&b| b == b'\r') {
+                    let tail = pending.split_off(last_cr + 1);
+                    emit_live_line(&ctx, stream_kind, &pending, &mut emitted, MAX_LIVE_LINES);
+                    pending = tail;
+                } else {
+                    pending.clear();
+                }
             }
         }
     }

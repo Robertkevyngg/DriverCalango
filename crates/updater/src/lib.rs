@@ -138,18 +138,19 @@ impl Installation {
             }
         }
         if is_windows {
-            let exe_l = exe.to_string_lossy().to_ascii_lowercase();
+            let exe_l = strip_windows_verbatim_drive(&exe.to_string_lossy()).to_ascii_lowercase();
             if exe_l.contains("\\scoop\\apps\\") || exe_l.contains("/scoop/apps/") {
                 return Self::Scoop { exe };
             }
             let under_program_files = program_files.is_some_and(|pf| {
-                let pf_l = pf
-                    .to_string_lossy()
+                let pf_raw = pf.to_string_lossy();
+                let pf_l = strip_windows_verbatim_drive(&pf_raw)
                     .trim_end_matches(['\\', '/'])
                     .to_ascii_lowercase();
-                exe_l == pf_l
-                    || exe_l.starts_with(&format!("{pf_l}\\"))
-                    || exe_l.starts_with(&format!("{pf_l}/"))
+                !pf_l.is_empty()
+                    && (exe_l == pf_l
+                        || exe_l.starts_with(&format!("{pf_l}\\"))
+                        || exe_l.starts_with(&format!("{pf_l}/")))
             });
             if under_program_files {
                 return Self::Msi { exe };
@@ -184,7 +185,9 @@ impl Installed {
                 format!("DriverCalango {version} instalado; abra o programa de novo para usar.")
             }
             Self::InstallerStarted { version } => {
-                format!("Instalador do DriverCalango {version} aberto; siga as instruções dele.")
+                format!(
+                    "Instalador do DriverCalango {version} iniciado; feche o DriverCalango para concluir a atualização."
+                )
             }
         }
     }
@@ -250,7 +253,7 @@ fn parse_release(json: &str, current: &semver::Version) -> Result<Option<Release
     }
     let version = semver::Version::parse(release.tag_name.trim_start_matches('v'))
         .map_err(|e| UpdateError::Parse(format!("tag {}: {e}", release.tag_name)))?;
-    if &version <= current {
+    if !version.pre.is_empty() || &version <= current {
         return Ok(None);
     }
     let notes = release
@@ -412,26 +415,56 @@ impl Updater {
 
     /// Ainda pode instalar sozinho? (`Err` explica por que não.)
     pub fn can_install(&self, release: &Release) -> Result<()> {
-        if configured_public_key(PUBLIC_KEY).is_none() {
+        self.can_install_with_key(release, PUBLIC_KEY)
+    }
+
+    fn can_install_with_key(&self, release: &Release, public_key: Option<&str>) -> Result<()> {
+        if configured_public_key(public_key).is_none() {
             return Err(UpdateError::NoSigningKey(release.page.clone()));
         }
         match &self.installation {
-            Installation::Package { exe } => Err(UpdateError::ManagedInstall(format!(
-                "{} foi instalado por pacote (.deb/.rpm): atualize pelo gerenciador de pacotes (com o repositório APT configurado: sudo apt update && sudo apt upgrade) ou baixe o pacote novo em {}",
-                exe.display(),
-                release.page
-            ))),
-            Installation::AppImage { path } => Err(UpdateError::ManagedInstall(format!(
-                "executando via AppImage ({}): baixe a nova versão (.AppImage) em {}",
-                path.display(),
-                release.page
-            ))),
-            Installation::Scoop { .. } => Err(UpdateError::ManagedInstall(format!(
-                "instalado via Scoop: execute `scoop update drivercalango` ou baixe em {}",
-                release.page
-            ))),
-            Installation::Portable { .. } | Installation::Msi { .. } => Ok(()),
+            Installation::Package { exe } => {
+                return Err(UpdateError::ManagedInstall(format!(
+                    "{} foi instalado por pacote (.deb/.rpm): atualize pelo gerenciador de pacotes (com o repositório APT configurado: sudo apt update && sudo apt upgrade) ou baixe o pacote novo em {}",
+                    exe.display(),
+                    release.page
+                )));
+            }
+            Installation::AppImage { path } => {
+                return Err(UpdateError::ManagedInstall(format!(
+                    "executando via AppImage ({}): baixe a nova versão (.AppImage) em {}",
+                    path.display(),
+                    release.page
+                )));
+            }
+            Installation::Scoop { .. } => {
+                return Err(UpdateError::ManagedInstall(format!(
+                    "instalado via Scoop: execute `scoop update drivercalango` ou baixe em {}",
+                    release.page
+                )));
+            }
+            Installation::Portable { exe } => {
+                #[cfg(unix)]
+                if let Some(dir) = exe.parent()
+                    && dir_is_read_only(dir)
+                {
+                    return Err(UpdateError::ManagedInstall(format!(
+                        "{} não tem permissão de escrita: atualize com permissão de administrador ou baixe em {}",
+                        dir.display(),
+                        release.page
+                    )));
+                }
+                #[cfg(not(unix))]
+                let _ = exe;
+            }
+            Installation::Msi { .. } => {}
         }
+        let name = asset_name(&release.version, &self.installation)
+            .ok_or_else(|| UpdateError::MissingAsset("pacote para esta plataforma".into()))?;
+        for required in [SUMS, SUMS_SIGNATURE, name.as_str()] {
+            Self::asset(release, required)?;
+        }
+        Ok(())
     }
 
     fn fetch_asset(&self, asset: &Asset, limit: u64) -> Result<Vec<u8>> {
@@ -791,7 +824,7 @@ fn replace_binaries(exe: &Path, kind: BinaryKind, extracted: &Path) -> Result<()
     if let Some(dir) = exe.parent() {
         for name in BINARIES.iter().filter(|n| **n != canonical_own) {
             let (new, old) = (extracted.join(name), dir.join(name));
-            if new.is_file() && old.is_file() {
+            if new.is_file() && std::fs::symlink_metadata(&old).is_ok_and(|m| m.is_file()) {
                 // O vizinho pode estar aberto (ex.: GUI aberta enquanto a CLI atualiza).
                 // Usa nome único com PID e `create_new(true)` (+ `O_NOFOLLOW` no Unix) para
                 // nunca seguir symlink plantado em `.<name>.new`.
@@ -821,6 +854,34 @@ fn copy_new_binary(src: &Path, dst: &Path) -> std::io::Result<()> {
     std::io::copy(&mut input, &mut output)?;
     output.sync_all()?;
     Ok(())
+}
+
+fn strip_windows_verbatim_drive(path: &str) -> &str {
+    if let Some(rest) = path.strip_prefix(r"\\?\") {
+        let bytes = rest.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+        {
+            return rest;
+        }
+    }
+    path
+}
+
+#[cfg(unix)]
+fn dir_is_read_only(dir: &Path) -> bool {
+    match tempfile::Builder::new()
+        .prefix(".calango-write-check-")
+        .tempfile_in(dir)
+    {
+        Ok(_) => false,
+        Err(err) => matches!(
+            err.kind(),
+            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -860,6 +921,12 @@ mod tests {
         );
         let pre = release_json("v9.0.0").replace(r#""prerelease":false"#, r#""prerelease":true"#);
         assert!(parse_release(&pre, &current).unwrap().is_none());
+        // Prerelease semver (ex.: v9.0.0-rc.1) é ignorada mesmo se a flag `prerelease` vier false.
+        assert!(
+            parse_release(&release_json("v9.0.0-rc.1"), &current)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -980,7 +1047,7 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
             Installation::Portable { .. }
         ));
 
-        // Windows (testado inclusive em CI Linux): MSI, Scoop e Portable.
+        // Windows (testado inclusive em CI Linux): MSI (incl. prefixo verbatim \\?\), Scoop e Portable.
         assert!(matches!(
             Installation::classify_with_env(
                 r"C:\Program Files\DriverCalango\calango.exe".into(),
@@ -990,6 +1057,26 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
                 None,
             ),
             Installation::Msi { .. }
+        ));
+        assert!(matches!(
+            Installation::classify_with_env(
+                r"\\?\C:\Program Files\DriverCalango\calango.exe".into(),
+                true,
+                Some(r"C:\Program Files".into()),
+                None,
+                None,
+            ),
+            Installation::Msi { .. }
+        ));
+        assert!(matches!(
+            Installation::classify_with_env(
+                r"C:\Tools\calango.exe".into(),
+                true,
+                Some("".into()),
+                None,
+                None,
+            ),
+            Installation::Portable { .. }
         ));
         assert!(matches!(
             Installation::classify_with_env(
@@ -1027,5 +1114,47 @@ wLMDjy9FLAuxZ3q4NlEvkgtyhrr0gtTu6KC4KBJdITbbOeAi1zBIYo0v4iTgt8jJpIidRJnp94ABQkJA
                 );
             }
         }
+    }
+
+    #[test]
+    fn can_install_checks_required_release_assets_before_downloading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join(BINARIES[0]);
+        std::fs::write(&exe, b"").unwrap();
+        let mut updater = Updater::new("0.5.0", BinaryKind::Cli).unwrap();
+        updater.installation = Installation::Portable { exe };
+
+        let version = semver::Version::parse("0.6.0").unwrap();
+        let pkg = asset_name(&version, &updater.installation).unwrap();
+        let mk_asset = |name: &str| Asset {
+            name: name.to_owned(),
+            url: format!("https://github.com/x/{name}"),
+            api_url: None,
+            size: 100,
+        };
+        let mut release = Release {
+            version,
+            tag: "v0.6.0".into(),
+            page: format!("https://github.com/{REPOSITORY}/releases/tag/v0.6.0"),
+            notes: None,
+            assets: vec![mk_asset(SUMS), mk_asset(&pkg)],
+        };
+        // Sem SHA256SUMS.minisig -> MissingAsset antes de baixar qualquer coisa.
+        assert!(matches!(
+            updater.can_install_with_key(&release, Some("RWkey")),
+            Err(UpdateError::MissingAsset(name)) if name == SUMS_SIGNATURE
+        ));
+        // Com os 3 ativos obrigatórios -> Ok.
+        release.assets.push(mk_asset(SUMS_SIGNATURE));
+        assert!(
+            updater
+                .can_install_with_key(&release, Some("RWkey"))
+                .is_ok()
+        );
+        // Sem chave embutida -> NoSigningKey.
+        assert!(matches!(
+            updater.can_install_with_key(&release, None),
+            Err(UpdateError::NoSigningKey(_))
+        ));
     }
 }
