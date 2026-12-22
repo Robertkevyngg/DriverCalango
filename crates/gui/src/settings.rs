@@ -99,12 +99,24 @@ impl Settings {
         let Some(dir) = config_dir else {
             return;
         };
-        let result = calango_core::fsutil::ensure_user_dir_nolink(dir).and_then(|()| {
-            let data = serde_json::to_vec_pretty(self).unwrap_or_default();
-            calango_core::fsutil::write_atomic(&Self::file(dir), &data)
-        });
+        let data = match serde_json::to_vec_pretty(self) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                tracing::warn!(error = %err, "não foi possível serializar as preferências");
+                return;
+            }
+        };
+        let result = calango_core::fsutil::ensure_user_dir_nolink(dir)
+            .and_then(|()| calango_core::fsutil::write_atomic(&Self::file(dir), &data));
         if let Err(err) = result {
             tracing::warn!(error = %err, "não foi possível salvar as preferências");
+        }
+    }
+
+    /// Recarrega a lista de atualizações ignoradas do `config.json` compartilhado com a CLI.
+    pub fn reload_ignored(&mut self, config_dir: Option<&Path>) {
+        if config_dir.is_some_and(|dir| UserConfig::file(dir).is_file()) {
+            self.ignored_updates = UserConfig::load(config_dir).ignored_updates;
         }
     }
 
@@ -220,5 +232,12 @@ mod tests {
         let shared = UserConfig::load(Some(tmp.path()));
         assert!(shared.is_ignored("pkg:mesa-vulkan-drivers"));
         assert!(!shared.is_ignored("winget:Git.Git"));
+
+        // reload_ignored sincroniza novas alterações externas da CLI sem sobrescrever preferências.
+        let mut cli_cfg = UserConfig::load(Some(tmp.path()));
+        cli_cfg.ignore("snap:firefox");
+        cli_cfg.save(Some(tmp.path())).unwrap();
+        gui.reload_ignored(Some(tmp.path()));
+        assert!(gui.ignored_updates.contains("snap:firefox"));
     }
 }

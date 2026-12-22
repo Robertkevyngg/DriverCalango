@@ -55,7 +55,7 @@ jobs:
           set -euo pipefail
           python3 -m py_compile scripts/update-manifests.py
           sudo apt-get update
-          sudo apt-get install -y desktop-file-utils appstream
+          sudo apt-get install -y desktop-file-utils appstream python3-yaml
           desktop-file-validate packaging/linux/drivercalango.desktop
           appstreamcli validate --no-net packaging/linux/io.github.robertkevyngg.drivercalango.metainfo.xml
           python3 - <<'PY'
@@ -109,6 +109,40 @@ jobs:
               assert inst["Installers"][0]["InstallerSha256"] == "A" * 64
               assert inst["Installers"][0]["ProductCode"] == "{11111111-2222-3333-4444-555555555555}"
               assert inst["Installers"][1]["ProductCode"] == "{66666666-7777-8888-9999-AAAAAAAAAAAA}"
+              bad_empty = subprocess.run(
+                  [
+                      "python3",
+                      "scripts/update-manifests.py",
+                      "--root",
+                      str(tmp_root),
+                      "--version",
+                      "v9.9.9",
+                      "--sums",
+                      str(sums),
+                      "--product-code-x64",
+                      "",
+                      "--product-code-arm64",
+                      "{66666666-7777-8888-9999-AAAAAAAAAAAA}",
+                      "--strict",
+                  ],
+                  capture_output=True,
+              )
+              assert bad_empty.returncode != 0, "empty product code must fail"
+              bad_missing = subprocess.run(
+                  [
+                      "python3",
+                      "scripts/update-manifests.py",
+                      "--root",
+                      str(tmp_root),
+                      "--version",
+                      "v9.9.9",
+                      "--sums",
+                      str(sums),
+                      "--strict",
+                  ],
+                  capture_output=True,
+              )
+              assert bad_missing.returncode != 0, "missing product codes must fail under --strict"
           PY
 
       # Detecção real, somente leitura: valida os scripts PowerShell num Windows de verdade
@@ -162,7 +196,12 @@ jobs:
         shell: bash
         run: |
           mkdir -p worker-audit
-          if [ "$RUNNER_OS" = "Windows" ]; then src="$PROGRAMDATA/DriverCalango/audit"; else src=/var/log/drivercalango; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            pd="${PROGRAMDATA:-${ProgramData:-C:/ProgramData}}"
+            src="$pd/DriverCalango/audit"
+          else
+            src=/var/log/drivercalango
+          fi
           sudo cp -r "$src"/. worker-audit/ 2>/dev/null || cp -r "$src"/. worker-audit/ 2>/dev/null || true
           sudo chmod -R a+rX worker-audit 2>/dev/null || true
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6

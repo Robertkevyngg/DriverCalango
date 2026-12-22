@@ -218,6 +218,7 @@ def update_winget(
     yaml_files = sorted(winget_dir.glob("*.yaml"))
     if strict and not yaml_files:
         raise SystemExit(f"nenhum manifesto YAML encontrado em {winget_dir}")
+    installer_updated = 0
     for yaml_path in yaml_files:
         text = yaml_path.read_text(encoding="utf-8")
         text = sub_required(
@@ -237,7 +238,10 @@ def update_winget(
             )
         if yaml_path.name.endswith(".installer.yaml"):
             text = update_winget_installer_blocks(text, version, sums, product_codes, strict)
+            installer_updated += 1
         yaml_path.write_text(text, encoding="utf-8")
+    if strict and installer_updated == 0:
+        raise SystemExit(f"nenhum manifesto *.installer.yaml encontrado em {winget_dir}")
 
 
 def main() -> None:
@@ -278,10 +282,12 @@ def main() -> None:
         sums = {}
 
     product_codes: dict[str, str] = {}
-    if args.product_code_x64:
+    if args.product_code_x64 is not None:
         product_codes["x64"] = normalize_guid(args.product_code_x64, "--product-code-x64")
-    if args.product_code_arm64:
+    if args.product_code_arm64 is not None:
         product_codes["arm64"] = normalize_guid(args.product_code_arm64, "--product-code-arm64")
+    if args.strict and not {"x64", "arm64"}.issubset(product_codes):
+        raise SystemExit("--strict exige --product-code-x64 e --product-code-arm64 válidos")
 
     update_scoop(args.root / "packaging/scoop/drivercalango.json", version, sums, args.strict)
     update_aur(args.root / "packaging/aur/PKGBUILD", version, sums, args.strict)

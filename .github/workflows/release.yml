@@ -115,7 +115,11 @@ jobs:
              "stage/drivercalango-$VERSION/completions/"
           tar -C stage -czf "dist/drivercalango-$VERSION-$TARGET.tar.gz" "drivercalango-$VERSION"
           cargo deb -p calango-cli --no-build --output "dist/drivercalango_${VERSION}_${DEB_ARCH}.deb"
-          cargo generate-rpm -p crates/cli --output "dist/drivercalango-$VERSION-1.${RPM_ARCH}.rpm"
+          if [[ "$VERSION" != *-* ]]; then
+            cargo generate-rpm -p crates/cli --output "dist/drivercalango-$VERSION-1.${RPM_ARCH}.rpm"
+          else
+            echo "::notice::Pulando .rpm para pré-release ($VERSION) — RPM não aceita '-' na versão."
+          fi
           if [ "$BUILD_APPIMAGE" = "true" ]; then
             # AppImage portável (x86_64): clique duplo em qualquer distro Linux (ou symlink `calango` / `--cli`).
             sudo apt-get update
@@ -137,21 +141,23 @@ jobs:
             cp packaging/linux/drivercalango.svg AppDir/usr/share/icons/hicolor/scalable/apps/drivercalango.svg
             cp packaging/linux/io.github.robertkevyngg.drivercalango.metainfo.xml \
               AppDir/usr/share/metainfo/io.github.robertkevyngg.drivercalango.metainfo.xml
-            cp packaging/linux/io.github.robertkevyngg.drivercalango.metainfo.xml \
-              AppDir/usr/share/metainfo/drivercalango.appdata.xml
             cat <<'EOF' > AppDir/AppRun
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
           export PATH="$HERE/usr/bin:$PATH"
-          case "$(basename "${ARGV0:-$0}")" in
-            calango) exec "$HERE/usr/bin/calango" "$@" ;;
-          esac
           if [ "${1:-}" = "--cli" ] || [ "${1:-}" = "calango" ]; then
             shift
             exec "$HERE/usr/bin/calango" "$@"
           fi
-          if [ -d "$HERE/usr/lib" ] && ! ldconfig -p 2>/dev/null | grep -q 'libxkbcommon-x11\.so\.0'; then
-            export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HERE/usr/lib"
+          case "$(basename "${ARGV0:-$0}")" in
+            calango) exec "$HERE/usr/bin/calango" "$@" ;;
+          esac
+          if [ -d "$HERE/usr/lib" ]; then
+            LDCONFIG_OUT="$(PATH="$PATH:/sbin:/usr/sbin" ldconfig -p 2>/dev/null || true)"
+            if ! printf '%s\n' "$LDCONFIG_OUT" | grep -q 'libxkbcommon-x11\.so\.0 .*x86-64' \
+              || ! printf '%s\n' "$LDCONFIG_OUT" | grep -q 'libxkbcommon\.so\.0 .*x86-64'; then
+              export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$HERE/usr/lib"
+            fi
           fi
           exec "$HERE/usr/bin/calango-gui" "$@"
           EOF
@@ -304,24 +310,34 @@ jobs:
           Compress-Archive -Path "stage\drivercalango-$env:VERSION\*" -DestinationPath "dist\drivercalango-$env:VERSION-$triple.zip"
           Copy-Item (Join-Path $binDir 'calango-gui.exe') "dist\drivercalango-$env:VERSION-$triple-gui.exe"
           $msiOut = Join-Path $PWD "dist\drivercalango-$env:VERSION-$triple.msi"
+          # Windows Installer exige versão estritamente numérica (sem sufixo semver `-rc.1`).
+          $msiVersion = ($env:VERSION -replace '-.*$', '')
           wix build packaging\windows\drivercalango.wxs -arch $env:WIX_ARCH `
-            -d "Version=$env:VERSION" -d "BinDir=$binDir" -d "DocDir=$PWD" -d "CompletionsDir=$completionsDir" `
+            -d "Version=$msiVersion" -d "BinDir=$binDir" -d "DocDir=$PWD" -d "CompletionsDir=$completionsDir" `
             -o $msiOut
           Remove-Item dist\*.wixpdb -ErrorAction SilentlyContinue
-          # Extrai o GUID ProductCode gerado pelo WiX para preencher o manifesto WinGet automaticamente.
+          # Extrai o GUID ProductCode gerado pelo WiX usando invocação COM late-bound (compatível com PowerShell 7/pwsh).
           $installer = New-Object -ComObject WindowsInstaller.Installer
-          $db = $installer.OpenDatabase($msiOut, 0)
-          $view = $db.OpenView("SELECT Value FROM Property WHERE Property = 'ProductCode'")
-          $view.Execute()
-          $record = $view.Fetch()
-          $productCode = $record.StringData(1).Trim()
-          $view.Close()
-          [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($record)
-          [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($view)
-          [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($db)
-          [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($installer)
-          [GC]::Collect()
-          [GC]::WaitForPendingFinalizers()
+          $db = $null
+          $view = $null
+          $record = $null
+          try {
+            $db = $installer.GetType().InvokeMember('OpenDatabase', 'InvokeMethod', $null, $installer, @($msiOut, 0))
+            $view = $db.GetType().InvokeMember('OpenView', 'InvokeMethod', $null, $db, @("SELECT Value FROM Property WHERE Property = 'ProductCode'"))
+            $null = $view.GetType().InvokeMember('Execute', 'InvokeMethod', $null, $view, $null)
+            $record = $view.GetType().InvokeMember('Fetch', 'InvokeMethod', $null, $view, $null)
+            $productCode = [string]$record.GetType().InvokeMember('StringData', 'GetProperty', $null, $record, @(1))
+            $productCode = $productCode.Trim()
+            $null = $view.GetType().InvokeMember('Close', 'InvokeMethod', $null, $view, $null)
+          } finally {
+            foreach ($com in @($record, $view, $db, $installer)) {
+              if ($null -ne $com) {
+                [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($com)
+              }
+            }
+            [GC]::Collect()
+            [GC]::WaitForPendingFinalizers()
+          }
           if ($productCode -notmatch '^\{[0-9A-Fa-f-]{36}\}$') {
             throw "ProductCode MSI inesperado: $productCode"
           }
@@ -486,6 +502,10 @@ jobs:
             VERSION="${GITHUB_REF_NAME#v}"
           else
             VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          fi
+          if [[ "$VERSION" == *-* ]]; then
+            echo "::notice::Pulando atualização de manifestos winget/Scoop/AUR para pré-release ($VERSION)."
+            exit 0
           fi
           CODE_X64="$(cat msi-meta/product-code-x64.txt)"
           CODE_ARM64="$(cat msi-meta/product-code-arm64.txt)"

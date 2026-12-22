@@ -704,12 +704,12 @@ pub fn gradient_button(ui: &mut Ui, label: &str, enabled: bool, mode: ThemeMode)
         (galley.size().x + 28.0).max(110.0),
         (galley.size().y + 16.0).max(34.0),
     );
-    let sense = if enabled {
-        Sense::click()
+    let (rect, mut response) = if enabled {
+        ui.allocate_exact_size(desired, Sense::click())
     } else {
-        Sense::hover()
+        ui.add_enabled_ui(false, |ui| ui.allocate_exact_size(desired, Sense::hover()))
+            .inner
     };
-    let (rect, mut response) = ui.allocate_exact_size(desired, sense);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if enabled {
         response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -803,12 +803,12 @@ pub fn cyan_button(ui: &mut Ui, label: &str, enabled: bool, mode: ThemeMode) -> 
         (galley.size().x + 24.0).max(88.0),
         (galley.size().y + 14.0).max(32.0),
     );
-    let sense = if enabled {
-        Sense::click()
+    let (rect, mut response) = if enabled {
+        ui.allocate_exact_size(desired, Sense::click())
     } else {
-        Sense::hover()
+        ui.add_enabled_ui(false, |ui| ui.allocate_exact_size(desired, Sense::hover()))
+            .inner
     };
-    let (rect, mut response) = ui.allocate_exact_size(desired, sense);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if enabled {
         response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -876,12 +876,12 @@ pub fn danger_button(ui: &mut Ui, label: &str, enabled: bool, mode: ThemeMode) -
         (galley.size().x + 24.0).max(96.0),
         (galley.size().y + 14.0).max(32.0),
     );
-    let sense = if enabled {
-        Sense::click()
+    let (rect, mut response) = if enabled {
+        ui.allocate_exact_size(desired, Sense::click())
     } else {
-        Sense::hover()
+        ui.add_enabled_ui(false, |ui| ui.allocate_exact_size(desired, Sense::hover()))
+            .inner
     };
-    let (rect, mut response) = ui.allocate_exact_size(desired, sense);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     if enabled {
         response = response.on_hover_cursor(CursorIcon::PointingHand);
@@ -1785,25 +1785,42 @@ pub fn paint_hero_banner(
         )
         .size()
         .y;
-    // Estima quantas linhas os badges + botão CTA ocupam em telas estreitas / zoom alto.
+    // Mede largura real dos badges e do CTA para evitar recorte em janelas estreitas ou zoom 130%.
+    let gap = ui.spacing().item_spacing.x;
     let mut row_w = 0.0_f32;
     let mut badge_rows = 1usize;
     for (b, _) in badges {
-        let est = (b.chars().count() as f32) * 7.2 + 24.0;
-        if row_w > 0.0 && row_w + est > text_w {
+        let badge_w = ui
+            .painter()
+            .layout_no_wrap((*b).to_owned(), FontId::proportional(11.5), Color32::WHITE)
+            .size()
+            .x
+            + 18.0;
+        if row_w > 0.0 && row_w + gap + badge_w > text_w {
             badge_rows += 1;
-            row_w = est;
+            row_w = badge_w;
+        } else if row_w > 0.0 {
+            row_w += gap + badge_w;
         } else {
-            row_w += est + 8.0;
+            row_w = badge_w;
         }
     }
     if let Some(cta_label) = cta {
-        let cta_w = (cta_label.chars().count() as f32) * 7.8 + 38.0;
-        if row_w > 0.0 && row_w + cta_w > text_w {
+        let cta_text_w = ui
+            .painter()
+            .layout_no_wrap(
+                cta_label.to_owned(),
+                FontId::proportional(13.5),
+                Color32::WHITE,
+            )
+            .size()
+            .x;
+        let cta_w = (cta_text_w + 28.0).max(110.0) + 6.0;
+        if row_w > 0.0 && row_w + gap + cta_w > text_w {
             badge_rows += 1;
         }
     }
-    let controls_h = (badge_rows as f32) * 38.0;
+    let controls_h = (badge_rows as f32) * 42.0;
     let height = (28.0 + head_h + 6.0 + sub_h + 12.0 + controls_h).max(148.0);
     let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
 
@@ -1932,14 +1949,13 @@ pub fn paint_hero_banner(
         );
         ui.add_space(2.0);
         ui.horizontal_wrapped(|ui| {
+            let pill_scrim = if mode == ThemeMode::MiamiDaylight {
+                Color32::from_rgba_unmultiplied(18, 10, 32, 195)
+            } else {
+                Color32::from_rgba_unmultiplied(14, 8, 26, 150)
+            };
             for (text, color) in badges {
-                pill(
-                    ui,
-                    text,
-                    *color,
-                    color.gamma_multiply(0.22),
-                    color.gamma_multiply(0.70),
-                );
+                pill(ui, text, *color, pill_scrim, color.gamma_multiply(0.80));
             }
             if let Some(cta_label) = cta {
                 ui.add_space(6.0);

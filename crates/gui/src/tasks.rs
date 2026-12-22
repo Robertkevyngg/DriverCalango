@@ -100,7 +100,9 @@ pub enum Msg {
     },
     DriverStore(std::result::Result<Vec<DriverStorePackage>, String>),
     Diff(std::result::Result<Box<ScanDiff>, String>),
+    KitFolderPicked(Option<PathBuf>),
     KitVerified(std::result::Result<Option<Box<VerifiedKit>>, String>),
+    Cancelled,
     TaskPanicked(String),
 }
 
@@ -288,10 +290,15 @@ impl Services {
         })
     }
 
-    fn data_dir(&self) -> PathBuf {
+    fn data_dir(&self) -> Result<PathBuf> {
         self.user_paths
             .as_ref()
-            .map_or_else(std::env::temp_dir, |p| p.data.clone())
+            .map(|p| p.data.clone())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "pasta de dados do usuário indisponível (defina HOME, XDG_DATA_HOME ou LOCALAPPDATA)"
+                )
+            })
     }
 
     fn elevator(&self, report: &ScanReport) -> Result<Arc<dyn Elevator>> {
@@ -300,7 +307,7 @@ impl Services {
             ElevatorOptions {
                 exe: std::env::current_exe().context("executável não encontrado")?,
                 prefer_graphical: true,
-                plan_dir: self.data_dir().join("plans"),
+                plan_dir: self.data_dir()?.join("plans"),
                 runner: self.real_runner(&locator),
             },
             &*locator,
@@ -310,17 +317,20 @@ impl Services {
     }
 
     fn save_report(&self, report: &ScanReport) {
-        if let Some(paths) = &self.user_paths {
-            let last = paths.data.join("last-scan.json");
-            let prev = paths.data.join("previous-scan.json");
-            let _ = calango_core::fsutil::ensure_user_dir_nolink(&paths.data).and_then(|()| {
-                if let Ok(existing) = calango_core::fsutil::read_limited(&last, 32 * 1024 * 1024) {
-                    let _ = calango_core::fsutil::write_atomic(&prev, &existing);
-                }
-                let data = serde_json::to_vec_pretty(report).unwrap_or_default();
-                calango_core::fsutil::write_atomic(&last, &data)
-            });
-        }
+        let Some(paths) = &self.user_paths else {
+            return;
+        };
+        let Ok(data) = serde_json::to_vec_pretty(report) else {
+            return;
+        };
+        let last = paths.data.join("last-scan.json");
+        let prev = paths.data.join("previous-scan.json");
+        let _ = calango_core::fsutil::ensure_user_dir_nolink(&paths.data).and_then(|()| {
+            if let Ok(existing) = calango_core::fsutil::read_limited(&last, 32 * 1024 * 1024) {
+                let _ = calango_core::fsutil::write_atomic(&prev, &existing);
+            }
+            calango_core::fsutil::write_atomic(&last, &data)
+        });
     }
 }
 
@@ -328,17 +338,90 @@ fn text(err: &anyhow::Error) -> String {
     format!("{err:#}")
 }
 
+fn is_cancelled(err: &anyhow::Error, ctx: &OpContext) -> bool {
+    ctx.cancel.is_cancelled()
+        || err.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<calango_core::CoreError>(),
+                Some(
+                    calango_core::CoreError::Cancelled
+                        | calango_core::CoreError::Exec(calango_core::exec::ExecError::Cancelled)
+                )
+            ) || matches!(
+                cause.downcast_ref::<calango_core::exec::ExecError>(),
+                Some(calango_core::exec::ExecError::Cancelled)
+            )
+        })
+}
+
+/// Retorna o caminho do `.AppImage` somente quando este processo está realmente executando
+/// dentro da montagem FUSE (`$APPDIR` ou `/tmp/.mount_`) e o arquivo existe.
+pub fn resolved_appimage_path() -> Option<PathBuf> {
+    if cfg!(windows) {
+        return None;
+    }
+    let path = std::env::var_os("APPIMAGE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)?;
+    if !path.is_absolute()
+        || !std::fs::symlink_metadata(&path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        return None;
+    }
+    let exe = std::env::current_exe().ok()?;
+    let inside_mount = std::env::var_os("APPDIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .is_some_and(|dir| exe.starts_with(dir))
+        || exe.to_string_lossy().starts_with("/tmp/.mount_");
+    inside_mount.then_some(path)
+}
+
+fn format_update_error(err: &calango_updater::UpdateError, lang: ResolvedLang) -> String {
+    use calango_updater::UpdateError;
+    if lang == ResolvedLang::PtBr {
+        return err.to_string();
+    }
+    match err {
+        UpdateError::Network(detail) => format!("network error: {detail}"),
+        UpdateError::NotFound => {
+            "no public GitHub release found (for private repos, set CALANGO_GITHUB_TOKEN)".into()
+        }
+        UpdateError::Parse(detail) => format!("unexpected GitHub response: {detail}"),
+        UpdateError::NoSigningKey(page) => {
+            format!("this build has no embedded signing key; download the release at {page}")
+        }
+        UpdateError::Signature(detail) => format!("invalid SHA-256 signature: {detail}"),
+        UpdateError::Digest(name) => format!("SHA-256 mismatch for {name}"),
+        UpdateError::MissingAsset(name) => format!("release does not contain asset {name}"),
+        UpdateError::ManagedInstall(detail) => format!("externally managed install: {detail}"),
+        UpdateError::Io(io_err) => format!("I/O error: {io_err}"),
+        _ => err.to_string(),
+    }
+}
+
 pub async fn scan(services: Services, ctx: OpContext) -> Msg {
     let result = async {
         let engine = services.engine()?;
         let report = engine.scan(&ScanOptions::default(), &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         services.save_report(&report);
         anyhow::Ok(report)
     }
     .await;
-    Msg::Scanned {
-        result: result.map(Box::new).map_err(|e| text(&e)),
-        post_apply: None,
+    match result {
+        Ok(report) => Msg::Scanned {
+            result: Ok(Box::new(report)),
+            post_apply: None,
+        },
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Scanned {
+            result: Err(text(&err)),
+            post_apply: None,
+        },
     }
 }
 
@@ -351,6 +434,9 @@ pub async fn scan_after_apply(
     let result = async {
         let engine = services.engine()?;
         let report = engine.scan(&ScanOptions::default(), &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         services.save_report(&report);
         let regressions = before
             .as_ref()
@@ -367,6 +453,7 @@ pub async fn scan_after_apply(
             result: Ok(Box::new(report)),
             post_apply: Some((backup_id, regressions)),
         },
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
         Err(err) => Msg::Scanned {
             result: Err(text(&err)),
             post_apply: None,
@@ -378,10 +465,13 @@ pub async fn find_updates(services: Services, ctx: OpContext) -> Msg {
     let result = async {
         let engine = services.engine()?;
         let report = engine.scan(&ScanOptions::default(), &ctx).await?;
-        let only: &[SourceKind] = if services.settings.include_apps {
-            &[]
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
+        let mut only: Vec<SourceKind> = if services.settings.include_apps {
+            Vec::new()
         } else {
-            &[
+            vec![
                 SourceKind::WindowsUpdate,
                 SourceKind::LocalInfRepository,
                 SourceKind::Fwupd,
@@ -389,11 +479,21 @@ pub async fn find_updates(services: Services, ctx: OpContext) -> Msg {
                 SourceKind::UbuntuDrivers,
             ]
         };
-        let search = engine.find_updates(&report, only, &ctx).await;
+        if !only.is_empty() && services.settings.vendor_tools {
+            only.push(SourceKind::VendorTools);
+        }
+        let search = engine.find_updates(&report, &only, &ctx).await;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         anyhow::Ok((report, search))
     }
     .await;
-    Msg::Updates(result.map(Box::new).map_err(|e| text(&e)))
+    match result {
+        Ok(found) => Msg::Updates(Ok(Box::new(found))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Updates(Err(text(&err))),
+    }
 }
 
 /// Busca drivers exclusivamente na pasta `drivers/` do Kit de Formatação (100% offline, sem
@@ -406,13 +506,23 @@ pub async fn find_updates_restore_kit(
     let result = async {
         let engine = services.engine_with_options(true, Some(kit_drivers_dir))?;
         let report = engine.scan(&ScanOptions::default(), &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         let search = engine
             .find_updates(&report, &[SourceKind::LocalInfRepository], &ctx)
             .await;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         anyhow::Ok((report, search))
     }
     .await;
-    Msg::Updates(result.map(Box::new).map_err(|e| text(&e)))
+    match result {
+        Ok(found) => Msg::Updates(Ok(Box::new(found))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Updates(Err(text(&err))),
+    }
 }
 
 /// Linux: monta um plano para reinstalar pacotes da distro, Snaps e Flatpaks ausentes de um
@@ -422,11 +532,17 @@ pub async fn plan_restore_kit_linux(services: Services, kit: VerifiedKit, ctx: O
     let result = async {
         let engine = services.engine()?;
         let report = engine.scan(&ScanOptions::default(), &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         let backup_id = kit.manifest.id.clone();
         let Some(plan) = engine.plan_restore_kit_linux(&report, &kit)? else {
             return anyhow::Ok(None);
         };
         let preview = engine.preview(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         anyhow::Ok(Some(Planned {
             kind: PlanKind::RestoreKitLinux(backup_id),
             plan: UpdatePlan {
@@ -443,12 +559,13 @@ pub async fn plan_restore_kit_linux(services: Services, kit: VerifiedKit, ctx: O
     .await;
     match result {
         Ok(Some(planned)) => Msg::Planned(Ok(Box::new(planned))),
-        Ok(None) => Msg::Info(Ok(crate::i18n::tr(
+        Ok(None) => Msg::Info(Ok(tr(
             lang,
             "Todos os pacotes, Snaps e Flatpaks registrados no kit já estão instalados neste sistema.",
             "All packages, Snaps, and Flatpaks recorded in the kit are already installed on this system.",
         )
         .into())),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
         Err(err) => Msg::Planned(Err(text(&err))),
     }
 }
@@ -458,6 +575,9 @@ pub async fn plan_dkms_repair(services: Services, report: ScanReport, ctx: OpCon
         let engine = services.engine()?;
         let plan = engine.plan_dkms_repair(&report)?;
         let preview = engine.preview(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         anyhow::Ok(Planned {
             kind: PlanKind::RepairDkms,
             plan: UpdatePlan {
@@ -472,7 +592,11 @@ pub async fn plan_dkms_repair(services: Services, report: ScanReport, ctx: OpCon
         })
     }
     .await;
-    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
+    match result {
+        Ok(planned) => Msg::Planned(Ok(Box::new(planned))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
 }
 
 pub async fn plan_update(
@@ -487,6 +611,9 @@ pub async fn plan_update(
         let engine = services.engine_with_options(restore_mode, kit_inf_dir)?;
         let plan = engine.plan_update(&report, &selected)?;
         let preview = engine.preview_update(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         anyhow::Ok(Planned {
             kind: PlanKind::Update,
             plan,
@@ -495,7 +622,11 @@ pub async fn plan_update(
         })
     }
     .await;
-    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
+    match result {
+        Ok(planned) => Msg::Planned(Ok(Box::new(planned))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
 }
 
 /// Windows: drivers de terceiros; Linux: pacotes de driver e firmware atualizável.
@@ -530,16 +661,28 @@ fn backup_targets(report: &ScanReport) -> Vec<UpdateTarget> {
 }
 
 pub async fn plan_backup(services: Services, ctx: OpContext) -> Msg {
+    let lang = services.settings.language.resolve();
     let result = async {
         let engine = services.engine()?;
         let report = engine.scan(&ScanOptions::default(), &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         let targets = backup_targets(&report);
         anyhow::ensure!(
             !targets.is_empty(),
-            "nada para fazer backup (nenhum driver de terceiro ou pacote de driver encontrado)"
+            "{}",
+            tr(
+                lang,
+                "nada para fazer backup (nenhum driver de terceiro ou pacote de driver encontrado)",
+                "nothing to back up (no third-party drivers or driver packages found)"
+            )
         );
         let plan = engine.plan_backup(&report, &targets)?;
         let preview = engine.preview(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         anyhow::Ok(Planned {
             kind: PlanKind::Backup,
             plan: UpdatePlan {
@@ -554,19 +697,38 @@ pub async fn plan_backup(services: Services, ctx: OpContext) -> Msg {
         })
     }
     .await;
-    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
+    match result {
+        Ok(planned) => Msg::Planned(Ok(Box::new(planned))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
 }
 
 pub async fn plan_rollback(services: Services, id: BackupId, ctx: OpContext) -> Msg {
+    let lang = services.settings.language.resolve();
     let result = async {
         let store = FsBackupStore::new(&SystemPaths::native().backups);
-        let verified = store
-            .verify(&id)
-            .with_context(|| format!("o backup {id} não passou na conferência de SHA-256"))?;
+        let verified = store.verify(&id).with_context(|| {
+            format!(
+                "{} {id} {}",
+                tr(lang, "o backup", "backup"),
+                tr(
+                    lang,
+                    "não passou na conferência de SHA-256",
+                    "failed SHA-256 verification"
+                )
+            )
+        })?;
         let engine = services.engine()?;
         let report = engine.scan(&ScanOptions::default(), &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         let plan = engine.plan_rollback(&report, &verified)?;
         let preview = engine.preview(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         anyhow::Ok(Planned {
             kind: PlanKind::Rollback(id),
             plan: UpdatePlan {
@@ -581,7 +743,11 @@ pub async fn plan_rollback(services: Services, id: BackupId, ctx: OpContext) -> 
         })
     }
     .await;
-    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
+    match result {
+        Ok(planned) => Msg::Planned(Ok(Box::new(planned))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
 }
 
 pub async fn plan_delete_backups(
@@ -592,8 +758,14 @@ pub async fn plan_delete_backups(
     let result = async {
         let engine = services.engine()?;
         let report = engine.probe(&ctx).await?.into_minimal_report();
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         let plan = engine.plan_delete_backups(&report, &backups)?;
         let preview = engine.preview(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         anyhow::Ok(Planned {
             kind: PlanKind::DeleteBackups(backups),
             plan: UpdatePlan {
@@ -608,7 +780,11 @@ pub async fn plan_delete_backups(
         })
     }
     .await;
-    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
+    match result {
+        Ok(planned) => Msg::Planned(Ok(Box::new(planned))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
 }
 
 /// Parte elevada (um pedido de elevação) e, se ela terminar, os apps sem elevação.
@@ -635,9 +811,10 @@ pub async fn apply(services: Services, planned: Planned, ctx: OpContext) -> Msg 
         if let Some(plan) = &planned.plan.user {
             let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
             let runner = services.real_runner(&locator);
+            let data_dir = services.data_dir()?;
             outcome.user = Some(
                 engine
-                    .apply_user(plan, &*runner, Some(&services.data_dir()), &ctx)
+                    .apply_user(plan, &*runner, Some(&data_dir), &ctx)
                     .await?,
             );
         }
@@ -680,8 +857,14 @@ pub async fn plan_refresh(services: Services, ctx: OpContext) -> Msg {
     let result = async {
         let engine = services.engine()?;
         let report = engine.probe(&ctx).await?.into_minimal_report();
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         let plan = engine.plan_refresh_index(&report)?;
         let preview = engine.preview(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         anyhow::Ok(Planned {
             kind: PlanKind::Refresh,
             plan: UpdatePlan {
@@ -696,7 +879,11 @@ pub async fn plan_refresh(services: Services, ctx: OpContext) -> Msg {
         })
     }
     .await;
-    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
+    match result {
+        Ok(planned) => Msg::Planned(Ok(Box::new(planned))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
 }
 
 fn md_cell(s: &str) -> String {
@@ -869,21 +1056,40 @@ pub fn export_markdown_report(
 
 pub fn install_linux_desktop_shortcut(lang: ResolvedLang) -> Msg {
     let res: Result<String> = (|| {
-        let exe = std::env::var_os("APPIMAGE")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or(std::env::current_exe().context(tr(
+        let exe = match resolved_appimage_path() {
+            Some(path) => path,
+            None => std::env::current_exe().context(tr(
                 lang,
                 "executável atual não encontrado",
                 "current executable not found",
-            ))?);
-        let home = std::env::var_os("HOME").map(PathBuf::from).context(tr(
-            lang,
-            "variável HOME indisponível",
-            "HOME environment variable unavailable",
-        ))?;
-        let apps_dir = home.join(".local/share/applications");
-        let icons_dir = home.join(".local/share/icons/hicolor/scalable/apps");
+            ))?,
+        };
+        let exe_text = exe.to_string_lossy();
+        anyhow::ensure!(
+            !exe_text.chars().any(|c| matches!(c, '\n' | '\r' | '\0')),
+            "{}",
+            tr(
+                lang,
+                "caminho do executável contém caracteres de controle inválidos",
+                "executable path contains invalid control characters"
+            )
+        );
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|h| PathBuf::from(h).join(".local/share"))
+            })
+            .context(tr(
+                lang,
+                "variável HOME/XDG_DATA_HOME indisponível",
+                "HOME/XDG_DATA_HOME environment variable unavailable",
+            ))?;
+        let apps_dir = data_home.join("applications");
+        let icons_dir = data_home.join("icons/hicolor/scalable/apps");
         calango_core::fsutil::ensure_user_dir_nolink(&apps_dir)?;
         calango_core::fsutil::ensure_user_dir_nolink(&icons_dir)?;
         let icon_path = icons_dir.join("drivercalango.svg");
@@ -892,12 +1098,14 @@ pub fn install_linux_desktop_shortcut(lang: ResolvedLang) -> Msg {
             include_bytes!("../../../packaging/linux/drivercalango.svg"),
         )?;
         let desktop_path = apps_dir.join("drivercalango.desktop");
-        // Spec Freedesktop Desktop Entry: dentro de aspas, escapar `\`, `"`, `` ` ``, `$` e `%`.
+        // Spec Freedesktop Desktop Entry: primeiro escapa caracteres reservados no Exec (dentro
+        // de aspas: `"`, `` ` ``, `$`, `\`) e depois escapa `\` para o parser de string do .desktop.
         let mut exec_escaped = String::new();
-        for ch in exe.to_string_lossy().chars() {
+        for ch in exe_text.chars() {
             match ch {
-                '\\' | '"' | '`' | '$' => {
-                    exec_escaped.push('\\');
+                '\\' => exec_escaped.push_str(r"\\\\"),
+                '"' | '`' | '$' => {
+                    exec_escaped.push_str(r"\\");
                     exec_escaped.push(ch);
                 }
                 '%' => exec_escaped.push_str("%%"),
@@ -948,20 +1156,22 @@ pub fn pick_driver_folder(lang: ResolvedLang) -> Msg {
     Msg::FolderPicked(picked)
 }
 
-pub fn check_self_update(manual: bool) -> Msg {
+pub fn check_self_update(manual: bool, lang: ResolvedLang) -> Msg {
     let result =
         calango_updater::Updater::new(env!("CARGO_PKG_VERSION"), calango_updater::BinaryKind::Gui)
             .and_then(|u| {
                 let release = u.check()?;
                 Ok(release.map(|rel| {
-                    let can_install = u.can_install(&rel).map_err(|e| e.to_string());
+                    let can_install = u
+                        .can_install(&rel)
+                        .map_err(|e| format_update_error(&e, lang));
                     AvailableRelease {
                         release: rel,
                         can_install,
                     }
                 }))
             })
-            .map_err(|e| e.to_string());
+            .map_err(|e| format_update_error(&e, lang));
     Msg::SelfUpdate { manual, result }
 }
 
@@ -978,26 +1188,38 @@ pub fn open_folder(path: PathBuf, lang: ResolvedLang) -> Msg {
                 path.display()
             );
         }
+        let open_err = || {
+            format!(
+                "{} {}",
+                tr(lang, "falha ao abrir pasta", "failed to open folder"),
+                path.display()
+            )
+        };
         #[cfg(target_os = "windows")]
         {
-            std::process::Command::new("explorer.exe")
+            let explorer = PathBuf::from(SystemPaths::trusted_windows_dir(
+                std::env::var("SystemRoot").ok(),
+                r"C:\Windows",
+            ))
+            .join("explorer.exe");
+            std::process::Command::new(explorer)
                 .arg(&path)
                 .spawn()
-                .with_context(|| format!("failed to open {}", path.display()))?;
+                .with_context(open_err)?;
         }
         #[cfg(target_os = "macos")]
         {
             std::process::Command::new("open")
                 .arg(&path)
                 .spawn()
-                .with_context(|| format!("failed to open {}", path.display()))?;
+                .with_context(open_err)?;
         }
         #[cfg(all(unix, not(target_os = "macos")))]
         {
             std::process::Command::new("xdg-open")
                 .arg(&path)
                 .spawn()
-                .with_context(|| format!("failed to open {}", path.display()))?;
+                .with_context(open_err)?;
         }
         Ok(format!(
             "{} {}",
@@ -1010,6 +1232,7 @@ pub fn open_folder(path: PathBuf, lang: ResolvedLang) -> Msg {
 
 pub fn install_self_update(
     release: calango_updater::Release,
+    lang: ResolvedLang,
     tx: Sender<Msg>,
     egui: eframe::egui::Context,
 ) -> Msg {
@@ -1021,7 +1244,7 @@ pub fn install_self_update(
                     egui.request_repaint();
                 })
             })
-            .map_err(|e| e.to_string()),
+            .map_err(|e| format_update_error(&e, lang)),
     )
 }
 
@@ -1051,10 +1274,15 @@ pub async fn schedule_enable(
     interval: ScheduleInterval,
     ctx: OpContext,
 ) -> Msg {
+    let lang = services.settings.language.resolve();
     let res = async {
         let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
         let runner = services.real_runner(&locator);
-        let exe = std::env::current_exe().context("executável atual não encontrado")?;
+        let exe = std::env::current_exe().context(tr(
+            lang,
+            "executável atual não encontrado",
+            "current executable not found",
+        ))?;
         let cli_exe = schedule::resolve_cli_binary(&exe)?;
         Ok::<_, anyhow::Error>(schedule::enable(&*runner, &cli_exe, interval, &ctx).await?)
     }
@@ -1079,19 +1307,33 @@ pub async fn schedule_disable(services: Services, ctx: OpContext) -> Msg {
 pub async fn list_driver_store(services: Services, ctx: OpContext) -> Msg {
     let res = async {
         let engine = services.engine()?;
-        anyhow::Ok(engine.list_driver_store(&ctx).await?)
+        let list = engine.list_driver_store(&ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
+        anyhow::Ok(list)
     }
     .await;
-    Msg::DriverStore(res.map_err(|e| text(&e)))
+    match res {
+        Ok(list) => Msg::DriverStore(Ok(list)),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::DriverStore(Err(text(&err))),
+    }
 }
 
 pub async fn plan_cleanup(services: Services, packages: Vec<OemInf>, ctx: OpContext) -> Msg {
     let result = async {
         let engine = services.engine()?;
         let report = engine.probe(&ctx).await?.into_minimal_report();
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         let names: Vec<String> = packages.iter().map(ToString::to_string).collect();
         let plan = engine.plan_cleanup(&report, &packages)?;
         let preview = engine.preview(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
         anyhow::Ok(Planned {
             kind: PlanKind::Cleanup(names),
             plan: UpdatePlan {
@@ -1106,7 +1348,11 @@ pub async fn plan_cleanup(services: Services, packages: Vec<OemInf>, ctx: OpCont
         })
     }
     .await;
-    Msg::Planned(result.map(Box::new).map_err(|e| text(&e)))
+    match result {
+        Ok(planned) => Msg::Planned(Ok(Box::new(planned))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
 }
 
 pub fn compute_diff(user_paths: Option<UserPaths>, current: ScanReport, lang: ResolvedLang) -> Msg {
@@ -1132,10 +1378,25 @@ pub fn compute_diff(user_paths: Option<UserPaths>, current: ScanReport, lang: Re
                 )
             );
         };
-        let bytes = calango_core::fsutil::read_limited(&chosen, 32 * 1024 * 1024)
-            .with_context(|| format!("failed to read {}", chosen.display()))?;
-        let previous: ScanReport = serde_json::from_slice(&bytes)
-            .with_context(|| format!("invalid previous scan at {}", chosen.display()))?;
+        let bytes =
+            calango_core::fsutil::read_limited(&chosen, 32 * 1024 * 1024).with_context(|| {
+                format!(
+                    "{} {}",
+                    tr(lang, "falha ao ler", "failed to read"),
+                    chosen.display()
+                )
+            })?;
+        let previous: ScanReport = serde_json::from_slice(&bytes).with_context(|| {
+            format!(
+                "{} {}",
+                tr(
+                    lang,
+                    "scan anterior inválido em",
+                    "invalid previous scan at"
+                ),
+                chosen.display()
+            )
+        })?;
         if previous.id == current.id {
             anyhow::bail!(
                 "{}",
@@ -1178,8 +1439,12 @@ pub fn export_backup_kit(
         } else {
             dest.join(format!("DriverCalango-Kit-{id}"))
         };
-        let summary = export_kit(&store, &id, &target, report.as_ref())
-            .with_context(|| format!("failed to export backup {id}"))?;
+        let summary = export_kit(&store, &id, &target, report.as_ref()).with_context(|| {
+            format!(
+                "{} {id}",
+                tr(lang, "falha ao exportar backup", "failed to export backup")
+            )
+        })?;
         Ok(format!(
             "{} {} ({} {}, {} {}).",
             tr(
@@ -1298,24 +1563,25 @@ fn dir_size_bytes(root: &std::path::Path) -> u64 {
     total
 }
 
-pub fn pick_and_verify_kit(lang: ResolvedLang) -> Msg {
+pub fn pick_kit_folder(lang: ResolvedLang) -> Msg {
     let title = tr(
         lang,
         "Selecione a pasta do Kit de Formatação (contendo manifest.json)",
         "Select the Formatting Kit folder (containing manifest.json)",
     );
-    let Some(dir) = pick_native_folder(title) else {
-        return Msg::KitVerified(Ok(None));
-    };
-    verify_kit_dir(dir)
+    Msg::KitFolderPicked(pick_native_folder(title))
 }
 
-pub fn verify_kit_dir(dir: PathBuf) -> Msg {
-    Msg::KitVerified(
-        verify_kit(&dir)
-            .map(|kit| Some(Box::new(kit)))
-            .map_err(|e| text(&e.into())),
-    )
+pub async fn verify_kit_dir_async(dir: PathBuf, ctx: OpContext) -> Msg {
+    let res = tokio::task::spawn_blocking(move || verify_kit(&dir)).await;
+    if ctx.cancel.is_cancelled() {
+        return Msg::Cancelled;
+    }
+    match res {
+        Ok(Ok(kit)) => Msg::KitVerified(Ok(Some(Box::new(kit)))),
+        Ok(Err(err)) => Msg::KitVerified(Err(text(&err.into()))),
+        Err(err) => Msg::TaskPanicked(format!("background worker panicked: {err}")),
+    }
 }
 
 /// Prepara arquivos ou pastas arrastados para a janela (Drag & Drop de `.zip`/`.cab`/`.inf`),
@@ -1323,19 +1589,30 @@ pub fn verify_kit_dir(dir: PathBuf) -> Msg {
 pub fn stage_dropped_drivers(
     user_paths: Option<&UserPaths>,
     dropped: &[PathBuf],
+    lang: ResolvedLang,
 ) -> std::result::Result<PathBuf, String> {
     const MAX_ARCHIVES: usize = 20;
     const MAX_ARCHIVE_BYTES: u64 = 1024 * 1024 * 1024;
     const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
     if dropped.is_empty() {
-        return Err("nenhum arquivo recebido".into());
+        return Err(tr(lang, "nenhum arquivo recebido", "no files received").into());
     }
     if dropped.len() == 1 {
-        let meta = std::fs::symlink_metadata(&dropped[0])
-            .map_err(|e| format!("não foi possível inspecionar {}: {e}", dropped[0].display()))?;
+        let meta = std::fs::symlink_metadata(&dropped[0]).map_err(|e| {
+            format!(
+                "{} {}: {e}",
+                tr(lang, "não foi possível inspecionar", "failed to inspect"),
+                dropped[0].display()
+            )
+        })?;
         if calango_core::fsutil::is_link(&meta) {
-            return Err("links simbólicos e junções são recusados por segurança".into());
+            return Err(tr(
+                lang,
+                "links simbólicos e junções são recusados por segurança",
+                "symbolic links and junctions are rejected for security",
+            )
+            .into());
         }
         if meta.is_dir() {
             return Ok(dropped[0].clone());
@@ -1362,7 +1639,12 @@ pub fn stage_dropped_drivers(
         };
         if calango_core::fsutil::is_link(&meta) {
             return Err(format!(
-                "link simbólico recusado por segurança: {}",
+                "{}: {}",
+                tr(
+                    lang,
+                    "link simbólico recusado por segurança",
+                    "symbolic link rejected for security"
+                ),
                 path.display()
             ));
         }
@@ -1400,7 +1682,12 @@ pub fn stage_dropped_drivers(
         };
         if calango_core::fsutil::is_link(&meta) {
             return Err(format!(
-                "link simbólico recusado por segurança: {}",
+                "{}: {}",
+                tr(
+                    lang,
+                    "link simbólico recusado por segurança",
+                    "symbolic link rejected for security"
+                ),
                 path.display()
             ));
         }
@@ -1411,66 +1698,169 @@ pub fn stage_dropped_drivers(
         {
             if meta.len() > MAX_ARCHIVE_BYTES {
                 return Err(format!(
-                    "{} excede o limite de 1 GiB por arquivo",
-                    path.display()
+                    "{} {}",
+                    path.display(),
+                    tr(
+                        lang,
+                        "excede o limite de 1 GiB por arquivo",
+                        "exceeds the 1 GiB per-file limit"
+                    )
                 ));
             }
             total_bytes = total_bytes.saturating_add(meta.len());
             if total_bytes > MAX_TOTAL_BYTES {
-                return Err("conjunto de arquivos arrastados excede o limite de 2 GiB".into());
+                return Err(tr(
+                    lang,
+                    "conjunto de arquivos arrastados excede o limite de 2 GiB",
+                    "dropped files exceed the 2 GiB total limit",
+                )
+                .into());
             }
             archives.push(path);
             if archives.len() > MAX_ARCHIVES {
                 return Err(format!(
-                    "muitos arquivos arrastados de uma vez (máximo {MAX_ARCHIVES})"
+                    "{} ({MAX_ARCHIVES})",
+                    tr(
+                        lang,
+                        "muitos arquivos arrastados de uma vez; máximo",
+                        "too many dropped files at once; maximum"
+                    )
                 ));
             }
         }
     }
     if archives.is_empty() {
-        return Err(
-            "formato não suportado: arraste uma pasta ou arquivo .inf, .zip ou .cab oficial".into(),
-        );
+        return Err(tr(
+            lang,
+            "formato não suportado: arraste uma pasta ou arquivo .inf, .zip ou .cab oficial",
+            "unsupported format: drop an official folder or .inf, .zip, or .cab file",
+        )
+        .into());
     }
 
     let base = user_paths
         .map(|p| p.cache.join("dropped-drivers"))
         .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-dropped"));
     if let Some(parent) = base.parent() {
-        calango_core::fsutil::ensure_user_dir_nolink(parent)
-            .map_err(|e| format!("falha ao preparar pasta de cache: {e}"))?;
+        calango_core::fsutil::ensure_user_dir_nolink(parent).map_err(|e| {
+            format!(
+                "{}: {e}",
+                tr(
+                    lang,
+                    "falha ao preparar pasta de cache",
+                    "failed to prepare cache folder"
+                )
+            )
+        })?;
     }
     let _ = calango_core::fsutil::remove_tree(&base);
-    calango_core::fsutil::create_dir_checked(&base, true)
-        .map_err(|e| format!("falha ao preparar pasta temporária: {e}"))?;
+    calango_core::fsutil::create_dir_checked(&base, true).map_err(|e| {
+        format!(
+            "{}: {e}",
+            tr(
+                lang,
+                "falha ao preparar pasta temporária",
+                "failed to prepare temporary folder"
+            )
+        )
+    })?;
     let mut copied_total = 0u64;
+    let mut copied_count = 0usize;
     for (idx, src) in archives.into_iter().enumerate() {
         let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        let mut dst = base.join(name);
-        if dst.exists() {
-            dst = base.join(format!("{idx:02}-{name}"));
-        }
-        let input = calango_core::fsutil::open_nofollow(src)
-            .map_err(|e| format!("não foi possível ler {}: {e}", src.display()))?;
+        let dst = base.join(format!("{idx:02}-{name}"));
+        let input = calango_core::fsutil::open_nofollow(src).map_err(|e| {
+            format!(
+                "{} {}: {e}",
+                tr(lang, "não foi possível ler", "failed to read"),
+                src.display()
+            )
+        })?;
         let mut bounded = input.take(MAX_ARCHIVE_BYTES + 1);
-        let mut output = calango_core::fsutil::create_file_nofollow(&dst)
-            .map_err(|e| format!("não foi possível criar {}: {e}", dst.display()))?;
-        let copied = std::io::copy(&mut bounded, &mut output)
-            .map_err(|e| format!("não foi possível copiar {}: {e}", src.display()))?;
+        let mut output = calango_core::fsutil::create_file_nofollow(&dst).map_err(|e| {
+            format!(
+                "{} {}: {e}",
+                tr(lang, "não foi possível criar", "failed to create"),
+                dst.display()
+            )
+        })?;
+        let copied = std::io::copy(&mut bounded, &mut output).map_err(|e| {
+            format!(
+                "{} {}: {e}",
+                tr(lang, "não foi possível copiar", "failed to copy"),
+                src.display()
+            )
+        })?;
         if copied > MAX_ARCHIVE_BYTES {
             let _ = calango_core::fsutil::remove_tree(&base);
             return Err(format!(
-                "{} excede o limite de 1 GiB durante a cópia",
-                src.display()
+                "{} {}",
+                src.display(),
+                tr(
+                    lang,
+                    "excede o limite de 1 GiB durante a cópia",
+                    "exceeded the 1 GiB limit while copying"
+                )
             ));
         }
         copied_total = copied_total.saturating_add(copied);
         if copied_total > MAX_TOTAL_BYTES {
             let _ = calango_core::fsutil::remove_tree(&base);
-            return Err("conjunto de arquivos arrastados excede o limite de 2 GiB".into());
+            return Err(tr(
+                lang,
+                "conjunto de arquivos arrastados excede o limite de 2 GiB",
+                "dropped files exceed the 2 GiB total limit",
+            )
+            .into());
         }
+        copied_count += 1;
+    }
+    if copied_count == 0 {
+        let _ = calango_core::fsutil::remove_tree(&base);
+        return Err(tr(
+            lang,
+            "nenhum arquivo com nome válido pôde ser preparado",
+            "no archive with a valid filename could be staged",
+        )
+        .into());
     }
     Ok(base)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stage_dropped_drivers_never_collides_on_duplicate_basenames() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d1 = tmp.path().join("a");
+        let d2 = tmp.path().join("b");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        let f1 = d1.join("driver.zip");
+        let f2 = d2.join("driver.zip");
+        std::fs::write(&f1, b"archive-one").unwrap();
+        std::fs::write(&f2, b"archive-two").unwrap();
+        let cache = tmp.path().join("cache");
+        let user_paths = UserPaths {
+            config: tmp.path().join("cfg"),
+            data: tmp.path().join("data"),
+            cache,
+            logs: tmp.path().join("logs"),
+            audit: tmp.path().join("audit"),
+        };
+        let staged = stage_dropped_drivers(Some(&user_paths), &[f1, f2], ResolvedLang::EnUs)
+            .expect("should stage both duplicate-named archives");
+        assert_eq!(
+            std::fs::read(staged.join("00-driver.zip")).unwrap(),
+            b"archive-one"
+        );
+        assert_eq!(
+            std::fs::read(staged.join("01-driver.zip")).unwrap(),
+            b"archive-two"
+        );
+    }
 }
