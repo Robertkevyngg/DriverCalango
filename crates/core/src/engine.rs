@@ -1052,6 +1052,136 @@ impl Engine {
         self.build_plan(report, id, actions).map(Some)
     }
 
+    /// Monta um plano para instalar os pacotes/aplicativos ausentes em relação a um
+    /// [`crate::profile::MachineProfile`] (sempre via canais oficiais e com backup obrigatório
+    /// antes de qualquer ação elevada). Retorna `Ok(None)` quando nada compatível está ausente.
+    pub fn plan_profile_sync(
+        &self,
+        report: &ScanReport,
+        profile: &crate::profile::MachineProfile,
+    ) -> Result<Option<UpdatePlan>> {
+        use std::collections::BTreeSet;
+
+        use crate::plan::{PackageSpec, UserAction};
+        use crate::validate::{FlatpakRef, SnapName, WingetId};
+
+        if profile.platform != self.backend.platform() {
+            return Err(CoreError::Policy(format!(
+                "este perfil foi exportado no {} e não pode ser aplicado no {}",
+                profile.platform,
+                self.backend.platform()
+            )));
+        }
+
+        let diff = crate::profile::compare_profile(profile, report);
+        let mut elevated_actions: Vec<PrivilegedAction> = Vec::new();
+        let mut elevated_targets: Vec<UpdateTarget> = Vec::new();
+        let mut user_actions: Vec<UserPlannedAction> = Vec::new();
+
+        match self.backend.platform() {
+            Platform::Linux => {
+                let current_manager = report
+                    .system
+                    .distro
+                    .as_ref()
+                    .filter(|d| !d.immutable)
+                    .and_then(|d| d.package_manager);
+                if let Some(manager) = current_manager
+                    && profile.package_manager.is_none_or(|pm| pm == manager)
+                {
+                    let mut seen = BTreeSet::new();
+                    let mut pkgs = Vec::new();
+                    for pkg in &diff.missing_packages {
+                        if let Ok(name) = PackageName::from_str(&pkg.name)
+                            && seen.insert(name.clone())
+                        {
+                            pkgs.push(PackageSpec {
+                                name,
+                                version: None,
+                            });
+                            elevated_targets.push(UpdateTarget::Package {
+                                name: pkg.name.clone(),
+                            });
+                        }
+                    }
+                    if !pkgs.is_empty() {
+                        elevated_actions.push(PrivilegedAction::Linux(
+                            LinuxAction::InstallPackages {
+                                manager,
+                                packages: pkgs,
+                            },
+                        ));
+                    }
+                }
+                for app in &diff.missing_apps {
+                    if let Some(snap_raw) = app.id.strip_prefix("snap:")
+                        && report.capabilities.has(Tool::Snap)
+                        && let Ok(snap) = SnapName::from_str(snap_raw)
+                    {
+                        elevated_actions.push(PrivilegedAction::Linux(LinuxAction::SnapInstall {
+                            snaps: vec![snap],
+                        }));
+                        elevated_targets.push(UpdateTarget::App { id: app.id.clone() });
+                    } else if let Some(fp_raw) = app.id.strip_prefix("flatpak:system:")
+                        && report.capabilities.has(Tool::Flatpak)
+                        && let Ok(flatpak_ref) = FlatpakRef::from_str(fp_raw)
+                    {
+                        elevated_actions.push(PrivilegedAction::Linux(
+                            LinuxAction::FlatpakInstall {
+                                flatpak_ref,
+                                remote: None,
+                            },
+                        ));
+                        elevated_targets.push(UpdateTarget::App { id: app.id.clone() });
+                    }
+                }
+            }
+            Platform::Windows => {
+                if report.capabilities.has(Tool::Winget) {
+                    let mut seen = BTreeSet::new();
+                    for app in &diff.missing_apps {
+                        if let Some(raw_id) = app.id.strip_prefix("winget:")
+                            && let Ok(id) = WingetId::from_str(raw_id)
+                            && seen.insert(id.clone())
+                        {
+                            user_actions.push(UserPlannedAction {
+                                id: u32::try_from(user_actions.len()).unwrap_or(u32::MAX),
+                                target: None,
+                                action: UserAction::WingetInstall { id },
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if elevated_actions.is_empty() && user_actions.is_empty() {
+            return Ok(None);
+        }
+
+        let elevated = if elevated_actions.is_empty() {
+            None
+        } else {
+            let id = PlanId(Uuid::now_v7());
+            let slot = slot_name(Timestamp::now(), id)?;
+            let backup = self.backend.plan_backup(report, &elevated_targets, &slot)?;
+            let actions = self
+                .retention_action()
+                .into_iter()
+                .chain(backup)
+                .map(|a| (a, None))
+                .chain(elevated_actions.into_iter().map(|a| (a, None)));
+            Some(self.build_plan(report, id, actions)?)
+        };
+        let user = (!user_actions.is_empty()).then(|| UserPlan {
+            schema_version: SCHEMA_VERSION,
+            id: PlanId(Uuid::now_v7()),
+            created_at: Timestamp::now(),
+            actions: user_actions,
+        });
+        Ok(Some(UpdatePlan { elevated, user }))
+    }
+
     /// Linux: módulos DKMS que não estão compilados/instalados para o kernel atual.
     pub fn broken_dkms_modules(report: &ScanReport) -> &[String] {
         &report.inventory.broken_dkms_modules
@@ -1994,6 +2124,48 @@ mod tests {
         assert!(plan.actions.iter().any(|a| matches!(
             a.action,
             PrivilegedAction::Linux(LinuxAction::RemoveOldKernels { .. })
+        )));
+    }
+
+    #[tokio::test]
+    async fn profile_sync_plans_missing_packages_and_apps_with_backup() {
+        let engine = Engine::new(
+            Arc::new(laptop_backend(
+                Arc::new(DryRunRunner::new(Arc::new(laptop_runner()))),
+                FixedToolLocator::all(),
+            )),
+            EngineConfig::default(),
+        );
+        let ctx = OpContext::detached();
+        let report = engine.scan(&ScanOptions::default(), &ctx).await.unwrap();
+        let mut profile = crate::profile::MachineProfile::from_report(&report, Some("Base".into()));
+        profile
+            .driver_packages
+            .push(crate::profile::ProfilePackage {
+                name: "nvidia-driver-560".into(),
+                version: "560.35-1".into(),
+            });
+        profile.applications.push(crate::profile::ProfileApp {
+            id: "snap:vlc".into(),
+            name: "vlc".into(),
+            version: Some("3.0.20".into()),
+        });
+        let plan = engine
+            .plan_profile_sync(&report, &profile)
+            .unwrap()
+            .expect("deve planejar itens ausentes do perfil");
+        let elevated = plan.elevated.expect("plano elevado no Linux");
+        assert!(elevated.actions.iter().any(|a| matches!(
+            a.action,
+            PrivilegedAction::Common(CommonAction::CommitBackup { .. })
+        )));
+        assert!(elevated.actions.iter().any(|a| matches!(
+            a.action,
+            PrivilegedAction::Linux(LinuxAction::InstallPackages { .. })
+        )));
+        assert!(elevated.actions.iter().any(|a| matches!(
+            a.action,
+            PrivilegedAction::Linux(LinuxAction::SnapInstall { .. })
         )));
     }
 }

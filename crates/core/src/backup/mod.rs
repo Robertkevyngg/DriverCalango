@@ -338,6 +338,67 @@ pub trait BackupStore: Send + Sync + fmt::Debug {
     fn prune(&self, policy: &RetentionPolicy) -> Result<Vec<BackupId>>;
 }
 
+/// Estado de integridade de um backup individual após verificação SHA-256 em lote.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupHealthEntry {
+    pub id: BackupId,
+    pub created_at: Timestamp,
+    pub total_bytes: u64,
+    pub entries: usize,
+    pub intact: bool,
+    pub verified_files: usize,
+    pub error: Option<String>,
+}
+
+/// Resultado da verificação SHA-256 em lote de todos os backups do repositório.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BackupAuditSummary {
+    pub total_backups: usize,
+    pub intact_count: usize,
+    pub corrupt_count: usize,
+    pub total_bytes: u64,
+    pub entries: Vec<BackupHealthEntry>,
+}
+
+/// Verifica a integridade SHA-256 de todos os backups publicados no `store`.
+pub fn verify_all_backups(store: &dyn BackupStore) -> Result<BackupAuditSummary> {
+    let summaries = store.list()?;
+    let mut audit = BackupAuditSummary {
+        total_backups: summaries.len(),
+        ..BackupAuditSummary::default()
+    };
+    for s in summaries {
+        audit.total_bytes = audit.total_bytes.saturating_add(s.total_bytes);
+        match store.verify(&s.id) {
+            Ok(verified) => {
+                audit.intact_count += 1;
+                audit.entries.push(BackupHealthEntry {
+                    id: s.id,
+                    created_at: s.created_at,
+                    total_bytes: s.total_bytes,
+                    entries: s.entries,
+                    intact: true,
+                    verified_files: verified.get().file_count(),
+                    error: None,
+                });
+            }
+            Err(err) => {
+                audit.corrupt_count += 1;
+                audit.entries.push(BackupHealthEntry {
+                    id: s.id,
+                    created_at: s.created_at,
+                    total_bytes: s.total_bytes,
+                    entries: s.entries,
+                    intact: false,
+                    verified_files: 0,
+                    error: Some(err.to_string()),
+                });
+            }
+        }
+    }
+    Ok(audit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::is_safe_relative;
@@ -372,5 +433,86 @@ mod tests {
                 "esperava rejeitar caminho inseguro: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn verify_all_backups_detects_intact_and_corrupted_slots() {
+        use std::str::FromStr;
+
+        use jiff::Timestamp;
+        use uuid::Uuid;
+
+        use super::*;
+        use crate::model::{HostFingerprint, Platform, SCHEMA_VERSION, SystemInfo, UpdateTarget};
+        use crate::plan::PlanId;
+        use crate::validate::{BackupSlotName, PackageName};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = FsBackupStore::new(tmp.path());
+
+        let make_slot = |name: &str| {
+            let slot_name = BackupSlotName::from_str(name).unwrap();
+            let slot = store.begin(&slot_name).unwrap();
+            std::fs::write(slot.staging_dir.join("sample.inf"), b"driver-data").unwrap();
+            let (sha, size) =
+                crate::fsutil::sha256_file(&slot.staging_dir.join("sample.inf")).unwrap();
+            let manifest = BackupManifest {
+                schema_version: SCHEMA_VERSION,
+                id: BackupId(slot_name),
+                plan_id: PlanId(Uuid::now_v7()),
+                created_at: Timestamp::now(),
+                system: SystemInfo {
+                    platform: Platform::Linux,
+                    os_name: "Ubuntu".into(),
+                    os_version: "24.04".into(),
+                    kernel: None,
+                    arch: "x86_64".into(),
+                    distro: None,
+                    elevated: false,
+                    host: HostFingerprint::from_raw("m", "b"),
+                },
+                restore_point: RestorePointStatus::NotApplicable,
+                entries: vec![BackupEntry {
+                    target: UpdateTarget::Package {
+                        name: "linux-firmware".into(),
+                    },
+                    content: BackupContent::PackageVersions {
+                        manager: PackageManagerKind::Apt,
+                        packages: vec![PackageSpec {
+                            name: PackageName::from_str("linux-firmware").unwrap(),
+                            version: None,
+                        }],
+                    },
+                    files: vec![BackupFile {
+                        path: PathBuf::from("sample.inf"),
+                        sha256: sha,
+                        size,
+                    }],
+                }],
+            };
+            store.commit(slot, &manifest).unwrap()
+        };
+
+        let ok_id = make_slot("20261127T120000Z-00000001");
+        let bad_id = make_slot("20261127T120100Z-00000002");
+        // Adultera o arquivo do segundo backup para simular corrupção em disco.
+        std::fs::write(
+            tmp.path().join(bad_id.0.as_str()).join("sample.inf"),
+            b"corrupted!!",
+        )
+        .unwrap();
+
+        let summary = verify_all_backups(&store).unwrap();
+        assert_eq!(summary.total_backups, 2);
+        assert_eq!(summary.intact_count, 1);
+        assert_eq!(summary.corrupt_count, 1);
+        assert_eq!(summary.total_bytes, 22);
+        assert!(summary.entries.iter().any(|e| e.id == ok_id && e.intact));
+        assert!(
+            summary
+                .entries
+                .iter()
+                .any(|e| e.id == bad_id && !e.intact && e.error.is_some())
+        );
     }
 }

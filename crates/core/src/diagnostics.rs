@@ -10,7 +10,8 @@ use serde::{Deserialize, Serialize};
 use crate::diff::ScanDiff;
 use crate::engine::UpdateSearch;
 use crate::model::{
-    Bus, DeviceClass, DeviceId, DeviceStatus, DriverOrigin, RiskLevel, ScanReport, SourceKind,
+    Bus, DeviceClass, DeviceId, DeviceStatus, DriverOrigin, Platform, RiskLevel, ScanReport,
+    SourceKind,
 };
 
 /// Explicação amigável para códigos `ConfigManagerErrorCode` do Gerenciador de Dispositivos (Windows).
@@ -216,6 +217,288 @@ pub fn detect_regressions(diff: &ScanDiff, current: &ScanReport) -> Vec<Regressi
             });
         }
     }
+    findings
+}
+
+/// Severidade de um achado do diagnóstico proativo de saúde.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HealthSeverity {
+    Info,
+    Warn,
+    Critical,
+}
+
+/// Achado proativo do diagnóstico de saúde do sistema (CLI `doctor`/`scan` e aba Visão Geral da GUI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthFinding {
+    pub id: String,
+    pub severity: HealthSeverity,
+    pub title_pt: String,
+    pub title_en: String,
+    pub detail_pt: String,
+    pub detail_en: String,
+    pub recommendation_pt: String,
+    pub recommendation_en: String,
+}
+
+fn fmt_size_bytes(bytes: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.1} GiB", bytes as f64 / GIB as f64)
+    } else {
+        format!("{} MiB", bytes / MIB)
+    }
+}
+
+/// Analisa o [`ScanReport`] e devolve achados acionáveis de saúde do sistema (GPU com driver
+/// genérico, hardware crítico em erro/sem driver, DKMS quebrado, Secure Boot sem MOK,
+/// drivers antigos, pouco espaço em disco ou em `/boot` e reinício pendente).
+pub fn run_health_diagnostics(report: &ScanReport) -> Vec<HealthFinding> {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    const MIB: u64 = 1024 * 1024;
+
+    let mut findings = Vec::new();
+    let mut reported_generic_gpu = std::collections::BTreeSet::new();
+
+    // 1. GPU usando driver genérico de fallback ou sem aceleração de vídeo.
+    for dev in &report.inventory.devices {
+        if dev.class != DeviceClass::Display || dev.status == DeviceStatus::Disabled {
+            continue;
+        }
+        let name_lower = dev.name.to_ascii_lowercase();
+        let drv_name = dev
+            .driver
+            .as_ref()
+            .map(|d| d.name.to_ascii_lowercase())
+            .unwrap_or_default();
+        let drv_mod = dev
+            .driver
+            .as_ref()
+            .and_then(|d| d.module.as_deref())
+            .map(str::to_ascii_lowercase)
+            .unwrap_or_default();
+
+        let is_win_generic = report.system.platform == Platform::Windows
+            && (name_lower.contains("microsoft basic display")
+                || name_lower.contains("standard vga")
+                || drv_name.contains("basicdisplay")
+                || drv_name.contains("vgapnp"));
+        let is_linux_generic = report.system.platform == Platform::Linux
+            && dev.bus == Bus::Pci
+            && (dev.status == DeviceStatus::NoDriver
+                || matches!(
+                    drv_mod.as_str(),
+                    "simpledrm" | "vesafb" | "efifb" | "vga16fb"
+                )
+                || matches!(
+                    drv_name.as_str(),
+                    "simpledrm" | "vesafb" | "efifb" | "vga16fb"
+                ));
+
+        if is_win_generic || is_linux_generic {
+            reported_generic_gpu.insert(dev.id.0.clone());
+            findings.push(HealthFinding {
+                id: format!("generic-gpu:{}", dev.id.0),
+                severity: HealthSeverity::Critical,
+                title_pt: format!("GPU com driver genérico/ausente ({})", dev.name),
+                title_en: format!("GPU using generic/missing driver ({})", dev.name),
+                detail_pt: "A placa de vídeo está sem aceleração oficial (desempenho reduzido e resolução limitada).".into(),
+                detail_en: "Display adapter is running without its official accelerated driver (reduced performance/resolution).".into(),
+                recommendation_pt: "Verifique atualizações nos canais oficiais ou use 'Encontrar driver' para baixar o driver oficial da GPU.".into(),
+                recommendation_en: "Check official update channels or use 'Find driver' to download the official GPU driver.".into(),
+            });
+        }
+    }
+
+    // 2. Hardware crítico com erro ou sem driver.
+    for dev in &report.inventory.devices {
+        let critical = matches!(
+            dev.class,
+            DeviceClass::Display
+                | DeviceClass::Network
+                | DeviceClass::Wireless
+                | DeviceClass::Bluetooth
+                | DeviceClass::Audio
+                | DeviceClass::Storage
+        );
+        if !critical || reported_generic_gpu.contains(&dev.id.0) {
+            continue;
+        }
+        match dev.status {
+            DeviceStatus::Error { code: 14 } => {}
+            DeviceStatus::Error { code } => {
+                let pt_hint = windows_error_explanation(code, true)
+                    .unwrap_or("Dispositivo reportou falha no sistema operacional.");
+                let en_hint = windows_error_explanation(code, false)
+                    .unwrap_or("Device reported an OS error.");
+                findings.push(HealthFinding {
+                    id: format!("device-error:{}", dev.id.0),
+                    severity: HealthSeverity::Critical,
+                    title_pt: format!("{} em erro (código {code})", dev.name),
+                    title_en: format!("{} reporting error (code {code})", dev.name),
+                    detail_pt: pt_hint.into(),
+                    detail_en: en_hint.into(),
+                    recommendation_pt: "Procure uma atualização oficial ou restaure o último backup verificado.".into(),
+                    recommendation_en: "Check for an official driver update or roll back to the last verified backup.".into(),
+                });
+            }
+            DeviceStatus::NoDriver => {
+                findings.push(HealthFinding {
+                    id: format!("device-nodriver:{}", dev.id.0),
+                    severity: HealthSeverity::Warn,
+                    title_pt: format!("{} sem driver instalado", dev.name),
+                    title_en: format!("{} has no driver installed", dev.name),
+                    detail_pt: format!(
+                        "O dispositivo ({}) não possui driver vinculado no momento.",
+                        format_device_class(&dev.class)
+                    ),
+                    detail_en: "This critical hardware device currently has no bound driver."
+                        .into(),
+                    recommendation_pt: "Busque atualizações oficiais ou abra 'Encontrar driver'."
+                        .into(),
+                    recommendation_en: "Check official updates or open 'Find driver'.".into(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // 3. Módulos DKMS quebrados no Linux.
+    if !report.inventory.broken_dkms_modules.is_empty() {
+        let joined = report.inventory.broken_dkms_modules.join(", ");
+        findings.push(HealthFinding {
+            id: "broken-dkms".into(),
+            severity: HealthSeverity::Critical,
+            title_pt: format!(
+                "{} módulo(s) DKMS ausente(s) no kernel atual",
+                report.inventory.broken_dkms_modules.len()
+            ),
+            title_en: format!(
+                "{} DKMS module(s) missing for current kernel",
+                report.inventory.broken_dkms_modules.len()
+            ),
+            detail_pt: format!("Módulos afetados: {joined}."),
+            detail_en: format!("Affected modules: {joined}."),
+            recommendation_pt:
+                "Execute o reparo automático (`calango dkms-repair` ou botão Reparar DKMS na GUI)."
+                    .into(),
+            recommendation_en:
+                "Run automatic repair (`calango dkms-repair` or Repair DKMS in the GUI).".into(),
+        });
+    }
+
+    // 4. Linux: Secure Boot + módulo fora da árvore sem assinatura.
+    if report.system.platform == Platform::Linux && report.capabilities.secure_boot == Some(true) {
+        let unsigned: Vec<&str> = report
+            .inventory
+            .devices
+            .iter()
+            .filter_map(|d| d.driver.as_ref())
+            .filter(|d| {
+                matches!(d.origin, DriverOrigin::KernelOutOfTree { .. }) && d.signer.is_none()
+            })
+            .map(|d| d.name.as_str())
+            .collect();
+        if !unsigned.is_empty() {
+            let sev = if report.capabilities.mok_enrolled == Some(false) {
+                HealthSeverity::Critical
+            } else {
+                HealthSeverity::Warn
+            };
+            findings.push(HealthFinding {
+                id: "secure-boot-unsigned".into(),
+                severity: sev,
+                title_pt: "Secure Boot ativo com módulo(s) fora da árvore sem assinatura".into(),
+                title_en: "Secure Boot enabled with unsigned out-of-tree kernel module(s)".into(),
+                detail_pt: format!("Módulo(s): {}.", unsigned.join(", ")),
+                detail_en: format!("Module(s): {}.", unsigned.join(", ")),
+                recommendation_pt: "Verifique o registro da chave MOK (`mokutil --list-enrolled`) antes de atualizar drivers DKMS/proprietários.".into(),
+                recommendation_en: "Verify MOK key enrollment (`mokutil --list-enrolled`) before updating DKMS/proprietary drivers.".into(),
+            });
+        }
+    }
+
+    // 5. Espaço livre em disco e em `/boot`.
+    if let Some(free) = report.capabilities.free_disk_bytes
+        && free < 2 * GIB
+    {
+        let pretty = fmt_size_bytes(free);
+        let severity = if free < 512 * MIB {
+            HealthSeverity::Critical
+        } else {
+            HealthSeverity::Warn
+        };
+        findings.push(HealthFinding {
+            id: "low-disk-space".into(),
+            severity,
+            title_pt: format!("Pouco espaço livre em disco ({pretty})"),
+            title_en: format!("Low free disk space ({pretty})"),
+            detail_pt: "Pouco espaço disponível pode impedir a criação de backups obrigatórios ou a instalação de drivers de GPU.".into(),
+            detail_en: "Low free disk space can prevent mandatory backups or GPU driver installs.".into(),
+            recommendation_pt: "Limpe backups antigos (`calango backups --delete-old`) ou arquivos temporários antes de atualizar.".into(),
+            recommendation_en: "Clean old backups (`calango backups --delete-old`) or temporary files before updating.".into(),
+        });
+    }
+    if report.system.platform == Platform::Linux
+        && let Some(boot) = report.capabilities.boot_free_bytes
+        && boot < 300 * MIB
+    {
+        let pretty = fmt_size_bytes(boot);
+        let severity = if boot < 150 * MIB {
+            HealthSeverity::Critical
+        } else {
+            HealthSeverity::Warn
+        };
+        findings.push(HealthFinding {
+            id: "low-boot-space".into(),
+            severity,
+            title_pt: format!("Partição /boot quase cheia ({pretty} livres)"),
+            title_en: format!("/boot partition running low ({pretty} free)"),
+            detail_pt: "Kernels antigos acumulados podem fazer a geração do initramfs falhar na próxima atualização.".into(),
+            detail_en: "Accumulated old kernels can cause initramfs generation to fail on the next update.".into(),
+            recommendation_pt: "Use a limpeza segura de kernels antigos (`calango cleanup` ou aba Backups → Kernels antigos).".into(),
+            recommendation_en: "Use safe old kernel cleanup (`calango cleanup` or Backups → Old kernels).".into(),
+        });
+    }
+
+    // 6. Drivers críticos muito antigos (> 2 anos).
+    for old in find_old_drivers(report, current_utc_date(), 2) {
+        findings.push(HealthFinding {
+            id: format!("old-driver:{}", old.driver_name),
+            severity: HealthSeverity::Warn,
+            title_pt: format!(
+                "Driver antigo ({} anos): {}",
+                old.age_years, old.device_name
+            ),
+            title_en: format!(
+                "Outdated driver ({} years old): {}",
+                old.age_years, old.device_name
+            ),
+            detail_pt: format!("Driver `{}` datado de {}.", old.driver_name, old.date),
+            detail_en: format!("Driver `{}` dated {}.", old.driver_name, old.date),
+            recommendation_pt: "Verifique atualizações oficiais ou consulte 'Encontrar driver'."
+                .into(),
+            recommendation_en: "Check official updates or open 'Find driver'.".into(),
+        });
+    }
+
+    // 7. Reinício pendente.
+    if report.capabilities.reboot_required == Some(true) {
+        findings.push(HealthFinding {
+            id: "pending-reboot".into(),
+            severity: HealthSeverity::Info,
+            title_pt: "Reinício pendente no sistema operacional".into(),
+            title_en: "Operating system reboot pending".into(),
+            detail_pt: "Atualizações anteriores de kernel ou driver aguardam reinicialização para entrar em vigor.".into(),
+            detail_en: "Previous kernel or driver updates are waiting for a restart to take effect.".into(),
+            recommendation_pt: "Reinicie o computador antes de aplicar grandes mudanças de driver ou firmware.".into(),
+            recommendation_en: "Restart the computer before applying major driver or firmware changes.".into(),
+        });
+    }
+
+    findings.sort_by(|a, b| b.severity.cmp(&a.severity).then_with(|| a.id.cmp(&b.id)));
     findings
 }
 
@@ -671,5 +954,68 @@ mod tests {
         });
         let diff_usb = crate::diff::diff_scans(&with_usb, &before);
         assert!(detect_regressions(&diff_usb, &before).is_empty());
+    }
+
+    #[test]
+    fn proactive_health_diagnostics_detects_generic_gpu_dkms_and_low_boot() {
+        let report = ScanReport {
+            schema_version: SCHEMA_VERSION,
+            id: uuid::Uuid::nil(),
+            started_at: Timestamp::UNIX_EPOCH,
+            finished_at: Timestamp::UNIX_EPOCH,
+            system: SystemInfo {
+                platform: Platform::Linux,
+                os_name: "Ubuntu".into(),
+                os_version: "24.04".into(),
+                kernel: Some("6.8.0-45-generic".into()),
+                arch: "x86_64".into(),
+                distro: None,
+                elevated: false,
+                host: HostFingerprint::from_raw("m", "b"),
+            },
+            capabilities: Capabilities {
+                boot_free_bytes: Some(80 * 1024 * 1024),
+                reboot_required: Some(true),
+                ..Capabilities::default()
+            },
+            inventory: Inventory {
+                devices: vec![Device {
+                    id: DeviceId("pci:0000:01:00.0".into()),
+                    name: "NVIDIA RTX".into(),
+                    class: DeviceClass::Display,
+                    bus: Bus::Pci,
+                    vendor: None,
+                    product: None,
+                    hardware_ids: vec![],
+                    compatible_ids: vec![],
+                    status: DeviceStatus::NoDriver,
+                    driver: None,
+                }],
+                broken_dkms_modules: vec!["nvidia/560.35".into()],
+                ..Inventory::default()
+            },
+            warnings: vec![],
+        };
+        let findings = run_health_diagnostics(&report);
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id.starts_with("generic-gpu:") && f.severity == HealthSeverity::Critical)
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == "broken-dkms" && f.severity == HealthSeverity::Critical)
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == "low-boot-space" && f.severity == HealthSeverity::Critical)
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.id == "pending-reboot" && f.severity == HealthSeverity::Info)
+        );
     }
 }

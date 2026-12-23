@@ -45,12 +45,15 @@ pub mod inf;
 pub mod integrity;
 pub mod logging;
 pub mod model;
+pub mod notify;
 pub mod paths;
 pub mod plan;
 pub mod platform;
 pub mod preflight;
+pub mod profile;
 pub mod progress;
 pub mod schedule;
+pub mod support_bundle;
 pub mod validate;
 pub mod worker;
 
