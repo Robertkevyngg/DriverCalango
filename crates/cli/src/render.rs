@@ -6,26 +6,29 @@ use std::fmt::Write as _;
 use comfy_table::presets::UTF8_FULL_CONDENSED;
 use comfy_table::{ContentArrangement, Table};
 
-use calango_core::backup::{BackupSummary, ExportSummary, RestorePointStatus};
-use calango_core::diagnostics::{RegressionFinding, RegressionKind};
+use calango_core::backup::{BackupAuditSummary, BackupSummary, ExportSummary, RestorePointStatus};
+use calango_core::config::UserConfig;
+use calango_core::diagnostics::{HealthSeverity, RegressionFinding, RegressionKind};
 use calango_core::diff::ScanDiff;
 use calango_core::engine::{
     ActionPreview, PlanPreview, SelectionOutcome, UpdatePreview, UpdateSearch,
 };
 use calango_core::exec::command_line;
-use calango_core::history::HistoryEntry;
+use calango_core::history::{HistoryEntry, SavedScanSummary};
 use calango_core::model::{
-    Capabilities, DeviceClass, DeviceStatus, DriverOrigin, DriverStorePackage, Platform,
-    RebootRequirement, RiskLevel, ScanReport, ScanWarning, SourceKind, SystemInfo, ToolStatus,
-    UpdateCandidate,
+    Capabilities, DeviceClass, DeviceStatus, DriverOrigin, DriverStorePackage, InstalledKernel,
+    OrphanReport, Platform, RebootRequirement, RiskLevel, ScanReport, ScanWarning, SourceKind,
+    SystemInfo, ToolStatus, UpdateCandidate,
 };
 use calango_core::plan::{
     ActionStatus, ExecutionReport, LinuxAction, PlanOutcome, PrivilegedAction, RecordOp, Step,
     StepKind, Verification,
 };
 use calango_core::platform::Availability;
+use calango_core::preflight::{PreflightCheck, PreflightSeverity};
+use calango_core::profile::ProfileDiff;
 use calango_core::schedule::ScheduleStatus;
-use calango_core::validate::OemInf;
+use calango_core::validate::{OemInf, PackageName};
 
 fn table(header: &[&str]) -> Table {
     let mut table = Table::new();
@@ -254,6 +257,29 @@ pub fn scan(report: &ScanReport) {
             );
         }
     }
+    let health = calango_core::diagnostics::run_health_diagnostics(report);
+    let notable: Vec<_> = health
+        .iter()
+        .filter(|f| {
+            !f.id.starts_with("old-driver:")
+                && f.id != "pending-reboot"
+                && f.id != "broken-dkms"
+                && !f.id.starts_with("device-error:")
+        })
+        .collect();
+    if !notable.is_empty() {
+        println!();
+        println!("Diagnóstico proativo de saúde:");
+        for f in notable {
+            let icon = match f.severity {
+                HealthSeverity::Critical => "✖",
+                HealthSeverity::Warn => "⚠",
+                HealthSeverity::Info => "ℹ",
+            };
+            println!("  {icon} {}: {}", f.title_pt, f.detail_pt);
+            println!("    → {}", f.recommendation_pt);
+        }
+    }
     warnings(&report.warnings);
 }
 
@@ -303,7 +329,7 @@ fn reboot(reboot: RebootRequirement) -> &'static str {
     }
 }
 
-pub fn updates(search: &UpdateSearch) {
+pub fn updates(search: &UpdateSearch, cfg: &UserConfig) {
     for source in &search.sources {
         let state = match (&source.error, &source.availability) {
             (Some(error), _) => format!("falhou: {error}"),
@@ -341,7 +367,7 @@ pub fn updates(search: &UpdateSearch) {
             "Reinício",
         ]);
         for c in group {
-            candidates.add_row(candidate_row(c));
+            candidates.add_row(candidate_row(c, cfg));
         }
         println!("{candidates}");
     }
@@ -350,11 +376,19 @@ pub fn updates(search: &UpdateSearch) {
     );
 }
 
-fn candidate_row(c: &UpdateCandidate) -> Vec<String> {
+fn candidate_row(c: &UpdateCandidate, cfg: &UserConfig) -> Vec<String> {
+    let mut title = c.title.clone();
+    if cfg.is_pinned(&c.id) {
+        if cfg.has_newer_than_pin(&c.id, c.available_version.as_deref()) {
+            title.push_str(" [TRAVADO · NOVA VERSÃO]");
+        } else {
+            title.push_str(" [TRAVADO]");
+        }
+    }
     vec![
         c.id.clone(),
         source_name(c.locator.kind()).to_owned(),
-        c.title.clone(),
+        title,
         format!(
             "{} → {}",
             c.current_version.as_deref().unwrap_or("?"),
@@ -492,10 +526,23 @@ fn plan_touches_dkms_or_proprietary(plan: &calango_core::plan::ExecutionPlan) ->
 pub fn preview(
     preview: &UpdatePreview,
     selection: Option<&SelectionOutcome>,
+    preflight: &[PreflightCheck],
     dry_run: bool,
     already_elevated: bool,
     secure_boot: bool,
 ) {
+    if !preflight.is_empty() {
+        println!("Checklist de pré-voo:");
+        for check in preflight {
+            let icon = match check.severity {
+                PreflightSeverity::Ok => "✔",
+                PreflightSeverity::Warn => "⚠",
+                PreflightSeverity::Critical => "✖",
+            };
+            println!("  {icon} {}: {}", check.title_pt, check.detail_pt);
+        }
+        println!();
+    }
     if let Some(elevated) = &preview.elevated {
         plan_preview(elevated, dry_run, already_elevated, secure_boot);
     }
@@ -714,14 +761,35 @@ pub fn doctor(system: &SystemInfo, capabilities: &Capabilities, warnings_list: &
         );
     }
     if let Some(sb) = capabilities.secure_boot {
+        let mok = match capabilities.mok_enrolled {
+            Some(true) => " · chave MOK registrada",
+            Some(false) => " · NENHUMA chave MOK registrada",
+            None => "",
+        };
         println!(
             "Secure Boot (UEFI): {}",
             if sb {
-                "ativo (módulos DKMS/proprietários precisam de assinatura MOK)"
+                format!("ativo (módulos DKMS/proprietários precisam de assinatura MOK){mok}")
+            } else {
+                "desativado".into()
+            }
+        );
+    }
+    if let Some(bl) = capabilities.bitlocker_protected {
+        println!(
+            "BitLocker: {}",
+            if bl {
+                "ativo (guarde sua chave de recuperação antes de atualizar firmware UEFI/TPM)"
             } else {
                 "desativado"
             }
         );
+    }
+    if let Some(free) = capabilities.free_disk_bytes {
+        println!("Espaço livre (sistema): {}", size(free));
+    }
+    if let Some(boot) = capabilities.boot_free_bytes {
+        println!("Espaço livre (/boot):   {}", size(boot));
     }
     if let Some(vendor) = &capabilities.hardware_vendor {
         println!("Fabricante OEM: {vendor}");
@@ -1107,4 +1175,226 @@ pub fn export_summary(summary: &ExportSummary) {
         summary.exported_drivers
     );
     println!("Inclui manifest.json, HARDWARE-REPORT.md e LEIA-ME-RESTAURAR.txt.");
+}
+
+pub fn backup_audit(summary: &BackupAuditSummary) {
+    if summary.entries.is_empty() {
+        println!("Nenhum backup encontrado para verificar.");
+        return;
+    }
+    let mut t = table(&["ID", "Criado em (UTC)", "Arquivos", "Tamanho", "SHA-256"]);
+    for entry in &summary.entries {
+        let status = if entry.intact {
+            "OK".to_owned()
+        } else {
+            format!("CORROMPIDO ({})", entry.error.as_deref().unwrap_or("erro"))
+        };
+        t.add_row(vec![
+            entry.id.to_string(),
+            entry.created_at.strftime("%Y-%m-%d %H:%M").to_string(),
+            entry.verified_files.to_string(),
+            size(entry.total_bytes),
+            status,
+        ]);
+    }
+    println!("{t}");
+    println!(
+        "Resumo: {} backup(s) · {} íntegro(s) · {} corrompido(s) · espaço total: {}.",
+        summary.total_backups,
+        summary.intact_count,
+        summary.corrupt_count,
+        size(summary.total_bytes)
+    );
+}
+
+pub fn pins(pins: &[calango_core::config::PinnedTarget], os_holds: &[String]) {
+    if pins.is_empty() && os_holds.is_empty() {
+        println!("Nenhuma versão travada (pin) ou pacote em hold no SO.");
+        return;
+    }
+    if !pins.is_empty() {
+        println!("Versões travadas no DriverCalango ({}):", pins.len());
+        let mut t = table(&["ID", "Versão bloqueada", "Motivo", "Travado em"]);
+        for p in pins {
+            t.add_row(vec![
+                p.id.clone(),
+                p.blocked_version
+                    .clone()
+                    .unwrap_or_else(|| "(qualquer)".into()),
+                p.reason.clone().unwrap_or_default(),
+                p.pinned_at.clone().unwrap_or_else(|| "-".into()),
+            ]);
+        }
+        println!("{t}");
+    }
+    if !os_holds.is_empty() {
+        println!();
+        println!(
+            "Pacotes travados no gerenciador do SO ({}): {}",
+            os_holds.len(),
+            os_holds.join(", ")
+        );
+    }
+}
+
+pub fn saved_scans(scans: &[SavedScanSummary]) {
+    if scans.is_empty() {
+        println!("Nenhum scan arquivado ainda (rode `calango scan`).");
+        return;
+    }
+    let mut t = table(&[
+        "ID",
+        "Data (UTC)",
+        "Sistema",
+        "Kernel",
+        "Dispositivos",
+        "Problemas",
+    ]);
+    for s in scans {
+        t.add_row(vec![
+            s.id.clone(),
+            s.timestamp.strftime("%Y-%m-%d %H:%M").to_string(),
+            s.os_name.clone(),
+            s.kernel.clone().unwrap_or_else(|| "-".into()),
+            s.devices.to_string(),
+            s.errors.to_string(),
+        ]);
+    }
+    println!("{t}");
+    println!("Compare dois scans com: calango diff --from <ID_ANTES> --to <ID_DEPOIS>");
+}
+
+pub fn kernels(
+    installed: &[InstalledKernel],
+    selected: &[PackageName],
+    orphans: Option<&OrphanReport>,
+) {
+    if !installed.is_empty() {
+        let mut t = table(&["Pacote de kernel", "Versão", "Tamanho", "Situação"]);
+        let mut reclaimable = 0u64;
+        for k in installed {
+            let is_sel = selected.iter().any(|p| p.as_str() == k.package);
+            if is_sel {
+                reclaimable = reclaimable.saturating_add(k.size_bytes);
+            }
+            let state = if k.running {
+                "em execução (protegido)"
+            } else if k.fallback {
+                "fallback (protegido)"
+            } else if is_sel {
+                "antigo (selecionado)"
+            } else if k.removable {
+                "removível"
+            } else {
+                "protegido"
+            };
+            t.add_row(vec![
+                k.package.clone(),
+                k.version.clone(),
+                size(k.size_bytes),
+                state.to_owned(),
+            ]);
+        }
+        println!("{t}");
+        if !selected.is_empty() {
+            println!(
+                "{} kernel(s) antigo(s) selecionado(s) (~{} liberáveis após backup).",
+                selected.len(),
+                size(reclaimable)
+            );
+        }
+    }
+    if let Some(o) = orphans
+        && !o.is_empty()
+    {
+        println!();
+        println!(
+            "Órfãos detectados: {} pacote(s) no autoremove · {} revisão(ões) desabilitada(s) de Snap.",
+            o.apt_autoremove.len(),
+            o.disabled_snaps.len()
+        );
+        if !o.apt_autoremove.is_empty() {
+            println!("  • autoremove: {}", o.apt_autoremove.join(", "));
+        }
+        for s in &o.disabled_snaps {
+            println!("  • snap {} revisão {} ({})", s.name, s.revision, s.version);
+        }
+    }
+}
+
+pub fn profile_diff(diff: &ProfileDiff) {
+    println!("Comparação com o perfil \"{}\":", diff.baseline_name);
+    if diff.platform_mismatch {
+        println!("✖ ATENÇÃO: o perfil pertence a outra plataforma (SO diferente).");
+    }
+    if diff.is_empty() {
+        println!("✔ Nenhuma diferença encontrada — sistema alinhado com o perfil.");
+        return;
+    }
+    if !diff.missing_packages.is_empty() {
+        println!();
+        println!(
+            "Pacotes de driver ausentes ({}):",
+            diff.missing_packages.len()
+        );
+        for p in &diff.missing_packages {
+            println!("  - {} (perfil: {})", p.name, p.version);
+        }
+    }
+    if !diff.missing_apps.is_empty() {
+        println!();
+        println!("Aplicativos ausentes ({}):", diff.missing_apps.len());
+        for a in &diff.missing_apps {
+            println!(
+                "  - {} [{}] (perfil: {})",
+                a.name,
+                a.id,
+                a.version.as_deref().unwrap_or("?")
+            );
+        }
+    }
+    if !diff.changed_packages.is_empty() {
+        println!();
+        println!(
+            "Pacotes com versão diferente ({}):",
+            diff.changed_packages.len()
+        );
+        for c in &diff.changed_packages {
+            println!(
+                "  • {}: {} → {}",
+                c.name,
+                c.baseline_version.as_deref().unwrap_or("-"),
+                c.current_version.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    if !diff.changed_drivers.is_empty() {
+        println!();
+        println!("Drivers diferentes ({}):", diff.changed_drivers.len());
+        for c in &diff.changed_drivers {
+            println!(
+                "  • {}: {} → {}",
+                c.name,
+                c.baseline_version.as_deref().unwrap_or("-"),
+                c.current_version.as_deref().unwrap_or("-")
+            );
+        }
+    }
+    if !diff.missing_devices.is_empty() {
+        println!();
+        println!("Dispositivos ausentes ({}):", diff.missing_devices.len());
+        for d in &diff.missing_devices {
+            println!("  - [{}] {}", class(&d.class), d.name);
+        }
+    }
+    if !diff.added_devices.is_empty() {
+        println!();
+        println!(
+            "Dispositivos extras nesta máquina ({}):",
+            diff.added_devices.len()
+        );
+        for d in &diff.added_devices {
+            println!("  + [{}] {}", class(&d.class), d.name);
+        }
+    }
 }

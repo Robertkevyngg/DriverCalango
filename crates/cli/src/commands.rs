@@ -10,9 +10,11 @@ use anyhow::{Context as _, Result};
 use serde_json::json;
 
 use calango_core::audit::{AuditSink, JsonlAuditSink};
-use calango_core::backup::{BackupId, BackupStore, FsBackupStore, export_kit, verify_kit};
-use calango_core::config::UserConfig;
-use calango_core::diagnostics;
+use calango_core::backup::{
+    BackupId, BackupStore, FsBackupStore, export_kit, verify_all_backups, verify_kit,
+};
+use calango_core::config::{PinnedTarget, UserConfig};
+use calango_core::diagnostics::{self, HealthSeverity};
 use calango_core::diff::diff_scans;
 use calango_core::engine::{
     Engine, EngineConfig, PlanPreview, Selection, SelectionOutcome, UpdateOutcome, UpdatePlan,
@@ -22,20 +24,29 @@ use calango_core::exec::{
     AuditingRunner, CommandRunner, DryRunRunner, Elevator, ElevatorOptions, ProcessRunner,
     SystemToolLocator, ToolLocator, native_elevator,
 };
-use calango_core::history::load_history;
-use calango_core::model::{DriverOrigin, ScanReport, SourceKind, UpdateTarget};
+use calango_core::history::{
+    archive_scan, export_history_csv, filter_history, list_saved_scans, load_history,
+    load_saved_scan,
+};
+use calango_core::model::{
+    DriverOrigin, Platform, RiskLevel, ScanReport, SourceKind, UpdateKind, UpdateTarget,
+};
+use calango_core::notify::{NotifyUrgency, send_desktop_notification};
 use calango_core::paths::{SystemPaths, UserPaths};
-use calango_core::plan::{ExecutionReport, PlanOutcome};
+use calango_core::plan::{ExecutionReport, PlanOutcome, SnapRemoval};
 use calango_core::platform::windows::WindowsUpdateOptions;
 use calango_core::platform::{BackendEnv, ScanOptions, SourceOptions, native_backend};
+use calango_core::preflight::evaluate_preflight;
+use calango_core::profile::{MachineProfile, compare_profile};
 use calango_core::progress::OpContext;
 use calango_core::schedule::{self, ScheduleInterval};
-use calango_core::validate::{BackupSlotName, OemInf};
+use calango_core::support_bundle::export_support_bundle;
+use calango_core::validate::{BackupSlotName, OemInf, PackageName, SnapName, SnapRevision};
 
 use crate::args::{
-    ApplyArgs, BackupArgs, BackupsArgs, CleanupArgs, DiffArgs, HistoryArgs, IgnoreArgs,
-    RepairDkmsArgs, RestoreKitArgs, RollbackArgs, ScanArgs, ScheduleArgs, ScheduleCommand,
-    SourceArg, SourceArgs, UpdateArgs, UpdatesArgs,
+    ApplyArgs, BackupArgs, BackupsArgs, CleanupArgs, DiffArgs, HistoryArgs, IgnoreArgs, PinArgs,
+    PinCommand, ProfileArgs, ProfileCommand, RepairDkmsArgs, RestoreKitArgs, RollbackArgs,
+    ScanArgs, ScheduleArgs, ScheduleCommand, SourceArg, SourceArgs, UpdateArgs, UpdatesArgs,
 };
 use crate::render;
 
@@ -265,6 +276,9 @@ impl Session {
         if let Err(err) = calango_core::fsutil::write_atomic(&last, &payload) {
             tracing::warn!(error = %err, "não foi possível salvar o relatório do scan");
         }
+        if let Err(err) = archive_scan(&paths.data, report) {
+            tracing::warn!(error = %err, "não foi possível arquivar o scan no histórico");
+        }
     }
 
     fn load_last_report(&self) -> Option<ScanReport> {
@@ -415,10 +429,22 @@ impl Session {
                 hidden_ignored,
             })?;
         } else {
-            render::updates(&search);
+            render::updates(&search, &cfg);
             if hidden_ignored > 0 {
                 println!(
                     "{hidden_ignored} atualização(ões) ignorada(s) oculta(s); use --include-ignored ou `calango ignore`."
+                );
+            }
+            let newer_pinned: Vec<&str> = search
+                .candidates
+                .iter()
+                .filter(|c| cfg.has_newer_than_pin(&c.id, c.available_version.as_deref()))
+                .map(|c| c.id.as_str())
+                .collect();
+            if !newer_pinned.is_empty() {
+                println!(
+                    "ℹ Há versão mais nova do que a versão bloqueada para: {} (destrave com `calango pin remove <ID>` se desejar testar).",
+                    newer_pinned.join(", ")
                 );
             }
         }
@@ -460,6 +486,7 @@ impl Session {
 
         let cfg = self.load_config();
         let mut skipped_ignored = 0usize;
+        let mut skipped_pinned = 0usize;
         let mut outcome = if args.all {
             let mut all = Engine::select(&search.candidates, &Selection::AllSafe);
             if !args.include_ignored && !cfg.ignored_updates.is_empty() {
@@ -467,6 +494,12 @@ impl Session {
                 all.selected.retain(|c| !cfg.is_ignored(&c.id));
                 skipped_ignored = before.saturating_sub(all.selected.len());
                 all.excluded_high_risk.retain(|c| !cfg.is_ignored(&c.id));
+            }
+            if !args.include_ignored && !cfg.pinned_targets.is_empty() {
+                let before = all.selected.len();
+                all.selected.retain(|c| !cfg.is_pinned(&c.id));
+                skipped_pinned = before.saturating_sub(all.selected.len());
+                all.excluded_high_risk.retain(|c| !cfg.is_pinned(&c.id));
             }
             all
         } else {
@@ -522,6 +555,11 @@ impl Session {
                         "{skipped_ignored} atualização(ões) ignorada(s) ficaram de fora (use --include-ignored ou `calango ignore`)."
                     );
                 }
+                if skipped_pinned > 0 {
+                    println!(
+                        "{skipped_pinned} atualização(ões) travada(s) ficaram de fora (veja `calango pin list`)."
+                    );
+                }
                 if !outcome.excluded_high_risk.is_empty() {
                     println!(
                         "Há atualizações de risco alto fora de --all; veja `calango updates`."
@@ -545,6 +583,9 @@ impl Session {
             println!(
                 "Ignorando {skipped_ignored} atualização(ões) configurada(s) em `calango ignore`."
             );
+        }
+        if skipped_pinned > 0 && !self.json {
+            println!("Pulando {skipped_pinned} atualização(ões) travada(s) em `calango pin list`.");
         }
 
         let plan = engine.plan_update(&report, &outcome.selected)?;
@@ -584,10 +625,12 @@ impl Session {
     ) -> Result<(Outcome, Option<BackupId>)> {
         let excluded = selection.map(|s| &s.excluded_high_risk);
         let secure_boot = report.capabilities.secure_boot == Some(true);
+        let preflight = evaluate_preflight(report, plan);
         if apply.dry_run {
             if self.json {
                 let mut obj = serde_json::Map::new();
                 obj.insert("preview".into(), serde_json::to_value(preview)?);
+                obj.insert("preflight".into(), serde_json::to_value(&preflight)?);
                 if let Some(ex) = excluded {
                     obj.insert("excluded_high_risk".into(), serde_json::to_value(ex)?);
                 }
@@ -602,6 +645,7 @@ impl Session {
                 render::preview(
                     preview,
                     selection,
+                    &preflight,
                     true,
                     report.system.elevated,
                     secure_boot,
@@ -614,6 +658,7 @@ impl Session {
             render::preview(
                 preview,
                 selection,
+                &preflight,
                 false,
                 report.system.elevated,
                 secure_boot,
@@ -743,15 +788,30 @@ impl Session {
             elevated: Some(preview.clone()),
             user: None,
         };
+        let preflight = evaluate_preflight(
+            &report,
+            &UpdatePlan {
+                elevated: Some(plan.clone()),
+                user: None,
+            },
+        );
         if args.apply.dry_run {
             let secure_boot = report.capabilities.secure_boot == Some(true);
             if self.json {
                 Self::print_json(&json!({
                     "preview": wrapped,
+                    "preflight": preflight,
                     "export_destination": args.export,
                 }))?;
             } else {
-                render::preview(&wrapped, None, true, report.system.elevated, secure_boot);
+                render::preview(
+                    &wrapped,
+                    None,
+                    &preflight,
+                    true,
+                    report.system.elevated,
+                    secure_boot,
+                );
                 if let Some(dest) = &args.export {
                     println!(
                         "\nApós o backup, o Kit de Formatação seria exportado para {}.",
@@ -764,7 +824,14 @@ impl Session {
         }
         if !self.json {
             let secure_boot = report.capabilities.secure_boot == Some(true);
-            render::preview(&wrapped, None, false, report.system.elevated, secure_boot);
+            render::preview(
+                &wrapped,
+                None,
+                &preflight,
+                false,
+                report.system.elevated,
+                secure_boot,
+            );
         }
         if !self.confirm(&args.apply)? {
             println!("Nada foi alterado.");
@@ -860,6 +927,19 @@ impl Session {
     pub async fn backups(&self, args: &BackupsArgs) -> Result<Outcome> {
         let paths = SystemPaths::native();
         let store = FsBackupStore::new(&paths.backups);
+        if args.verify_all {
+            let audit = verify_all_backups(&store)?;
+            if self.json {
+                Self::print_json(&audit)?;
+            } else {
+                render::backup_audit(&audit);
+            }
+            return Ok(if audit.corrupt_count > 0 {
+                Outcome::Failed
+            } else {
+                Outcome::Success
+            });
+        }
         if let Some(id) = &args.verify {
             let id = parse_backup_id(id)?;
             let verified = store
@@ -971,60 +1051,76 @@ impl Session {
             if !cfg.ignored_updates.is_empty() {
                 search.candidates.retain(|c| !cfg.is_ignored(&c.id));
             }
+            if !cfg.pinned_targets.is_empty() {
+                search.candidates.retain(|c| {
+                    !cfg.is_pinned(&c.id)
+                        || cfg.has_newer_than_pin(&c.id, c.available_version.as_deref())
+                });
+            }
         }
+        let health = diagnostics::run_health_diagnostics(&report);
+        let critical_health: Vec<_> = health
+            .iter()
+            .filter(|f| f.severity == HealthSeverity::Critical)
+            .collect();
+        let critical_updates: Vec<_> = search
+            .candidates
+            .iter()
+            .filter(|c| c.risk == RiskLevel::High || c.kind == UpdateKind::Firmware)
+            .collect();
+
         let (apps, drivers): (Vec<_>, Vec<_>) = search
             .candidates
             .iter()
             .partition(|c| c.locator.kind().is_app_source());
         let total = search.candidates.len();
-        if args.notify && total > 0 {
-            let title = format!("DriverCalango: {total} atualização(ões) disponível(is)");
-            let body = format!(
-                "{} driver(s)/firmware e {} aplicativo(s). Abra o DriverCalango ou rode `calango updates`.",
-                drivers.len(),
-                apps.len()
-            );
-            let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
-            if locator
-                .locate(calango_core::exec::Tool::NotifySend)
-                .is_some()
-            {
+        if args.notify {
+            let should_notify = if args.critical_only {
+                !critical_health.is_empty() || !critical_updates.is_empty()
+            } else {
+                total > 0 || !critical_health.is_empty()
+            };
+            if should_notify {
+                let (title, body, urgency) = if !critical_health.is_empty() {
+                    (
+                        format!(
+                            "DriverCalango: {} alerta(s) crítico(s) de saúde",
+                            critical_health.len()
+                        ),
+                        critical_health
+                            .iter()
+                            .take(2)
+                            .map(|f| f.title_pt.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                        NotifyUrgency::Critical,
+                    )
+                } else if args.critical_only {
+                    (
+                        format!(
+                            "DriverCalango: {} atualização(ões) crítica(s)/firmware",
+                            critical_updates.len()
+                        ),
+                        "Abra o DriverCalango ou rode `calango updates`.".into(),
+                        NotifyUrgency::Critical,
+                    )
+                } else {
+                    (
+                        format!("DriverCalango: {total} atualização(ões) disponível(is)"),
+                        format!(
+                            "{} driver(s)/firmware e {} aplicativo(s). Abra o DriverCalango ou rode `calango updates`.",
+                            drivers.len(),
+                            apps.len()
+                        ),
+                        NotifyUrgency::Normal,
+                    )
+                };
+                let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
                 let runner = self.real_runner(&locator);
-                let spec = calango_core::exec::CommandSpec::read_only(
-                    "desktop.notify",
-                    calango_core::exec::Tool::NotifySend,
-                    "Enviar notificação na área de trabalho",
+                let _ = send_desktop_notification(
+                    &*runner, &*locator, &title, &body, urgency, &self.ctx,
                 )
-                .args(["-a", "DriverCalango", "--", &title, &body]);
-                let _ = runner.run(&spec, &self.ctx).await;
-            } else if locator
-                .locate(calango_core::exec::Tool::WindowsPowerShell)
-                .is_some()
-            {
-                // Windows: notificação nativa (balão do sistema via WinForms, passando texto por env).
-                let runner = self.real_runner(&locator);
-                let ps_script = "Add-Type -AssemblyName System.Windows.Forms; \
-                    $n = New-Object System.Windows.Forms.NotifyIcon; \
-                    $n.Icon = [System.Drawing.SystemIcons]::Information; \
-                    $n.BalloonTipTitle = $env:DRIVERCALANGO_NOTIFY_TITLE; \
-                    $n.BalloonTipText = $env:DRIVERCALANGO_NOTIFY_BODY; \
-                    $n.Visible = $true; $n.ShowBalloonTip(5000); \
-                    Start-Sleep -Seconds 5; $n.Dispose()";
-                let spec = calango_core::exec::CommandSpec::read_only(
-                    "desktop.notify",
-                    calango_core::exec::Tool::WindowsPowerShell,
-                    "Enviar notificação na área de trabalho (Windows)",
-                )
-                .args([
-                    "-NoLogo",
-                    "-NoProfile",
-                    "-NonInteractive",
-                    "-Command",
-                    ps_script,
-                ])
-                .env("DRIVERCALANGO_NOTIFY_TITLE", &title)
-                .env("DRIVERCALANGO_NOTIFY_BODY", &body);
-                let _ = runner.run(&spec, &self.ctx).await;
+                .await;
             }
         }
         let failed_sources: Vec<(SourceKind, String)> = search
@@ -1144,6 +1240,45 @@ impl Session {
         let verified = store
             .verify(&id)
             .with_context(|| format!("o backup {id} não passou na conferência de SHA-256"))?;
+        let selected_targets: Option<Vec<UpdateTarget>> = if args.target.is_empty() {
+            None
+        } else {
+            let restorable = verified.get().restorable_entries();
+            let mut matched = Vec::new();
+            let mut unknown = Vec::new();
+            for wanted in &args.target {
+                let mut found_any = false;
+                for entry in &restorable {
+                    let is_match = match &entry.target {
+                        UpdateTarget::Device(dev) => dev.0.eq_ignore_ascii_case(wanted),
+                        UpdateTarget::Firmware { device_id } => device_id == wanted,
+                        UpdateTarget::Package { name } => {
+                            name == wanted || format!("pkg:{name}") == *wanted
+                        }
+                        UpdateTarget::App { id } => {
+                            id == wanted || id.rsplit(':').next().is_some_and(|t| t == wanted)
+                        }
+                    };
+                    if is_match {
+                        if !matched.contains(&entry.target) {
+                            matched.push(entry.target.clone());
+                        }
+                        found_any = true;
+                    }
+                }
+                if !found_any {
+                    unknown.push(wanted.as_str());
+                }
+            }
+            if !unknown.is_empty() {
+                return Err(UsageError(format!(
+                    "item(ns) não encontrado(s) no backup {id}: {}",
+                    unknown.join(", ")
+                ))
+                .into());
+            }
+            Some(matched)
+        };
         let engine = self.engine_full(EngineBuildOpts {
             allow_without_restore_point: args.allow_without_restore_point,
             allow_firmware_on_battery: args.allow_firmware_on_battery,
@@ -1152,11 +1287,68 @@ impl Session {
         })?;
         let report = self.scan_readonly(&engine).await?;
         let plan = engine
-            .plan_rollback(&report, &verified)
+            .plan_rollback_selected(&report, &verified, selected_targets.as_deref(), args.pin)
             .with_context(|| format!("não foi possível planejar o rollback para {id}"))?;
         let preview = engine.preview(&plan, &self.ctx).await?;
-        self.run_elevated(&engine, &report, &preview, &args.apply)
-            .await
+        let outcome = self
+            .run_elevated(&engine, &report, &preview, &args.apply)
+            .await?;
+        if args.pin && !args.apply.dry_run && matches!(outcome, Outcome::Success | Outcome::Partial)
+        {
+            let mut cfg = self.load_config();
+            for entry in verified.get().restorable_entries() {
+                if selected_targets
+                    .as_ref()
+                    .is_some_and(|sel| !sel.contains(&entry.target))
+                {
+                    continue;
+                }
+                let pin_id = match &entry.target {
+                    UpdateTarget::Package { name } => format!("pkg:{name}"),
+                    UpdateTarget::Firmware { device_id } => format!("fwupd:{device_id}"),
+                    UpdateTarget::App { id } => id.clone(),
+                    UpdateTarget::Device(dev) => dev.0.clone(),
+                };
+                cfg.pin(PinnedTarget::new(
+                    pin_id,
+                    None,
+                    Some(format!("Travado após rollback do backup {id}")),
+                ));
+            }
+            let _ = cfg.save(self.config_dir());
+        }
+        Ok(outcome)
+    }
+
+    pub async fn support_bundle(&self, args: &crate::args::DoctorArgs) -> Result<Outcome> {
+        let Some(dest) = &args.support_bundle else {
+            return self.doctor().await;
+        };
+        let engine = self.engine(None, false)?;
+        let report = self.scan_readonly(&engine).await?;
+        let summary = export_support_bundle(
+            &report,
+            None,
+            self.user_paths.as_ref(),
+            &SystemPaths::native(),
+            dest,
+        )
+        .with_context(|| format!("não foi possível gerar o pacote em {}", dest.display()))?;
+        if self.json {
+            Self::print_json(&summary)?;
+        } else {
+            println!(
+                "✔ Pacote de suporte anonimizado gravado em {} ({} arquivo(s), {} bytes).",
+                summary.destination.display(),
+                summary.files_included.len(),
+                summary.total_bytes
+            );
+            println!("Arquivos incluídos: {}", summary.files_included.join(", "));
+            println!(
+                "MachineGuid/host fingerprint e caminhos do usuário foram removidos; revise antes de enviar."
+            );
+        }
+        Ok(Outcome::Success)
     }
 
     /// `doctor --collect-fixtures <pasta>`: scan + busca gravando as saídas reais.
@@ -1242,7 +1434,40 @@ impl Session {
         if let Some(paths) = &self.user_paths {
             dirs.push(paths.audit.as_path());
         }
-        let entries = load_history(&dirs, args.limit, args.include_dry_run);
+        let filtering = args.search.is_some() || args.outcome.is_some();
+        let raw_limit = if filtering || args.export_csv.is_some() {
+            0
+        } else {
+            args.limit
+        };
+        let all_entries = load_history(&dirs, raw_limit, args.include_dry_run);
+        let mut entries: Vec<_> = filter_history(
+            &all_entries,
+            args.search.as_deref(),
+            args.outcome.as_deref(),
+        )
+        .into_iter()
+        .cloned()
+        .collect();
+        if args.limit > 0 && entries.len() > args.limit {
+            entries.truncate(args.limit);
+        }
+        if let Some(csv_path) = &args.export_csv {
+            if let Some(parent) = csv_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                calango_core::fsutil::ensure_user_dir_nolink(parent)?;
+            }
+            let csv = export_history_csv(&entries);
+            calango_core::fsutil::write_nofollow(csv_path, csv.as_bytes())?;
+            if !self.json && !self.quiet {
+                eprintln!(
+                    "Histórico ({} entrada(s)) exportado em CSV para {}",
+                    entries.len(),
+                    csv_path.display()
+                );
+            }
+        }
         if self.json {
             Self::print_json(&entries)?;
         } else {
@@ -1265,8 +1490,52 @@ impl Session {
             .with_context(|| format!("arquivo de scan inválido: {}", path.display()))
     }
 
+    fn resolve_scan_ref(data_dir: &std::path::Path, reference: &str) -> Result<ScanReport> {
+        let as_path = std::path::Path::new(reference);
+        if as_path.exists() {
+            return load_saved_scan(as_path)
+                .with_context(|| format!("arquivo de scan inválido: {}", as_path.display()));
+        }
+        let saved = list_saved_scans(data_dir);
+        if let Some(found) = saved
+            .iter()
+            .find(|s| s.id == reference || s.id.starts_with(reference))
+        {
+            return load_saved_scan(&found.path)
+                .with_context(|| format!("scan arquivado inválido: {}", found.path.display()));
+        }
+        Err(UsageError(format!(
+            "scan não encontrado: `{reference}` (veja `calango diff --list` ou informe um caminho JSON)"
+        ))
+        .into())
+    }
+
     pub async fn diff(&self, args: &DiffArgs) -> Result<Outcome> {
-        let (before, after) = if args.saved {
+        if args.list {
+            let data_dir = self.data_dir()?;
+            let saved = list_saved_scans(&data_dir);
+            if self.json {
+                Self::print_json(&saved)?;
+            } else {
+                render::saved_scans(&saved);
+            }
+            return Ok(Outcome::Success);
+        }
+        let (before, after) = if let Some(from_ref) = &args.from {
+            let data_dir = self.data_dir()?;
+            let before = Self::resolve_scan_ref(&data_dir, from_ref)?;
+            let after = match &args.to {
+                Some(to_ref) => Self::resolve_scan_ref(&data_dir, to_ref)?,
+                None => {
+                    let engine = self.engine(None, false)?;
+                    engine
+                        .scan(&ScanOptions::default(), &self.ctx)
+                        .await
+                        .context("falha no scan atual")?
+                }
+            };
+            (before, after)
+        } else if args.saved {
             let data_dir = self.data_dir()?;
             let prev_path = data_dir.join("previous-scan.json");
             let last_path = data_dir.join("last-scan.json");
@@ -1379,6 +1648,221 @@ impl Session {
         Ok(Outcome::Success)
     }
 
+    pub async fn pin(&self, args: &PinArgs) -> Result<Outcome> {
+        match &args.action {
+            PinCommand::List => {
+                let cfg = self.load_config();
+                let os_holds = if Platform::current() == Some(Platform::Linux) {
+                    let engine = self.engine(None, false)?;
+                    let report = engine.probe(&self.ctx).await?.into_minimal_report();
+                    engine
+                        .list_os_holds(&report, &self.ctx)
+                        .await
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if self.json {
+                    Self::print_json(&json!({
+                        "pinned": cfg.pinned_targets,
+                        "os_holds": os_holds,
+                    }))?;
+                } else {
+                    render::pins(&cfg.pinned_targets, &os_holds);
+                }
+                Ok(Outcome::Success)
+            }
+            PinCommand::Add {
+                id,
+                version,
+                reason,
+                os_hold,
+                apply,
+            } => {
+                if *os_hold {
+                    let pkg_raw = id.strip_prefix("pkg:").unwrap_or(id.as_str());
+                    let pkg = PackageName::from_str(pkg_raw).map_err(|_| {
+                        UsageError(format!(
+                            "nome de pacote inválido para --os-hold: `{pkg_raw}`"
+                        ))
+                    })?;
+                    let engine = self.engine(None, false)?;
+                    let report = engine.probe(&self.ctx).await?.into_minimal_report();
+                    let plan = engine.plan_pin_packages(&report, &[pkg], true)?;
+                    let preview = engine.preview(&plan, &self.ctx).await?;
+                    let outcome = self.run_elevated(&engine, &report, &preview, apply).await?;
+                    if !apply.dry_run && matches!(outcome, Outcome::Success | Outcome::Partial) {
+                        let mut cfg = self.load_config();
+                        cfg.pin(PinnedTarget::new(
+                            id.clone(),
+                            version.clone(),
+                            reason.clone(),
+                        ));
+                        cfg.save(self.config_dir())?;
+                    }
+                    return Ok(outcome);
+                }
+                if apply.dry_run {
+                    if self.json {
+                        Self::print_json(&json!({
+                            "dry_run": true,
+                            "action": "pin",
+                            "id": id,
+                            "version": version,
+                        }))?;
+                    } else {
+                        println!(
+                            "Simulação (--dry-run): travaria `{id}` na configuração do DriverCalango."
+                        );
+                    }
+                    return Ok(Outcome::Success);
+                }
+                let mut cfg = self.load_config();
+                cfg.pin(PinnedTarget::new(
+                    id.clone(),
+                    version.clone(),
+                    reason.clone(),
+                ));
+                cfg.save(self.config_dir())?;
+                if self.json {
+                    Self::print_json(&json!({ "pinned": cfg.pinned_targets }))?;
+                } else {
+                    println!("✔ `{id}` travado no DriverCalango (veja `calango pin list`).");
+                }
+                Ok(Outcome::Success)
+            }
+            PinCommand::Remove { id, os_hold, apply } => {
+                if *os_hold {
+                    let pkg_raw = id.strip_prefix("pkg:").unwrap_or(id.as_str());
+                    let pkg = PackageName::from_str(pkg_raw).map_err(|_| {
+                        UsageError(format!(
+                            "nome de pacote inválido para --os-hold: `{pkg_raw}`"
+                        ))
+                    })?;
+                    let engine = self.engine(None, false)?;
+                    let report = engine.probe(&self.ctx).await?.into_minimal_report();
+                    let plan = engine.plan_pin_packages(&report, &[pkg], false)?;
+                    let preview = engine.preview(&plan, &self.ctx).await?;
+                    let outcome = self.run_elevated(&engine, &report, &preview, apply).await?;
+                    if !apply.dry_run && matches!(outcome, Outcome::Success | Outcome::Partial) {
+                        let mut cfg = self.load_config();
+                        cfg.unpin(id);
+                        cfg.save(self.config_dir())?;
+                    }
+                    return Ok(outcome);
+                }
+                if apply.dry_run {
+                    if self.json {
+                        Self::print_json(&json!({
+                            "dry_run": true,
+                            "action": "unpin",
+                            "id": id,
+                        }))?;
+                    } else {
+                        println!("Simulação (--dry-run): removeria trava de `{id}`.");
+                    }
+                    return Ok(Outcome::Success);
+                }
+                let mut cfg = self.load_config();
+                let removed = cfg.unpin(id);
+                cfg.save(self.config_dir())?;
+                if self.json {
+                    Self::print_json(&json!({ "removed": removed, "pinned": cfg.pinned_targets }))?;
+                } else if removed {
+                    println!("✔ Trava de `{id}` removida.");
+                } else {
+                    println!("`{id}` não estava travado.");
+                }
+                Ok(Outcome::Success)
+            }
+        }
+    }
+
+    pub async fn profile(&self, args: &ProfileArgs) -> Result<Outcome> {
+        match &args.action {
+            ProfileCommand::Export { file, name } => {
+                let engine = self.engine(None, false)?;
+                let report = self.scan_readonly(&engine).await?;
+                let profile = MachineProfile::from_report(&report, name.clone());
+                profile.save(file).with_context(|| {
+                    format!("não foi possível salvar o perfil em {}", file.display())
+                })?;
+                if self.json {
+                    Self::print_json(&profile)?;
+                } else {
+                    println!(
+                        "✔ Perfil \"{}\" exportado para {} ({} dispositivo(s), {} pacote(s) de driver, {} aplicativo(s)).",
+                        profile.name,
+                        file.display(),
+                        profile.devices.len(),
+                        profile.driver_packages.len(),
+                        profile.applications.len()
+                    );
+                }
+                Ok(Outcome::Success)
+            }
+            ProfileCommand::Diff { file } => {
+                let profile = MachineProfile::load(file).with_context(|| {
+                    format!("não foi possível abrir o perfil {}", file.display())
+                })?;
+                let engine = self.engine(None, false)?;
+                let report = self.scan_readonly(&engine).await?;
+                let diff = compare_profile(&profile, &report);
+                if self.json {
+                    Self::print_json(&diff)?;
+                } else {
+                    render::profile_diff(&diff);
+                }
+                Ok(Outcome::Success)
+            }
+            ProfileCommand::Apply {
+                file,
+                apply,
+                allow_without_restore_point,
+                retention,
+            } => {
+                let profile = MachineProfile::load(file).with_context(|| {
+                    format!("não foi possível abrir o perfil {}", file.display())
+                })?;
+                let engine = self.engine_full(EngineBuildOpts {
+                    allow_without_restore_point: *allow_without_restore_point,
+                    retention: retention.policy(),
+                    ..EngineBuildOpts::default()
+                })?;
+                let report = self.scan_readonly(&engine).await?;
+                let Some(plan) = engine.plan_profile_sync(&report, &profile)? else {
+                    if self.json {
+                        Self::print_json(&json!({
+                            "profile": profile.name,
+                            "preview": null,
+                            "note": "Todos os pacotes e aplicativos compatíveis do perfil já estão instalados.",
+                        }))?;
+                    } else {
+                        println!(
+                            "✔ Todos os pacotes e aplicativos compatíveis do perfil \"{}\" já estão instalados.",
+                            profile.name
+                        );
+                    }
+                    return Ok(Outcome::Success);
+                };
+                let preview = engine.preview_update(&plan, &self.ctx).await?;
+                let (exit, _) = self
+                    .run_update_with_backup(
+                        &engine,
+                        &report,
+                        &plan,
+                        &preview,
+                        None,
+                        None,
+                        &[],
+                        apply,
+                    )
+                    .await?;
+                Ok(exit)
+            }
+        }
+    }
+
     pub async fn schedule(&self, args: &ScheduleArgs) -> Result<Outcome> {
         let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
         let runner = self.real_runner(&locator);
@@ -1412,6 +1896,107 @@ impl Session {
             retention: args.retention.policy(),
             ..EngineBuildOpts::default()
         })?;
+
+        if Platform::current() == Some(Platform::Linux) {
+            if args.all_unused {
+                return Err(UsageError(
+                    "`--all-unused` só se aplica ao Driver Store do Windows; no Linux use `calango cleanup` (kernels antigos) ou `calango cleanup --orphans`."
+                        .into(),
+                )
+                .into());
+            }
+            let report = self.scan_readonly(&engine).await?;
+            if args.orphans {
+                let orphans = engine.check_orphans(&report, &self.ctx).await?;
+                if orphans.is_empty() {
+                    if self.json {
+                        Self::print_json(&json!({ "orphans": orphans, "preview": null }))?;
+                    } else {
+                        println!(
+                            "Nenhum pacote órfão (autoremove) ou revisão antiga de Snap encontrado."
+                        );
+                    }
+                    return Ok(Outcome::Success);
+                }
+                if !self.json {
+                    render::kernels(&[], &[], Some(&orphans));
+                    println!();
+                }
+                let snaps: Vec<SnapRemoval> = orphans
+                    .disabled_snaps
+                    .iter()
+                    .filter_map(|s| {
+                        Some(SnapRemoval {
+                            snap: SnapName::from_str(&s.name).ok()?,
+                            revision: SnapRevision::from_str(&s.revision).ok()?,
+                        })
+                    })
+                    .collect();
+                let plan = engine.plan_orphan_cleanup(
+                    &report,
+                    !orphans.apt_autoremove.is_empty(),
+                    &snaps,
+                )?;
+                let preview = engine.preview(&plan, &self.ctx).await?;
+                return self
+                    .run_elevated(&engine, &report, &preview, &args.apply)
+                    .await;
+            }
+            let kernels = engine.list_old_kernels(&report, &self.ctx).await?;
+            let orphans = engine.check_orphans(&report, &self.ctx).await.ok();
+            let selected: Vec<PackageName> = if !args.packages.is_empty() {
+                let mut wanted = Vec::with_capacity(args.packages.len());
+                for raw in &args.packages {
+                    let pkg = PackageName::from_str(raw).map_err(|_| {
+                        UsageError(format!("nome de pacote de kernel inválido: `{raw}`"))
+                    })?;
+                    wanted.push(pkg);
+                }
+                wanted
+            } else {
+                kernels
+                    .iter()
+                    .filter(|k| k.removable)
+                    .filter_map(|k| PackageName::from_str(&k.package).ok())
+                    .collect()
+            };
+            if selected.is_empty() {
+                if self.json {
+                    Self::print_json(&json!({
+                        "kernels": kernels,
+                        "selected": [],
+                        "orphans": orphans,
+                    }))?;
+                } else {
+                    render::kernels(&kernels, &selected, orphans.as_ref());
+                    println!(
+                        "Nenhum kernel antigo elegível para limpeza (o kernel em execução e o fallback mais recente são sempre preservados)."
+                    );
+                    if orphans.as_ref().is_some_and(|o| !o.is_empty()) {
+                        println!(
+                            "Para limpar órfãos/Snaps antigos com backup: calango cleanup --orphans --dry-run"
+                        );
+                    }
+                }
+                return Ok(Outcome::Success);
+            }
+            if !self.json {
+                render::kernels(&kernels, &selected, orphans.as_ref());
+                println!();
+            }
+            let plan = engine.plan_kernel_cleanup(&report, &kernels, &selected)?;
+            let preview = engine.preview(&plan, &self.ctx).await?;
+            return self
+                .run_elevated(&engine, &report, &preview, &args.apply)
+                .await;
+        }
+
+        if args.orphans {
+            return Err(UsageError(
+                "`--orphans` só se aplica ao Linux (apt autoremove / Snaps desabilitados).".into(),
+            )
+            .into());
+        }
         let packages = engine.list_driver_store(&self.ctx).await?;
         let selected: Vec<OemInf> = if !args.packages.is_empty() {
             let mut wanted = Vec::with_capacity(args.packages.len());

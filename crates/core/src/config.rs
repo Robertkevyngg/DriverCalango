@@ -35,6 +35,22 @@ const fn default_true() -> bool {
     true
 }
 
+impl PinnedTarget {
+    pub fn new(id: String, blocked_version: Option<String>, reason: Option<String>) -> Self {
+        Self {
+            id,
+            blocked_version,
+            reason,
+            pinned_at: Some(
+                jiff::Timestamp::now()
+                    .strftime("%Y-%m-%d %H:%M UTC")
+                    .to_string(),
+            ),
+            notify_when_newer: true,
+        }
+    }
+}
+
 /// Configuração persistida do usuário (sem privilégios).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]

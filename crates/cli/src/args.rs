@@ -61,10 +61,14 @@ pub enum Command {
     Diff(DiffArgs),
     /// Gerencia a lista de atualizações ignoradas (compartilhada entre CLI e GUI).
     Ignore(IgnoreArgs),
+    /// Trava ou destrava versões problemáticas (DriverCalango + hold/versionlock opcional no Linux).
+    Pin(PinArgs),
     /// Configura a verificação periódica nativa (Agendador de Tarefas / systemd --user).
     Schedule(ScheduleArgs),
-    /// Windows: limpa pacotes de driver antigos/órfãos do Driver Store (com backup obrigatório).
+    /// Limpeza segura: Driver Store (Windows) ou kernels antigos e órfãos (Linux), com backup.
     Cleanup(CleanupArgs),
+    /// Exporta, compara ou aplica um perfil de referência de hardware e software ("Meu PC").
+    Profile(ProfileArgs),
     /// Valida (SHA-256) e restaura um Kit de Formatação exportado para pasta/pendrive.
     RestoreKit(RestoreKitArgs),
     /// Linux: recompila módulos DKMS ausentes para o kernel em uso (`dkms autoinstall`, com backup).
@@ -245,6 +249,10 @@ pub struct CheckArgs {
     #[arg(long)]
     pub notify: bool,
 
+    /// Notificar/alertar apenas em problemas críticos de saúde (GPU/DKMS/erro) ou firmware de risco alto.
+    #[arg(long)]
+    pub critical_only: bool,
+
     /// Contar também atualizações marcadas como ignoradas (`calango ignore`).
     #[arg(long)]
     pub include_ignored: bool,
@@ -326,11 +334,15 @@ pub struct FindDriverArgs {
 #[derive(Debug, Args)]
 pub struct BackupsArgs {
     /// Recalcula o SHA-256 de todos os arquivos deste backup.
-    #[arg(long, value_name = "ID", conflicts_with_all = ["delete", "delete_old", "export"])]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["verify_all", "delete", "delete_old", "export"])]
     pub verify: Option<String>,
 
+    /// Verifica a integridade SHA-256 de todos os backups armazenados e exibe resumo de espaço.
+    #[arg(long, conflicts_with_all = ["verify", "delete", "delete_old", "export"])]
+    pub verify_all: bool,
+
     /// Exporta este backup verificado como Kit de Formatação (exige `--to`).
-    #[arg(long, value_name = "ID", requires = "to", conflicts_with_all = ["verify", "delete", "delete_old"])]
+    #[arg(long, value_name = "ID", requires = "to", conflicts_with_all = ["verify", "verify_all", "delete", "delete_old"])]
     pub export: Option<String>,
 
     /// Pasta/pendrive de destino para `--export`.
@@ -338,11 +350,11 @@ pub struct BackupsArgs {
     pub to: Option<PathBuf>,
 
     /// Apaga um ou mais backups específicos (pode repetir; roda no worker elevado).
-    #[arg(long, value_name = "ID", conflicts_with_all = ["delete_old", "export"])]
+    #[arg(long, value_name = "ID", conflicts_with_all = ["verify_all", "delete_old", "export"])]
     pub delete: Vec<String>,
 
     /// Apaga todos os backups antigos, mantendo os N mais recentes (padrão: 1).
-    #[arg(long, conflicts_with = "export")]
+    #[arg(long, conflicts_with_all = ["verify_all", "export"])]
     pub delete_old: bool,
 
     /// Quantos backups mais recentes manter com `--delete-old` (mínimo 1).
@@ -362,17 +374,41 @@ pub struct HistoryArgs {
     /// Incluir planos que foram apenas simulados (`--dry-run`) e não executados.
     #[arg(long)]
     pub include_dry_run: bool,
+
+    /// Filtrar por texto (ID do plano, ID de backup, comando ou resultado).
+    #[arg(long, value_name = "TEXTO")]
+    pub search: Option<String>,
+
+    /// Filtrar por resultado (`completed`, `partial`, `failed`, `cancelled`).
+    #[arg(long, value_name = "RESULTADO")]
+    pub outcome: Option<String>,
+
+    /// Exportar o histórico filtrado para um arquivo CSV.
+    #[arg(long, value_name = "ARQUIVO")]
+    pub export_csv: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
 pub struct DiffArgs {
+    /// Lista os scans arquivados automaticamente em `<dados>/scans/`.
+    #[arg(long, conflicts_with_all = ["against", "saved", "from", "to"])]
+    pub list: bool,
+
     /// Arquivo JSON de scan anterior para comparar (padrão: `last-scan.json` salvo).
-    #[arg(long, value_name = "ARQUIVO", conflicts_with = "saved")]
+    #[arg(long, value_name = "ARQUIVO", conflicts_with_all = ["saved", "list", "from", "to"])]
     pub against: Option<PathBuf>,
 
     /// Comparar os dois últimos scans salvos (`previous-scan.json` vs `last-scan.json`), sem rodar novo scan.
-    #[arg(long, conflicts_with = "against")]
+    #[arg(long, conflicts_with_all = ["against", "list", "from", "to"])]
     pub saved: bool,
+
+    /// Scan inicial (ID de `calango diff --list` ou caminho de arquivo JSON).
+    #[arg(long, value_name = "ORIGEM", conflicts_with_all = ["against", "saved", "list"])]
+    pub from: Option<String>,
+
+    /// Scan final (ID de `calango diff --list` ou caminho JSON; se omitido, compara com o estado atual).
+    #[arg(long, value_name = "DESTINO", requires = "from", conflicts_with_all = ["against", "saved", "list"])]
+    pub to: Option<String>,
 
     /// Retornar código de saída 3 se alguma regressão de dispositivo/driver for detectada.
     #[arg(long)]
@@ -392,6 +428,84 @@ pub struct IgnoreArgs {
     /// Limpa toda a lista de atualizações ignoradas.
     #[arg(long, conflicts_with_all = ["remove", "ids"])]
     pub clear: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct PinArgs {
+    #[command(subcommand)]
+    pub action: PinCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PinCommand {
+    /// Lista versões travadas no DriverCalango (e holds ativos no gerenciador Linux, se houver).
+    List,
+    /// Trava um ID/pacote para evitar reinstalação de uma versão problemática.
+    Add {
+        /// ID do candidato ou nome do pacote (ex.: `pkg:nvidia-driver-560` ou `nvidia-driver-560`).
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Versão bloqueada (se informada, avisa quando surgir versão mais nova que esta).
+        #[arg(long, value_name = "VERSÃO")]
+        version: Option<String>,
+        /// Motivo opcional da trava.
+        #[arg(long, value_name = "MOTIVO")]
+        reason: Option<String>,
+        /// Linux: aplicar também hold nativo no SO (`apt-mark hold` / `dnf versionlock` / `zypper addlock`).
+        #[arg(long)]
+        os_hold: bool,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+    /// Remove a trava de um ID/pacote.
+    Remove {
+        /// ID do candidato ou nome do pacote.
+        #[arg(value_name = "ID")]
+        id: String,
+        /// Linux: remover também o hold nativo no SO (`apt-mark unhold` / `dnf versionlock delete` / `zypper removelock`).
+        #[arg(long)]
+        os_hold: bool,
+        #[command(flatten)]
+        apply: ApplyArgs,
+    },
+}
+
+#[derive(Debug, Args)]
+pub struct ProfileArgs {
+    #[command(subcommand)]
+    pub action: ProfileCommand,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProfileCommand {
+    /// Exporta o perfil de referência da máquina atual para um arquivo JSON.
+    Export {
+        /// Arquivo de destino (ex.: `meu-pc.json`).
+        #[arg(value_name = "ARQUIVO")]
+        file: PathBuf,
+        /// Nome amigável opcional para o perfil.
+        #[arg(long, value_name = "NOME")]
+        name: Option<String>,
+    },
+    /// Compara a máquina atual com um perfil salvo (`profile.json`).
+    Diff {
+        /// Arquivo de perfil salvo.
+        #[arg(value_name = "ARQUIVO")]
+        file: PathBuf,
+    },
+    /// Planeja e instala pacotes/aplicativos ausentes do perfil via canais oficiais (com backup).
+    Apply {
+        /// Arquivo de perfil salvo.
+        #[arg(value_name = "ARQUIVO")]
+        file: PathBuf,
+        #[command(flatten)]
+        apply: ApplyArgs,
+        /// Windows: seguir mesmo sem ponto de restauração novo.
+        #[arg(long)]
+        allow_without_restore_point: bool,
+        #[command(flatten)]
+        retention: RetentionArgs,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -431,15 +545,19 @@ pub enum ScheduleCommand {
 
 #[derive(Debug, Args)]
 pub struct CleanupArgs {
-    /// Incluir qualquer pacote `oemNN.inf` sem dispositivo ativo (além das versões substituídas).
-    #[arg(long, conflicts_with = "packages")]
+    /// Windows: incluir qualquer pacote `oemNN.inf` sem dispositivo ativo (além das versões substituídas).
+    #[arg(long, conflicts_with_all = ["packages", "orphans"])]
     pub all_unused: bool,
 
-    /// Pacotes específicos (`oem12.inf`) para limpar (pode repetir).
+    /// Linux: limpar dependências órfãs (`apt autoremove`) e revisões antigas desabilitadas de Snaps (com backup).
+    #[arg(long, conflicts_with_all = ["packages", "all_unused"])]
+    pub orphans: bool,
+
+    /// Pacotes específicos para limpar (Windows: `oem12.inf`; Linux: `linux-image-6.8.0-44-generic`; pode repetir).
     #[arg(
         long = "package",
-        value_name = "OEM.INF",
-        conflicts_with = "all_unused"
+        value_name = "PACOTE",
+        conflicts_with_all = ["all_unused", "orphans"]
     )]
     pub packages: Vec<String>,
 
@@ -458,6 +576,14 @@ pub struct CleanupArgs {
 pub struct RollbackArgs {
     /// Id do backup (veja `calango backups`).
     pub backup: String,
+
+    /// Restaurar somente estes itens do backup (nome de pacote, ID de dispositivo, firmware ou app; pode repetir).
+    #[arg(long = "target", value_name = "ALVO")]
+    pub target: Vec<String>,
+
+    /// Travar os itens restaurados após o rollback (no DriverCalango e, no Linux, via hold do SO).
+    #[arg(long)]
+    pub pin: bool,
 
     #[command(flatten)]
     pub apply: ApplyArgs,
@@ -517,8 +643,12 @@ pub struct DoctorArgs {
     /// Grava nesta pasta (nova) a saída de cada comando de leitura — scan e busca de
     /// atualizações — para anexar a um relato de problema. MachineGuid e números de série
     /// são removidos; revise antes de compartilhar.
-    #[arg(long, value_name = "PASTA")]
+    #[arg(long, value_name = "PASTA", conflicts_with = "support_bundle")]
     pub collect_fixtures: Option<PathBuf>,
+
+    /// Gera um pacote `.zip` anonimizado com diagnóstico de saúde, scan, histórico e logs recentes.
+    #[arg(long, value_name = "ARQUIVO.zip", conflicts_with = "collect_fixtures")]
+    pub support_bundle: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
@@ -662,5 +792,77 @@ mod tests {
             .is_ok()
         );
         assert!(Cli::try_parse_from(["calango", "self-update", "--check", "--yes"]).is_err());
+        // Novas flags e subcomandos v0.6.0:
+        assert!(
+            Cli::try_parse_from([
+                "calango",
+                "rollback",
+                "20261127T120000Z-0193a3f2",
+                "--target",
+                "linux-firmware",
+                "--pin",
+                "--dry-run"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["calango", "pin", "list"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "calango",
+                "pin",
+                "add",
+                "pkg:nvidia-driver-560",
+                "--version",
+                "560.35",
+                "--os-hold",
+                "--dry-run"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["calango", "cleanup", "--orphans", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["calango", "cleanup", "--orphans", "--all-unused"]).is_err());
+        assert!(Cli::try_parse_from(["calango", "backups", "--verify-all"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["calango", "backups", "--verify-all", "--delete-old"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "calango",
+                "history",
+                "--search",
+                "nvidia",
+                "--outcome",
+                "completed",
+                "--export-csv",
+                "/tmp/hist.csv"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["calango", "diff", "--list"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["calango", "diff", "--from", "a.json", "--to", "b.json"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["calango", "diff", "--list", "--saved"]).is_err());
+        assert!(Cli::try_parse_from(["calango", "profile", "export", "/tmp/p.json"]).is_ok());
+        assert!(Cli::try_parse_from(["calango", "profile", "diff", "/tmp/p.json"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["calango", "profile", "apply", "/tmp/p.json", "--dry-run"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["calango", "doctor", "--support-bundle", "/tmp/sup.zip"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "calango",
+                "doctor",
+                "--support-bundle",
+                "/tmp/sup.zip",
+                "--collect-fixtures",
+                "/tmp/fix"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["calango", "check", "--notify", "--critical-only"]).is_ok());
     }
 }

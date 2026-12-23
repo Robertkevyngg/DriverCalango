@@ -172,13 +172,18 @@ async fn run(cli: Cli) -> ExitCode {
         Command::History(args) => session.history(args),
         Command::Diff(args) => session.diff(args).await,
         Command::Ignore(args) => session.ignore(args),
+        Command::Pin(args) => session.pin(args).await,
         Command::Schedule(args) => session.schedule(args).await,
         Command::Cleanup(args) => session.cleanup(args).await,
+        Command::Profile(args) => session.profile(args).await,
         Command::RestoreKit(args) => session.restore_kit(args).await,
         Command::RepairDkms(args) => session.repair_dkms(args).await,
         Command::Completions(_) => Ok(Outcome::Success),
         Command::Doctor(args) if args.collect_fixtures.is_some() => {
             session.collect_fixtures(args).await
+        }
+        Command::Doctor(args) if args.support_bundle.is_some() => {
+            session.support_bundle(args).await
         }
         Command::Doctor(_) => session.doctor().await,
         Command::SelfUpdate(args) => session.self_update(args).await,
