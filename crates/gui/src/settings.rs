@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use calango_core::backup::RetentionPolicy;
-use calango_core::config::UserConfig;
+use calango_core::config::{PinnedTarget, UserConfig};
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::Language;
@@ -37,10 +37,21 @@ pub struct Settings {
     pub language: Language,
     /// IDs de candidatos ignorados pelo usuário na aba Atualizações.
     pub ignored_updates: BTreeSet<String>,
+    /// Versões travadas pelo usuário (compartilhadas com a CLI em `config.json`).
+    #[serde(default)]
+    pub pinned_targets: Vec<PinnedTarget>,
     /// Quantos backups recentes manter na limpeza automática (mínimo 1).
     pub backup_keep_last: usize,
     /// Limite aproximado de espaço total dos backups em GiB (0 = sem limite).
     pub backup_max_gib: u64,
+    /// Monitoramento silencioso em segundo plano enquanto a janela estiver aberta/minimizada.
+    pub background_watch: bool,
+    /// Ao fechar a janela com monitoramento ativo, minimizar em vez de encerrar.
+    pub minimize_on_close: bool,
+    /// No monitoramento silencioso, notificar apenas alertas críticos de saúde ou firmware.
+    pub notify_critical_only: bool,
+    /// Intervalo do monitoramento silencioso em minutos (30, 60 ou 360).
+    pub watch_interval_mins: u32,
 }
 
 impl Default for Settings {
@@ -58,8 +69,13 @@ impl Default for Settings {
             ui_scale: UiScale::Normal,
             language: Language::Auto,
             ignored_updates: BTreeSet::new(),
+            pinned_targets: Vec::new(),
             backup_keep_last: 10,
             backup_max_gib: 20,
+            background_watch: false,
+            minimize_on_close: false,
+            notify_critical_only: true,
+            watch_interval_mins: 60,
         }
     }
 }
@@ -87,9 +103,13 @@ impl Settings {
         if shared_existed {
             // `config.json` é a fonte de verdade compartilhada com a CLI.
             settings.ignored_updates = shared.ignored_updates;
-        } else if !settings.ignored_updates.is_empty() {
+            settings.pinned_targets = shared.pinned_targets;
+        } else if !settings.ignored_updates.is_empty() || !settings.pinned_targets.is_empty() {
             // Migração única da lista antiga de `gui.json` para `config.json`.
             shared.merge_ignored(settings.ignored_updates.iter().cloned());
+            for pin in &settings.pinned_targets {
+                shared.pin(pin.clone());
+            }
             let _ = shared.save(config_dir);
         }
         settings
@@ -113,11 +133,79 @@ impl Settings {
         }
     }
 
-    /// Recarrega a lista de atualizações ignoradas do `config.json` compartilhado com a CLI.
+    /// Recarrega listas compartilhadas (`ignored_updates` e `pinned_targets`) de `config.json`.
     pub fn reload_ignored(&mut self, config_dir: Option<&Path>) {
         if config_dir.is_some_and(|dir| UserConfig::file(dir).is_file()) {
-            self.ignored_updates = UserConfig::load(config_dir).ignored_updates;
+            let shared = UserConfig::load(config_dir);
+            self.ignored_updates = shared.ignored_updates;
+            self.pinned_targets = shared.pinned_targets;
         }
+    }
+
+    pub fn is_pinned(&self, id: &str) -> bool {
+        let needle = id.trim();
+        self.pinned_targets.iter().any(|p| p.id == needle)
+    }
+
+    pub fn has_newer_than_pin(&self, id: &str, available: Option<&str>) -> bool {
+        let tmp = UserConfig {
+            ignored_updates: BTreeSet::new(),
+            pinned_targets: self.pinned_targets.clone(),
+        };
+        tmp.has_newer_than_pin(id, available)
+    }
+
+    /// Alterna o travamento (pin) de um alvo sincronizando imediatamente com `config.json`.
+    pub fn toggle_pin(
+        &mut self,
+        config_dir: Option<&Path>,
+        id: &str,
+        blocked_version: Option<String>,
+        reason: Option<String>,
+    ) -> bool {
+        let mut shared = UserConfig::load(config_dir);
+        let now_pinned = if shared.is_pinned(id) || self.is_pinned(id) {
+            shared.unpin(id);
+            false
+        } else {
+            shared.pin(PinnedTarget::new(id.to_owned(), blocked_version, reason));
+            true
+        };
+        self.pinned_targets = shared.pinned_targets.clone();
+        self.save_gui_only(config_dir);
+        if let Err(err) = shared.save(config_dir) {
+            tracing::warn!(error = %err, "não foi possível sincronizar config.json");
+        }
+        now_pinned
+    }
+
+    /// Trava explicitamente um alvo (usado após rollback com opção de travar).
+    pub fn add_pin(
+        &mut self,
+        config_dir: Option<&Path>,
+        id: String,
+        blocked_version: Option<String>,
+        reason: Option<String>,
+    ) {
+        let mut shared = UserConfig::load(config_dir);
+        shared.pin(PinnedTarget::new(id, blocked_version, reason));
+        self.pinned_targets = shared.pinned_targets.clone();
+        self.save_gui_only(config_dir);
+        if let Err(err) = shared.save(config_dir) {
+            tracing::warn!(error = %err, "não foi possível sincronizar config.json");
+        }
+    }
+
+    /// Remove uma trava existente sincronizando com `config.json`.
+    pub fn remove_pin(&mut self, config_dir: Option<&Path>, id: &str) -> bool {
+        let mut shared = UserConfig::load(config_dir);
+        let removed = shared.unpin(id);
+        self.pinned_targets = shared.pinned_targets.clone();
+        self.save_gui_only(config_dir);
+        if let Err(err) = shared.save(config_dir) {
+            tracing::warn!(error = %err, "não foi possível sincronizar config.json");
+        }
+        removed
     }
 
     /// Aplica uma alteração incremental na lista de atualizações ignoradas recarregando
@@ -146,6 +234,7 @@ impl Settings {
         };
         let mut shared = UserConfig::load(Some(dir));
         shared.ignored_updates = self.ignored_updates.clone();
+        shared.pinned_targets = self.pinned_targets.clone();
         if let Err(err) = shared.save(Some(dir)) {
             tracing::warn!(error = %err, "não foi possível sincronizar config.json");
         }
@@ -238,5 +327,19 @@ mod tests {
         cli_cfg.save(Some(tmp.path())).unwrap();
         gui.reload_ignored(Some(tmp.path()));
         assert!(gui.ignored_updates.contains("snap:firefox"));
+
+        // Pinned targets também sincronizam com config.json.
+        assert!(gui.toggle_pin(
+            Some(tmp.path()),
+            "pkg:nvidia-driver-560",
+            Some("560.35".into()),
+            Some("rollback".into()),
+        ));
+        assert!(gui.is_pinned("pkg:nvidia-driver-560"));
+        assert!(gui.has_newer_than_pin("pkg:nvidia-driver-560", Some("565.00")));
+        let reloaded = Settings::load(Some(tmp.path()));
+        assert!(reloaded.is_pinned("pkg:nvidia-driver-560"));
+        assert!(gui.remove_pin(Some(tmp.path()), "pkg:nvidia-driver-560"));
+        assert!(!UserConfig::load(Some(tmp.path())).is_pinned("pkg:nvidia-driver-560"));
     }
 }

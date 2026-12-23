@@ -13,9 +13,10 @@ use tokio_util::sync::CancellationToken;
 
 use calango_core::audit::{AuditSink, JsonlAuditSink};
 use calango_core::backup::{
-    BackupId, BackupStore, BackupSummary, FsBackupStore, VerifiedKit, export_kit, verify_kit,
+    BackupAuditSummary, BackupId, BackupManifest, BackupStore, BackupSummary, FsBackupStore,
+    VerifiedKit, export_kit, verify_all_backups, verify_kit,
 };
-use calango_core::diagnostics;
+use calango_core::diagnostics::{self, HealthSeverity};
 use calango_core::diff::{ScanDiff, diff_scans};
 use calango_core::engine::{
     Engine, EngineConfig, UpdateOutcome, UpdatePlan, UpdatePreview, UpdateSearch,
@@ -24,17 +25,24 @@ use calango_core::exec::{
     AuditingRunner, CommandRunner, DryRunRunner, Elevator, ElevatorOptions, ProcessRunner,
     SystemToolLocator, ToolLocator, native_elevator,
 };
-use calango_core::history::{HistoryEntry, load_history};
-use calango_core::model::{
-    DriverOrigin, DriverStorePackage, ScanReport, SourceKind, UpdateCandidate, UpdateTarget,
+use calango_core::history::{
+    HistoryEntry, SavedScanSummary, archive_scan, export_history_csv, export_history_json,
+    list_saved_scans, load_history, load_saved_scan,
 };
+use calango_core::model::{
+    DriverOrigin, DriverStorePackage, InstalledKernel, OrphanReport, RiskLevel, ScanReport,
+    SourceKind, UpdateCandidate, UpdateKind, UpdateTarget,
+};
+use calango_core::notify::{NotifyUrgency, send_desktop_notification};
 use calango_core::paths::{SystemPaths, UserPaths};
-use calango_core::plan::PlanOutcome;
+use calango_core::plan::{PlanOutcome, SnapRemoval};
 use calango_core::platform::windows::WindowsUpdateOptions;
 use calango_core::platform::{BackendEnv, ScanOptions, SourceOptions, native_backend};
+use calango_core::profile::{MachineProfile, ProfileDiff, compare_profile};
 use calango_core::progress::{OpContext, ProgressEvent, ProgressSink};
 use calango_core::schedule::{self, ScheduleInterval, ScheduleStatus};
-use calango_core::validate::OemInf;
+use calango_core::support_bundle::export_support_bundle;
+use calango_core::validate::{OemInf, PackageName};
 
 use crate::i18n::{ResolvedLang, tr};
 use crate::settings::Settings;
@@ -53,9 +61,21 @@ pub enum PlanKind {
     Update,
     Backup,
     Rollback(BackupId),
+    RollbackSelective {
+        id: BackupId,
+        pin_after: bool,
+        targets: Vec<UpdateTarget>,
+    },
+    PinPackages {
+        packages: Vec<String>,
+        pin: bool,
+    },
     DeleteBackups(Vec<BackupId>),
     Refresh,
     Cleanup(Vec<String>),
+    CleanupKernels(Vec<String>),
+    CleanupOrphans,
+    ProfileSync(String),
     RepairDkms,
     RestoreKitLinux(BackupId),
 }
@@ -81,7 +101,14 @@ pub enum Msg {
         result: std::result::Result<UpdateOutcome, String>,
     },
     Backups(std::result::Result<Vec<BackupSummary>, String>),
+    BackupManifestLoaded(std::result::Result<Box<BackupManifest>, String>),
+    BackupsAudited(std::result::Result<BackupAuditSummary, String>),
     Verified(std::result::Result<String, String>),
+    LinuxMaintenance(std::result::Result<(Vec<InstalledKernel>, OrphanReport), String>),
+    SavedScans(Vec<SavedScanSummary>),
+    ProfilePicked(Option<PathBuf>),
+    ProfileLoaded(std::result::Result<Box<(MachineProfile, ProfileDiff)>, String>),
+    BackgroundWatchFinished(Option<String>),
     SelfUpdate {
         manual: bool,
         result: std::result::Result<Option<AvailableRelease>, String>,
@@ -331,6 +358,7 @@ impl Services {
             }
             calango_core::fsutil::write_atomic(&last, &data)
         });
+        let _ = archive_scan(&paths.data, report);
     }
 }
 
@@ -705,6 +733,36 @@ pub async fn plan_backup(services: Services, ctx: OpContext) -> Msg {
 }
 
 pub async fn plan_rollback(services: Services, id: BackupId, ctx: OpContext) -> Msg {
+    plan_rollback_selected(services, id, None, false, ctx).await
+}
+
+pub fn load_backup_manifest(id: BackupId, lang: ResolvedLang) -> Msg {
+    let store = FsBackupStore::new(&SystemPaths::native().backups);
+    Msg::BackupManifestLoaded(
+        store
+            .verify(&id)
+            .map(|v| Box::new(v.get().clone()))
+            .map_err(|e| {
+                format!(
+                    "{} {id} {}: {e}",
+                    tr(lang, "o backup", "backup"),
+                    tr(
+                        lang,
+                        "não passou na conferência de SHA-256",
+                        "failed SHA-256 verification"
+                    )
+                )
+            }),
+    )
+}
+
+pub async fn plan_rollback_selected(
+    services: Services,
+    id: BackupId,
+    targets: Option<Vec<UpdateTarget>>,
+    pin_after: bool,
+    ctx: OpContext,
+) -> Msg {
     let lang = services.settings.language.resolve();
     let result = async {
         let store = FsBackupStore::new(&SystemPaths::native().backups);
@@ -724,13 +782,32 @@ pub async fn plan_rollback(services: Services, id: BackupId, ctx: OpContext) -> 
         if ctx.cancel.is_cancelled() {
             return Err(calango_core::CoreError::Cancelled.into());
         }
-        let plan = engine.plan_rollback(&report, &verified)?;
+        let plan =
+            engine.plan_rollback_selected(&report, &verified, targets.as_deref(), pin_after)?;
         let preview = engine.preview(&plan, &ctx).await?;
         if ctx.cancel.is_cancelled() {
             return Err(calango_core::CoreError::Cancelled.into());
         }
+        let kind = match targets {
+            Some(sel) => PlanKind::RollbackSelective {
+                id,
+                pin_after,
+                targets: sel,
+            },
+            None if pin_after => PlanKind::RollbackSelective {
+                id,
+                pin_after: true,
+                targets: verified
+                    .get()
+                    .restorable_entries()
+                    .into_iter()
+                    .map(|e| e.target.clone())
+                    .collect(),
+            },
+            None => PlanKind::Rollback(id),
+        };
         anyhow::Ok(Planned {
-            kind: PlanKind::Rollback(id),
+            kind,
             plan: UpdatePlan {
                 elevated: Some(plan),
                 user: None,
@@ -748,6 +825,427 @@ pub async fn plan_rollback(services: Services, id: BackupId, ctx: OpContext) -> 
         Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
         Err(err) => Msg::Planned(Err(text(&err))),
     }
+}
+
+pub async fn plan_pin_os(
+    services: Services,
+    packages: Vec<PackageName>,
+    pin: bool,
+    ctx: OpContext,
+) -> Msg {
+    let result = async {
+        let engine = services.engine()?;
+        let report = engine.probe(&ctx).await?.into_minimal_report();
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
+        let names: Vec<String> = packages.iter().map(ToString::to_string).collect();
+        let plan = engine.plan_pin_packages(&report, &packages, pin)?;
+        let preview = engine.preview(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
+        anyhow::Ok(Planned {
+            kind: PlanKind::PinPackages {
+                packages: names,
+                pin,
+            },
+            plan: UpdatePlan {
+                elevated: Some(plan),
+                user: None,
+            },
+            preview: UpdatePreview {
+                elevated: Some(preview),
+                user: None,
+            },
+            report,
+        })
+    }
+    .await;
+    match result {
+        Ok(planned) => Msg::Planned(Ok(Box::new(planned))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
+}
+
+pub fn verify_all_backups_task() -> Msg {
+    let store = FsBackupStore::new(&SystemPaths::native().backups);
+    Msg::BackupsAudited(verify_all_backups(&store).map_err(|e| e.to_string()))
+}
+
+pub async fn analyze_linux_maintenance(
+    services: Services,
+    report: ScanReport,
+    ctx: OpContext,
+) -> Msg {
+    let result = async {
+        let engine = services.engine()?;
+        let kernels = engine.list_old_kernels(&report, &ctx).await?;
+        let orphans = engine.check_orphans(&report, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
+        anyhow::Ok((kernels, orphans))
+    }
+    .await;
+    match result {
+        Ok(pair) => Msg::LinuxMaintenance(Ok(pair)),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::LinuxMaintenance(Err(text(&err))),
+    }
+}
+
+pub async fn plan_kernel_cleanup(
+    services: Services,
+    report: ScanReport,
+    installed: Vec<InstalledKernel>,
+    packages: Vec<PackageName>,
+    ctx: OpContext,
+) -> Msg {
+    let result = async {
+        let engine = services.engine()?;
+        let names: Vec<String> = packages.iter().map(ToString::to_string).collect();
+        let plan = engine.plan_kernel_cleanup(&report, &installed, &packages)?;
+        let preview = engine.preview(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
+        anyhow::Ok(Planned {
+            kind: PlanKind::CleanupKernels(names),
+            plan: UpdatePlan {
+                elevated: Some(plan),
+                user: None,
+            },
+            preview: UpdatePreview {
+                elevated: Some(preview),
+                user: None,
+            },
+            report,
+        })
+    }
+    .await;
+    match result {
+        Ok(planned) => Msg::Planned(Ok(Box::new(planned))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
+}
+
+pub async fn plan_orphan_cleanup(
+    services: Services,
+    report: ScanReport,
+    autoremove: bool,
+    snaps: Vec<SnapRemoval>,
+    ctx: OpContext,
+) -> Msg {
+    let result = async {
+        let engine = services.engine()?;
+        let plan = engine.plan_orphan_cleanup(&report, autoremove, &snaps)?;
+        let preview = engine.preview(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
+        anyhow::Ok(Planned {
+            kind: PlanKind::CleanupOrphans,
+            plan: UpdatePlan {
+                elevated: Some(plan),
+                user: None,
+            },
+            preview: UpdatePreview {
+                elevated: Some(preview),
+                user: None,
+            },
+            report,
+        })
+    }
+    .await;
+    match result {
+        Ok(planned) => Msg::Planned(Ok(Box::new(planned))),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
+}
+
+pub fn list_saved_scans_task(user_paths: Option<UserPaths>) -> Msg {
+    let scans = user_paths
+        .map(|p| list_saved_scans(&p.data))
+        .unwrap_or_default();
+    Msg::SavedScans(scans)
+}
+
+pub fn compute_diff_between(
+    before_path: PathBuf,
+    after_path: Option<PathBuf>,
+    current: ScanReport,
+    lang: ResolvedLang,
+) -> Msg {
+    let res: Result<ScanDiff> = (|| {
+        let before = load_saved_scan(&before_path).with_context(|| {
+            format!(
+                "{} {}",
+                tr(lang, "falha ao ler scan", "failed to read scan"),
+                before_path.display()
+            )
+        })?;
+        let after = match after_path {
+            Some(path) => load_saved_scan(&path).with_context(|| {
+                format!(
+                    "{} {}",
+                    tr(lang, "falha ao ler scan", "failed to read scan"),
+                    path.display()
+                )
+            })?,
+            None => current,
+        };
+        Ok(diff_scans(&before, &after))
+    })();
+    Msg::Diff(res.map(Box::new).map_err(|e| text(&e)))
+}
+
+pub fn export_history_file(
+    user_paths: Option<UserPaths>,
+    entries: Vec<HistoryEntry>,
+    as_csv: bool,
+    lang: ResolvedLang,
+) -> Msg {
+    let res: Result<String> = (|| {
+        let base = user_paths
+            .map(|p| p.data.join("reports"))
+            .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-reports"));
+        calango_core::fsutil::ensure_user_dir_nolink(&base)?;
+        let ts = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%SZ");
+        let (ext, content) = if as_csv {
+            ("csv", export_history_csv(&entries))
+        } else {
+            ("json", export_history_json(&entries)?)
+        };
+        let path = base.join(format!("history-{ts}.{ext}"));
+        calango_core::fsutil::write_nofollow(&path, content.as_bytes())?;
+        Ok(format!(
+            "{} {}",
+            tr(lang, "Histórico exportado para:", "History exported to:"),
+            path.display()
+        ))
+    })();
+    Msg::Info(res.map_err(|e| text(&e)))
+}
+
+pub fn export_machine_profile(
+    user_paths: Option<UserPaths>,
+    report: ScanReport,
+    lang: ResolvedLang,
+) -> Msg {
+    let res: Result<String> = (|| {
+        let base = user_paths
+            .map(|p| p.data.join("profiles"))
+            .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-profiles"));
+        calango_core::fsutil::ensure_user_dir_nolink(&base)?;
+        let ts = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%SZ");
+        let path = base.join(format!("profile-{ts}.json"));
+        let profile = MachineProfile::from_report(&report, None);
+        profile.save(&path)?;
+        Ok(format!(
+            "{} {} ({} {}, {} {}).",
+            tr(lang, "Perfil salvo em:", "Profile saved to:"),
+            path.display(),
+            profile.driver_packages.len(),
+            tr(lang, "pacote(s)", "package(s)"),
+            profile.applications.len(),
+            tr(lang, "app(s)", "app(s)")
+        ))
+    })();
+    Msg::Info(res.map_err(|e| text(&e)))
+}
+
+pub fn pick_profile_file(lang: ResolvedLang) -> Msg {
+    let title = tr(
+        lang,
+        "Selecione um arquivo de perfil (.json) para comparar",
+        "Select a machine profile file (.json) to compare",
+    );
+    let picked = rfd::FileDialog::new()
+        .set_title(title)
+        .add_filter("DriverCalango Profile (JSON)", &["json"])
+        .pick_file();
+    Msg::ProfilePicked(picked)
+}
+
+pub fn load_and_diff_profile(path: PathBuf, current: ScanReport, lang: ResolvedLang) -> Msg {
+    let res: Result<(MachineProfile, ProfileDiff)> = (|| {
+        let profile = MachineProfile::load(&path).with_context(|| {
+            format!(
+                "{} {}",
+                tr(lang, "perfil inválido em", "invalid profile at"),
+                path.display()
+            )
+        })?;
+        let diff = compare_profile(&profile, &current);
+        Ok((profile, diff))
+    })();
+    Msg::ProfileLoaded(res.map(Box::new).map_err(|e| text(&e)))
+}
+
+pub async fn plan_profile_sync(
+    services: Services,
+    report: ScanReport,
+    profile: MachineProfile,
+    ctx: OpContext,
+) -> Msg {
+    let lang = services.settings.language.resolve();
+    let result = async {
+        let engine = services.engine()?;
+        let name = profile.name.clone();
+        let Some(plan) = engine.plan_profile_sync(&report, &profile)? else {
+            return anyhow::Ok(None);
+        };
+        let preview = engine.preview_update(&plan, &ctx).await?;
+        if ctx.cancel.is_cancelled() {
+            return Err(calango_core::CoreError::Cancelled.into());
+        }
+        anyhow::Ok(Some(Planned {
+            kind: PlanKind::ProfileSync(name),
+            plan,
+            preview,
+            report,
+        }))
+    }
+    .await;
+    match result {
+        Ok(Some(planned)) => Msg::Planned(Ok(Box::new(planned))),
+        Ok(None) => Msg::Info(Ok(tr(
+            lang,
+            "Todos os pacotes e aplicativos compatíveis deste perfil já estão instalados.",
+            "All compatible packages and applications from this profile are already installed.",
+        )
+        .into())),
+        Err(err) if is_cancelled(&err, &ctx) => Msg::Cancelled,
+        Err(err) => Msg::Planned(Err(text(&err))),
+    }
+}
+
+pub fn export_support_bundle_task(
+    user_paths: Option<UserPaths>,
+    report: ScanReport,
+    search: Option<UpdateSearch>,
+    lang: ResolvedLang,
+) -> Msg {
+    let res: Result<String> = (|| {
+        let base = user_paths
+            .as_ref()
+            .map(|p| p.data.join("reports"))
+            .unwrap_or_else(|| std::env::temp_dir().join("drivercalango-reports"));
+        calango_core::fsutil::ensure_user_dir_nolink(&base)?;
+        let ts = jiff::Timestamp::now().strftime("%Y%m%d-%H%M%SZ");
+        let path = base.join(format!("support-bundle-{ts}.zip"));
+        let summary = export_support_bundle(
+            &report,
+            search.as_ref(),
+            user_paths.as_ref(),
+            &SystemPaths::native(),
+            &path,
+        )?;
+        Ok(format!(
+            "{} {} ({} {}).",
+            tr(
+                lang,
+                "Pacote de suporte anonimizado salvo em:",
+                "Anonymized support bundle saved to:"
+            ),
+            summary.destination.display(),
+            summary.files_included.len(),
+            tr(lang, "arquivo(s)", "file(s)")
+        ))
+    })();
+    Msg::Info(res.map_err(|e| text(&e)))
+}
+
+/// Checagem silenciosa periódica do modo monitoramento em segundo plano.
+pub async fn background_watch_tick(services: Services, lang: ResolvedLang, ctx: OpContext) -> Msg {
+    let result = async {
+        let engine = services.engine()?;
+        let report = engine.scan(&ScanOptions::default(), &ctx).await?;
+        let mut search = engine.find_updates(&report, &[], &ctx).await;
+        search.candidates.retain(|c| {
+            !services.settings.ignored_updates.contains(&c.id)
+                && (!services.settings.is_pinned(&c.id)
+                    || services
+                        .settings
+                        .has_newer_than_pin(&c.id, c.available_version.as_deref()))
+        });
+        let health = diagnostics::run_health_diagnostics(&report);
+        let crit_health: Vec<_> = health
+            .iter()
+            .filter(|f| f.severity == HealthSeverity::Critical)
+            .collect();
+        let crit_updates: Vec<_> = search
+            .candidates
+            .iter()
+            .filter(|c| c.risk == RiskLevel::High || c.kind == UpdateKind::Firmware)
+            .collect();
+
+        let should_notify = if services.settings.notify_critical_only {
+            !crit_health.is_empty() || !crit_updates.is_empty()
+        } else {
+            !crit_health.is_empty() || !search.candidates.is_empty()
+        };
+
+        if should_notify {
+            let (title, body, urgency) = if !crit_health.is_empty() {
+                (
+                    format!(
+                        "DriverCalango: {} {}",
+                        crit_health.len(),
+                        tr(lang, "alerta(s) crítico(s)", "critical health alert(s)")
+                    ),
+                    crit_health
+                        .iter()
+                        .take(2)
+                        .map(|f| {
+                            if lang == ResolvedLang::PtBr {
+                                f.title_pt.as_str()
+                            } else {
+                                f.title_en.as_str()
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                    NotifyUrgency::Critical,
+                )
+            } else {
+                let count = if services.settings.notify_critical_only {
+                    crit_updates.len()
+                } else {
+                    search.candidates.len()
+                };
+                (
+                    format!(
+                        "DriverCalango: {count} {}",
+                        tr(lang, "atualização(ões) pendente(s)", "pending update(s)")
+                    ),
+                    tr(
+                        lang,
+                        "Abra o DriverCalango para revisar e aplicar com backup.",
+                        "Open DriverCalango to review and apply with backup.",
+                    )
+                    .to_owned(),
+                    if services.settings.notify_critical_only {
+                        NotifyUrgency::Critical
+                    } else {
+                        NotifyUrgency::Normal
+                    },
+                )
+            };
+            let locator: Arc<dyn ToolLocator> = Arc::new(SystemToolLocator::new());
+            let runner = services.real_runner(&locator);
+            let _ =
+                send_desktop_notification(&*runner, &*locator, &title, &body, urgency, &ctx).await;
+            return anyhow::Ok(Some(format!("{title} — {body}")));
+        }
+        anyhow::Ok(None)
+    }
+    .await;
+    Msg::BackgroundWatchFinished(result.ok().flatten())
 }
 
 pub async fn plan_delete_backups(

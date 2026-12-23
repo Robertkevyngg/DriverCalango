@@ -45,11 +45,32 @@ fn select_adapter(
         })
 }
 
+fn parse_launch_options(args: &[OsString]) -> app::LaunchOptions {
+    let mut opts = app::LaunchOptions::default();
+    let mut i = 1;
+    while i < args.len() {
+        let arg = args[i].to_string_lossy();
+        if arg == "--start-minimized" {
+            opts.start_minimized = true;
+        } else if let Some(val) = arg.strip_prefix("--tab=") {
+            opts.initial_tab = Some(val.to_owned());
+        } else if arg == "--tab"
+            && let Some(next) = args.get(i + 1)
+        {
+            opts.initial_tab = Some(next.to_string_lossy().into_owned());
+            i += 1;
+        }
+        i += 1;
+    }
+    opts
+}
+
 fn main() -> ExitCode {
     let args: Vec<OsString> = std::env::args_os().collect();
     if args.get(1).is_some_and(|a| a == worker::WORKER_ARG) {
         return worker::main(&args[2..]);
     }
+    let launch = parse_launch_options(&args);
     let user_paths = UserPaths::discover();
     let _logging = logging::init(&LoggingConfig {
         stderr_filter: "warn".into(),
@@ -63,14 +84,15 @@ fn main() -> ExitCode {
     });
     let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
     setup.native_adapter_selector = Some(Arc::new(select_adapter));
+    let viewport = eframe::egui::ViewportBuilder::default()
+        .with_title("DriverCalango")
+        .with_app_id("drivercalango")
+        .with_icon(icon)
+        .with_drag_and_drop(true)
+        .with_inner_size([1180.0, 760.0])
+        .with_min_inner_size([820.0, 520.0]);
     let mut options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_title("DriverCalango")
-            .with_app_id("drivercalango")
-            .with_icon(icon)
-            .with_drag_and_drop(true)
-            .with_inner_size([1180.0, 760.0])
-            .with_min_inner_size([820.0, 520.0]),
+        viewport,
         ..Default::default()
     };
     options.wgpu_options.wgpu_setup = egui_wgpu::WgpuSetup::CreateNew(setup);
@@ -78,8 +100,8 @@ fn main() -> ExitCode {
     let result = eframe::run_native(
         "DriverCalango",
         options,
-        Box::new(|cc| {
-            app::App::new(cc)
+        Box::new(move |cc| {
+            app::App::new(cc, launch)
                 .map(|app| Box::new(app) as Box<dyn eframe::App>)
                 .map_err(Into::into)
         }),
