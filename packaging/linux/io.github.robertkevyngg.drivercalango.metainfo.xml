@@ -35,6 +35,19 @@
   </provides>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="0.6.0" date="2026-12-23">
+      <description>
+        <p>
+          Selective per-item rollback, cross-platform version pinning with Linux OS hold
+          (apt-mark/dnf versionlock/zypper), pre-flight safety checklist (disk, /boot, battery,
+          BitLocker, Secure Boot/MOK, pending reboot), safe Linux old kernel and orphan cleanup,
+          archived multi-scan diff comparator, history search/filter/CSV/JSON export, machine
+          baseline profiles ("Meu PC"), proactive health diagnostics, batch SHA-256 backup
+          verification and space meter, anonymized support diagnostic zip bundle, and optional
+          silent background watch with critical-only desktop alerts.
+        </p>
+      </description>
+    </release>
     <release version="0.5.2" date="2026-12-18">
       <description><p>Repositório APT assinado: atualize com apt upgrade.</p></description>
     </release>
